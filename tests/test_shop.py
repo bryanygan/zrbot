@@ -71,6 +71,49 @@ class TestShopUtils(unittest.TestCase):
         self.assertEqual(round_to(75, 25), 75)
 
 
+class TestOTPResponseParsing(unittest.TestCase):
+    def test_stock_shapes(self):
+        from utils.otp_client import parse_stock
+        expected = {"4": 86, "5": 49, "7": 0, "8": 31}
+        shapes = [
+            {"status": "success", "service": "cvs", "stock": {"4": 86, "5": 49, "7": 0, "8": 31}},  # documented
+            {"stock": {"4": {"price": 0.2, "stock": 86, "bulk": None}, "5": {"price": 0.25, "stock": 49},
+                       "7": {"price": 0.4, "stock": 0}, "8": {"price": 0.5, "stock": 31}}},
+            {"stock": {"cvs4": {"In stock": "86"}, "cvs5": {"In stock": "49"}, "cvs7": {"In stock": "0"}, "cvs8": {"In stock": "31"}}},
+            {"stock": {"cvs": {"4": 86, "5": 49, "7": 0, "8": 31}}},
+            {"stock": [{"offer": 4, "count": 86}, {"offer": 5, "count": 49}, {"offer": 7, "count": 0}, {"offer": 8, "count": 31}]},
+            {"stock": {"$4 off": 86, "$5 off": "49", "$7 off": None, "$8 off": 31.0}},
+        ]
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                self.assertEqual(parse_stock(shape, "cvs"), expected)
+
+    def test_unrecognised_stock_raises_clear_error(self):
+        from utils.otp_client import parse_stock
+        with self.assertRaises(ValueError):
+            parse_stock({"stock": {"4": {"price": 0.2, "bulk": {"10": 0.18}, "foo": 3, "bar": 4}}}, "cvs")
+        with self.assertRaises(ValueError):
+            parse_stock({"status": "success"}, "cvs")
+
+    def test_money_shapes(self):
+        from utils.otp_client import parse_money_value
+        self.assertEqual(parse_money_value(12.5, "balance"), 12.5)
+        self.assertEqual(parse_money_value("$1,012.50", "balance"), 1012.5)
+        self.assertEqual(parse_money_value({"balance": "3.20"}, "balance"), 3.2)
+
+
+class TestOTPClientErrors(unittest.IsolatedAsyncioTestCase):
+    async def test_bad_stock_format_becomes_otp_error(self):
+        from utils.otp_client import OTPClient
+        client = OTPClient("key")
+        client._post = AsyncMock(return_value={"stock": {"4": {"weird": "x", "also": "y"}}})
+        with self.assertRaises(OTPError) as ctx:
+            await client.stock("cvs")
+        self.assertIn("unexpected stock format", ctx.exception.message)
+        client._post = AsyncMock(return_value={"stock": {"4": {"price": 0.2, "stock": 86}}})
+        self.assertEqual(await client.stock("cvs"), {"4": 86})
+
+
 class TestShopDB(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
