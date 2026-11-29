@@ -1,0 +1,20 @@
+Authentication-Results: mx.google.com;       dkim=pass header.i=@paypal.com
+ header.s=pp-dkim1 header.b=TEST;       spf=pass (google.com: domain of
+ service@paypal.com designates 192.0.2.2 as permitted sender)
+ smtp.mailfrom=service@paypal.com;       dmarc=pass (p=REJECT sp=REJECT
+ dis=NONE) header.from=paypal.com
+From: PayPal <service@paypal.com>
+To: owner@example.com
+Subject: Alex Payer sent you =?utf-8?q?=2445=2E00=C2=A0USD?=
+Message-ID: <paypal-test-1@example.com>
+Date: Sun, 29 Nov 2026 15:00:00 +0000
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body><p>Shop Owner, here are the details.</p><p>Hello, Shop Owner</p><=
+p>Alex Payer sent you $45.00=C2=A0USD</p><p>ZR-PAY234</p><table><tr><td>Amoun=
+t</td><td>$45.00=C2=A0USD</td></tr><tr><td>Transaction date</td><td>November =
+29, 2026</td></tr><tr><td>Transaction ID</td><td>0TEST000000000001</td></tr><=
+/table><p><a href=3D'https://example.com/x'>Help &amp; Contact</a></p></body>=
+</html>

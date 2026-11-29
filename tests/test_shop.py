@@ -242,10 +242,11 @@ class TestRealProviderEmails(unittest.TestCase):
         ("venmo_received_code.eml", "venmo", 700, "ZR-ABCD23"),
         ("zelle_wells_fargo_received_code.eml", "zelle", 1800, "ZR-QWER23"),
         ("zelle_capital_one_received_code.eml", "zelle", 2000, "ZR-CAP123"),
+        ("paypal_received_code.eml", "paypal", 4500, "ZR-PAY234"),
     ]
 
     def test_real_emails(self):
-        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-CAP123", "ZR-ZZZZZZ"]
+        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-CAP123", "ZR-PAY234", "ZR-ZZZZZZ"]
         for name, method, amount, code in self.CASES:
             with self.subTest(name):
                 em = fixture(name)
@@ -567,7 +568,8 @@ class TestWalletExploits(TestShopFlows):
     async def test_real_fixtures_still_auto_verify(self):
         for name, amount in [("cashapp_received_code.eml", 8748), ("venmo_received_code.eml", 700),
                              ("zelle_wells_fargo_received_code.eml", 1800),
-                             ("zelle_capital_one_received_code.eml", 2000)]:
+                             ("zelle_capital_one_received_code.eml", 2000),
+                             ("paypal_received_code.eml", 4500)]:
             with self.subTest(name):
                 self.assertEqual(fixture(name).verified_amount_cents, amount)
 
@@ -799,3 +801,44 @@ class TestCapitalOneZelle(TestPrinPaymentRequests):
 
     async def test_no_max_on_request_amount(self):
         self.assertEqual(parse_money("25000"), 2500000)
+
+
+class TestPayPal(TestWalletExploits):
+    def _paypal(self, subject, body):
+        return make_email(from_addr="service@paypal.com", subject=subject, body=body, auth=gmail_auth("paypal.com"))
+
+    async def test_paypal_payment_auto_credits(self):
+        p = self.db.create_payment(42, "paypal", 4500, 4500, time.time() + 600)
+        self.db.update_payment(p["id"], code="ZR-PAY234")
+        p = self.db.get_payment(p["id"])
+        await self.shop._handle_email(fixture("paypal_received_code.eml"), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 4500)
+
+    async def test_echeck_goes_to_review(self):
+        p = self.db.create_payment(42, "paypal", 4000, 4000, time.time() + 600)
+        self.db.update_payment(p["id"], code="ZR-PAY234")
+        p = self.db.get_payment(p["id"])
+        em = fixture("paypal_echeck.eml")
+        self.assertTrue(em.authentic)
+        await self.shop._handle_email(em, {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 0)
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.REVIEW)
+
+    async def test_paypal_invoice_request_and_fee_do_not_auto_credit(self):
+        for subject, body in [
+            ("Mallory sent you an invoice for $50.00 USD", "Mallory sent you $50.00 USD {code}"),
+            ("Mallory requested $50.00 USD", "Mallory sent you $50.00 USD {code}"),
+            ("Mallory sent you a money request for $50.00 USD", "{code}"),
+            ("Mallory sent you $50.00 USD", "Amount $50.00 USD Fee -$1.75 USD {code}"),  # goods & services
+            ("Mallory sent you $50.00 USD", "Note: $50.00 paid you {code} but really $1.00"),
+        ]:
+            with self.subTest(subject):
+                p = self.db.create_payment(42, "paypal", 5000, 5000, time.time() + 600)
+                await self._assert_not_credited(self._paypal(subject, body.format(code=p["code"])), p)
+                self.db.update_payment(p["id"], status=sdb.CANCELLED)
+
+    async def test_paypal_from_other_address_needs_review(self):
+        p = self.db.create_payment(42, "paypal", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="member@paypal.com", subject="Mallory sent you $50.00 USD",
+                         body=p["code"], auth=gmail_auth("paypal.com"))
+        await self._assert_not_credited(raw, p)

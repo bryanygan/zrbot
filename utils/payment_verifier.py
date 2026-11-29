@@ -93,8 +93,18 @@ STRICT_RULES: dict[str, list[dict]] = {
         "amount_in": "text",
         "amount": re.compile(r"has just sent you money with Zelle in the amount of " + _AMT, re.IGNORECASE),
     }],
-    # PayPal: no real sample yet, so PayPal payments are never auto-credited;
-    # they always go to the owner for review.
+    # PayPal: "<Name> sent you $45.00 USD". The "You've got money" format is
+    # used for eChecks, which can still bounce, so it (and anything mentioning
+    # an eCheck) goes to review. Invoices ("sent you an invoice for $X") and
+    # money requests don't match the subject.
+    "paypal": [{
+        "senders": ("service@paypal.com",),
+        "sender_domains": (),
+        "subject": re.compile(r"^[^$\n]{1,100} sent you " + _AMT + r"\s*USD\s*$", re.IGNORECASE),
+        "amount_in": "subject",
+        "amount": re.compile(r" sent you " + _AMT + r"\s*USD\s*$", re.IGNORECASE),
+        "reject": re.compile(r"e-?check", re.IGNORECASE),
+    }],
 }
 
 
@@ -118,6 +128,8 @@ def strict_amount(method: str | None, from_addr: str, subject: str, text: str,
             continue
         if not rule["subject"].search(subject):
             continue
+        if rule.get("reject") and rule["reject"].search(subject + "\n" + text):
+            return None
         m = rule["amount"].search(subject if rule["amount_in"] == "subject" else text)
         if not m:
             continue
