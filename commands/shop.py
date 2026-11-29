@@ -38,7 +38,7 @@ from config import (
     OWNER_ID, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
-from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError
+from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_money_value
 from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
 from utils.shop_utils import (
@@ -158,6 +158,7 @@ class Shop:
         self.recent_unmatched: list[PaymentEmail] = []
         self._alert_times: dict[str, float] = {}
         self.gmail_error: str | None = None
+        self.stock_error: str | None = None
         self.last_check_at: float | None = None
         self._dashboard_fingerprint: str | None = None
         self._started = False
@@ -256,7 +257,9 @@ class Shop:
             stock = await self.otp.stock(svc["api_service"])
         except OTPError as exc:
             logger.warning("Stock check failed for %s: %s", service_key, exc)
+            self.stock_error = exc.message
             return cached[1] if cached else None
+        self.stock_error = None
         self._stock[service_key] = (time.time(), stock)
         return stock
 
@@ -816,9 +819,15 @@ class Shop:
                 items.extend(accounts)
                 if resp.get("track_id"):
                     track_ids.append(resp["track_id"])
-                cost_cents += round(float(resp.get("cost") or 0) * 100)
-                if resp.get("balance") is not None:
-                    last_provider_balance = float(resp["balance"])
+                try:
+                    cost_cents += round(parse_money_value(resp.get("cost") or 0, "cost") * 100)
+                except (TypeError, ValueError):
+                    logger.warning("Unexpected cost in purchase response: %r", resp.get("cost"))
+                try:
+                    if resp.get("balance") is not None:
+                        last_provider_balance = parse_money_value(resp["balance"], "balance")
+                except (TypeError, ValueError):
+                    logger.warning("Unexpected balance in purchase response: %r", resp.get("balance"))
                 remaining -= n
                 chunk += 1
 

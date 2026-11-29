@@ -175,6 +175,8 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
     )
     stocks = {key: await shop.get_stock(key, max_age=30) for key in s["services"]}
     e.add_field(name="Offers", value=offers_table(shop, stocks)[:1024], inline=False)
+    if shop.stock_error:
+        e.add_field(name="\u26a0\ufe0f Stock check failed", value=shop.stock_error[:1024], inline=False)
     methods = []
     for key in PAYMENT_METHOD_ORDER:
         m = s["payment_methods"][key]
@@ -778,6 +780,8 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
         s = shop.settings()
         stocks = {key: await shop.get_stock(key, max_age=0) for key in s["services"]}
         e = discord.Embed(title="\U0001f4e6 Stock", color=COLOR_ADMIN, description=offers_table(shop, stocks)[:4000])
+        if shop.stock_error:
+            e.add_field(name="\u26a0\ufe0f Stock check failed", value=shop.stock_error[:1024], inline=False)
         try:
             bal = await shop.otp.balance()
             e.add_field(name="oh-my-otp balance", value=f"${bal:.2f}")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 import aiohttp
 
@@ -39,6 +40,78 @@ def _error_message(payload) -> str:
         if detail:
             return str(detail)
     return str(payload)[:300]
+
+
+# Field names that may hold an offer's available count when the API returns an
+# object per offer (e.g. {"price": 0.2, "stock": 86, "bulk": null}).
+_COUNT_KEYS = ("stock", "in_stock", "instock", "available", "count", "qty", "quantity", "amount", "total", "remaining")
+_OFFER_KEYS = ("offer", "deal", "id", "name", "key", "product", "value")
+
+
+def _norm_keys(d: dict) -> dict:
+    return {re.sub(r"[\s-]+", "_", str(k).strip().lower()): v for k, v in d.items()}
+
+
+def parse_count(value) -> int:
+    """Turn whatever the API uses for a stock count into an int."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return max(int(value), 0)
+    if isinstance(value, str):
+        return max(int(float(value.strip() or 0)), 0)
+    if isinstance(value, dict):
+        lowered = _norm_keys(value)
+        for key in _COUNT_KEYS:
+            if key in lowered:
+                return parse_count(lowered[key])
+        numbers = [v for v in value.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if len(numbers) == 1:
+            return max(int(numbers[0]), 0)
+    if isinstance(value, list):
+        return len(value)
+    raise ValueError(f"unrecognised stock count: {value!r}"[:200])
+
+
+def _offer_key(key) -> str:
+    """'4', 4, 'cvs4', '$4', '$4 off' -> '4'."""
+    m = re.search(r"\d+", str(key))
+    if not m:
+        raise ValueError(f"unrecognised offer key: {key!r}")
+    return m.group(0)
+
+
+def parse_stock(data: dict, service: str) -> dict[str, int]:
+    stock = data.get("stock", data.get("data"))
+    if isinstance(stock, dict) and isinstance(stock.get(service), (dict, list)):
+        stock = stock[service]  # response nested under the service name
+    if isinstance(stock, list):  # [{"offer": 4, "stock": 86}, ...]
+        out: dict[str, int] = {}
+        for row in stock:
+            if not isinstance(row, dict):
+                raise ValueError(f"unrecognised stock row: {row!r}"[:200])
+            lowered = _norm_keys(row)
+            key = next((lowered[k] for k in _OFFER_KEYS if k in lowered), None)
+            out[_offer_key(key)] = parse_count(row)
+        return out
+    if not isinstance(stock, dict):
+        raise ValueError("no stock object in response")
+    return {_offer_key(k): parse_count(v) for k, v in stock.items()
+            if str(k).lower() not in ("status", "service", "message")}
+
+
+def parse_money_value(value, field: str) -> float:
+    if isinstance(value, dict):
+        lowered = _norm_keys(value)
+        for key in (field, "balance", "amount", "value", "usd"):
+            if key in lowered:
+                return parse_money_value(lowered[key], field)
+        raise ValueError(f"unrecognised {field}: {value!r}"[:200])
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"missing {field}")
+    return float(str(value).replace("$", "").replace(",", "").strip())
 
 
 class OTPClient:
@@ -91,12 +164,19 @@ class OTPClient:
 
     async def balance(self) -> float:
         data = await self._post("/balance", retries=1)
-        return float(data.get("balance", 0))
+        try:
+            return parse_money_value(data.get("balance"), "balance")
+        except (TypeError, ValueError) as exc:
+            logger.error("Unexpected /balance response: %r", data)
+            raise OTPError(0, f"unexpected balance format ({exc}): {str(data)[:300]}", data) from exc
 
     async def stock(self, service: str = "cvs") -> dict[str, int]:
         data = await self._post("/stock", {"service": service}, retries=1)
-        stock = data.get("stock") or {}
-        return {str(k): int(v or 0) for k, v in stock.items()}
+        try:
+            return parse_stock(data, service)
+        except (TypeError, ValueError) as exc:
+            logger.error("Unexpected /stock response: %r", data)
+            raise OTPError(0, f"unexpected stock format ({exc}): {str(data)[:300]}", data) from exc
 
     async def purchase(self, service: str, offer: str | int, qty: int, idempotency_key: str) -> dict:
         """Buy ``qty`` items. Retries network failures safely thanks to the idempotency key."""
