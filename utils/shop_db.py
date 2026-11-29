@@ -68,11 +68,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "topup_min_cents": 100,
     "topup_max_cents": 10000,
     "topup_presets_cents": [500, 1000, 2500, 5000],
+    "card_min_cents": 500,
     "card_fee_percent": 2.9,
     "card_fee_fixed_cents": 30,
     "payment_window_minutes": 60,
     "verify_timeout_minutes": 30,
     "provider_low_balance_cents": 500,
+    "topup_requests_per_hour": 5,
 }
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
@@ -362,6 +364,10 @@ class ShopDB:
             (user_id, *ACTIVE_PAYMENT_STATUSES),
         ))
 
+    def count_payments_since(self, user_id: int, since: float) -> int:
+        row = self._query_one("SELECT COUNT(*) AS n FROM payments WHERE user_id = ? AND created_at >= ?", (user_id, since))
+        return row["n"]
+
     def payments_for_user(self, user_id: int, limit: int = 10) -> list[dict]:
         rows = self._query("SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
         return [self._payment_row(r) for r in rows]
@@ -427,6 +433,8 @@ class ShopDB:
         """Record the order outcome and refund the undelivered part. Returns the new balance if refunded."""
         with self._tx() as c:
             row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            # Never refund more than was paid (staff may already have run /refund on it).
+            refund_cents = max(0, min(refund_cents, row["total_cents"] - row["refunded_cents"]))
             c.execute(
                 "UPDATE orders SET status = ?, delivered_qty = ?, items = ?, track_ids = ?, cost_cents = ?, "
                 "refunded_cents = refunded_cents + ?, error = ?, updated_at = ? WHERE id = ?",

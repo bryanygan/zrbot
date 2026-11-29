@@ -148,6 +148,9 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
         e.add_field(name="oh-my-otp balance", value=f"${bal:.2f}" if bal is not None else "❌ OTP_API_KEY not set", inline=True)
     except OTPError as exc:
         e.add_field(name="oh-my-otp balance", value=f"⚠️ {exc.message[:100]}", inline=True)
+    except Exception as exc:
+        logger.exception("Balance check crashed")
+        e.add_field(name="oh-my-otp balance", value=f"⚠️ {type(exc).__name__}: {str(exc)[:100]}", inline=True)
     if not shop.gmail.configured:
         gmail = "❌ not configured"
     elif shop.gmail_error:
@@ -186,7 +189,7 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
     e.add_field(
         name="Limits & timing",
         value=(f"Top up {fmt(s['topup_min_cents'])}–{fmt(s['topup_max_cents'])} · presets "
-               f"{', '.join(fmt(a) for a in s['topup_presets_cents'])}\n"
+               f"{', '.join(fmt(a) for a in s['topup_presets_cents'])} · card min {fmt(s['card_min_cents'])}\n"
                f"Card fee {s['card_fee_percent']}% + {fmt(s['card_fee_fixed_cents'])} · pay window "
                f"{s['payment_window_minutes']}m · verify timeout {s['verify_timeout_minutes']}m · "
                f"low-balance alert {fmt(s['provider_low_balance_cents'])}"),
@@ -494,18 +497,22 @@ class LimitsModal(discord.ui.Modal, title="Top-up limits"):
         self.max_in = discord.ui.TextInput(label="Maximum top up (USD)", default=f"{s['topup_max_cents'] / 100:.2f}", max_length=8)
         self.presets_in = discord.ui.TextInput(label="Preset buttons (comma-separated, max 4)",
                                                default=", ".join(f"{a / 100:g}" for a in s["topup_presets_cents"]), max_length=60)
-        for item in (self.min_in, self.max_in, self.presets_in):
+        self.card_min_in = discord.ui.TextInput(label="Minimum card top up (USD)",
+                                                default=f"{s['card_min_cents'] / 100:.2f}", max_length=8)
+        for item in (self.min_in, self.max_in, self.presets_in, self.card_min_in):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
         lo, hi = parse_money(self.min_in.value), parse_money(self.max_in.value)
         presets = [parse_money(x) for x in self.presets_in.value.split(",") if x.strip()]
-        if lo is None or hi is None or lo < 50 or hi < lo or any(p is None for p in presets):
+        card_min = parse_money(self.card_min_in.value)
+        if lo is None or hi is None or lo < 50 or hi < lo or any(p is None for p in presets) or card_min is None:
             return await interaction.response.send_message("Invalid values (minimum must be at least $0.50 and below the maximum).", ephemeral=True)
 
         def mutate(st):
             st["topup_min_cents"], st["topup_max_cents"] = lo, hi
             st["topup_presets_cents"] = sorted(set(presets))[:4]
+            st["card_min_cents"] = card_min
         self.shop.db.update_settings(mutate)
         await admin_home(self.shop, interaction, edit=True)
 
@@ -785,8 +792,9 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
         try:
             bal = await shop.otp.balance()
             e.add_field(name="oh-my-otp balance", value=f"${bal:.2f}")
-        except OTPError as exc:
-            e.add_field(name="oh-my-otp balance", value=f"⚠️ {exc.message[:200]}")
+        except Exception as exc:
+            msg = exc.message if isinstance(exc, OTPError) else f"{type(exc).__name__}: {exc}"
+            e.add_field(name="oh-my-otp balance", value=f"⚠️ {msg[:200]}")
         await interaction.followup.send(embed=e, ephemeral=True)
 
     @admin_command("payment", "Look up a top up by its code and approve / deny it")

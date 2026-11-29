@@ -259,6 +259,10 @@ class Shop:
             logger.warning("Stock check failed for %s: %s", service_key, exc)
             self.stock_error = exc.message
             return cached[1] if cached else None
+        except Exception as exc:  # never let a surprise API shape break the dashboard or /shopadmin
+            logger.exception("Stock check crashed for %s", service_key)
+            self.stock_error = f"{type(exc).__name__}: {exc}"[:500]
+            return cached[1] if cached else None
         self.stock_error = None
         self._stock[service_key] = (time.time(), stock)
         return stock
@@ -491,9 +495,13 @@ class Shop:
     async def _check_stripe(self) -> None:
         if not self.stripe.configured:
             return
-        for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING, sdb.REVIEW]):
+        now = time.time()
+        for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING, sdb.REVIEW, sdb.CANCELLED, sdb.EXPIRED],
+                                              since=now - LATE_EMAIL_WINDOW_SECONDS):
             if p["method"] != "card" or not p.get("stripe_session_id"):
                 continue
+            if p["status"] in (sdb.CANCELLED, sdb.EXPIRED) and now - (p["resolved_at"] or p["expires_at"]) > 86400:
+                continue  # closed long ago; Stripe sessions can't be paid after they expire
             try:
                 session = await self.stripe.get_checkout(p["stripe_session_id"])
             except StripeError as exc:
@@ -502,7 +510,7 @@ class Shop:
             if session.get("payment_status") == "paid":
                 await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
                                             email_summary=f"Stripe session {session.get('id')}")
-            elif session.get("status") == "expired" and p["status"] != sdb.REVIEW:
+            elif session.get("status") == "expired" and p["status"] in (sdb.AWAITING, sdb.CHECKING):
                 if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.EXPIRED, resolved_at=time.time()):
                     if p["status"] == sdb.CHECKING:
                         await self.dm(p["user_id"], embed=self.payment_embed(self.db.get_payment(p["id"])))
@@ -580,6 +588,18 @@ class Shop:
             return
 
         # AWAITING / CHECKING / REVIEW
+        if em.verified_amount_cents is None:
+            # Has the code, but isn't a recognised "money received" email (PayPal, a
+            # payment request/invoice, a note containing another amount, a new format...).
+            if self.db.mark_email(em.message_id, p["id"], "unverified"):
+                await self.send_review(
+                    p, "An email with this code arrived, but it couldn't be verified automatically "
+                       "(PayPal, an unrecognised format, a payment *request*/invoice, or a note containing "
+                       "another $ amount). **Check your account before approving.**",
+                    email=em,
+                )
+            return
+        found = em.verified_amount_cents
         if evaluate_match(found, p["charge_cents"]) == "ok":
             if self.db.mark_email(em.message_id, p["id"], "credited"):
                 await self.complete_payment(p, p["amount_cents"], resolved_by=None,
@@ -738,7 +758,8 @@ class Shop:
     # Purchases
     # ═══════════════════════════════════════════════════════════════════
 
-    async def purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int) -> PurchaseOutcome:
+    async def purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int,
+                       expected_unit_cents: int | None = None) -> PurchaseOutcome:
         s = self.settings()
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
@@ -747,6 +768,10 @@ class Shop:
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
+        if expected_unit_cents is not None and off["price_cents"] != expected_unit_cents:
+            return PurchaseOutcome(False, "Price changed",
+                                   f"The price just changed to **{fmt(off['price_cents'])}** each. "
+                                   "Please review your order again. You have **not** been charged.")
         if not self.otp.configured:
             await self.alert_owner("otp-missing", "⚠️ **Shop:** a customer tried to buy but `OTP_API_KEY` is not set.")
             return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
@@ -1010,7 +1035,7 @@ class Shop:
         view = ShopView()
         if balance >= total:
             embed.add_field(name="After purchase", value=fmt(balance - total), inline=True)
-            view.add_item(ConfirmPurchaseButton(service_key, offer, qty))
+            view.add_item(ConfirmPurchaseButton(service_key, offer, qty, unit))
         else:
             shortfall = total - balance
             topup = max(shortfall, s["topup_min_cents"])
@@ -1023,11 +1048,12 @@ class Shop:
         view.add_item(BackToOffersButton(service_key))
         return embed, view
 
-    async def confirm_purchase(self, interaction: discord.Interaction, service_key: str, offer: str, qty: int) -> None:
+    async def confirm_purchase(self, interaction: discord.Interaction, service_key: str, offer: str, qty: int,
+                               unit_cents: int | None = None) -> None:
         await interaction.response.defer()
         await interaction.edit_original_response(
             embed=discord.Embed(title="⏳ Processing your order…", color=COLOR_INFO), view=None)
-        outcome = await self.purchase(interaction.user, service_key, offer, qty)
+        outcome = await self.purchase(interaction.user, service_key, offer, qty, expected_unit_cents=unit_cents)
         await self._show_outcome(interaction, outcome, service_key, offer, qty)
 
     async def _show_outcome(self, interaction: discord.Interaction, outcome: PurchaseOutcome,
@@ -1090,7 +1116,11 @@ class Shop:
         embed = discord.Embed(title=f"\U0001f4b3 How do you want to pay {fmt(amount)}?", color=COLOR_INFO)
         lines = []
         view = ShopView()
+        card_min = int(s.get("card_min_cents") or 0)
         for key, m in self.enabled_methods(s):
+            if key == "card" and amount < card_min:
+                lines.append(f"{method_with_emoji(key, '~~' + m['label'] + '~~')} — card top ups start at {fmt(card_min)}")
+                continue
             if key == "card":
                 charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
                 lines.append(f"{method_with_emoji(key, '**' + m['label'] + '**')} — {fmt(charge)} (includes {fmt(charge - amount)} card fee)")
@@ -1107,10 +1137,15 @@ class Shop:
             return await _safe_respond(interaction, f"Top ups must be between {fmt(s['topup_min_cents'])} and {fmt(s['topup_max_cents'])}.")
         if method not in dict(self.enabled_methods(s)):
             return await _safe_respond(interaction, "That payment method isn't available right now.")
+        if method == "card" and amount < int(s.get("card_min_cents") or 0):
+            return await _safe_respond(interaction, f"Card top ups start at {fmt(s['card_min_cents'])}.")
         if self.db.active_payment_for_user(interaction.user.id):
             return await self.open_topup(interaction, edit=True)
-        await interaction.response.defer()
         now = time.time()
+        limit = int(s.get("topup_requests_per_hour") or 0)
+        if limit and not is_admin(interaction.user.id) and self.db.count_payments_since(interaction.user.id, now - 3600) >= limit:
+            return await _safe_respond(interaction, "You've started too many top ups recently. Please wait a bit and try again.")
+        await interaction.response.defer()
         window = int(s["payment_window_minutes"]) * 60
         if method == "card":
             charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
@@ -1162,6 +1197,18 @@ class Shop:
         p = self.db.get_payment(payment_id)
         if not p or p["user_id"] != interaction.user.id:
             return await _safe_respond(interaction, "This isn't your payment.")
+        await interaction.response.defer()
+        if p["method"] == "card" and p.get("stripe_session_id") and p["status"] in (sdb.AWAITING, sdb.CHECKING):
+            # They may have paid seconds ago: never cancel a paid checkout.
+            try:
+                session = await self.stripe.get_checkout(p["stripe_session_id"])
+            except StripeError:
+                session = {}
+            if session.get("payment_status") == "paid":
+                await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
+                                            email_summary=f"Stripe session {session.get('id')}")
+                p = self.db.get_payment(payment_id)
+                return await interaction.edit_original_response(embed=self.payment_embed(p), view=None)
         if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time()):
             if p["method"] == "card" and p.get("stripe_session_id"):
                 await self.stripe.expire_checkout(p["stripe_session_id"])
@@ -1169,7 +1216,7 @@ class Shop:
         note = None
         if p["status"] == sdb.CANCELLED:
             note = "If you already sent money, contact staff with your code."
-        await interaction.response.edit_message(embed=self.payment_embed(p, note=note), view=self.payment_view(p))
+        await interaction.edit_original_response(embed=self.payment_embed(p, note=note), view=self.payment_view(p))
 
     async def on_resume(self, interaction: discord.Interaction, payment_id: int) -> None:
         p = self.db.get_payment(payment_id)
@@ -1336,12 +1383,13 @@ class QuantityModal(discord.ui.Modal):
 
 
 class ConfirmPurchaseButton(discord.ui.Button):
-    def __init__(self, service_key: str, offer: str, qty: int):
+    def __init__(self, service_key: str, offer: str, qty: int, unit_cents: int | None = None):
         super().__init__(label="Confirm purchase", emoji="✅", style=discord.ButtonStyle.success)
-        self.service_key, self.offer, self.qty = service_key, offer, qty
+        self.service_key, self.offer, self.qty, self.unit_cents = service_key, offer, qty, unit_cents
 
     async def callback(self, interaction: discord.Interaction):
-        await run_safely(interaction, get_shop().confirm_purchase(interaction, self.service_key, self.offer, self.qty))
+        await run_safely(interaction, get_shop().confirm_purchase(interaction, self.service_key, self.offer, self.qty,
+                                                                  self.unit_cents))
 
 
 class BackToOffersButton(discord.ui.Button):
