@@ -1,3 +1,4 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=square.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TEST
 Authentication-Results: mx.google.com;       dkim=pass header.i=@square.com
  header.s=wn736irm2fmqbvfbvsytrvmdhwbxzys3 header.b="lcC/djBJ";      
  dkim=pass header.i=@amazonses.com header.s=hsbnp7p3ensaochzwyq5wwmceodymuwv

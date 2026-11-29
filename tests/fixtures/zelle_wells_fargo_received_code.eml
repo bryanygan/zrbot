@@ -1,3 +1,4 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=notify.wellsfargo.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TEST
 Authentication-Results: mx.google.com;       dkim=pass
  header.i=@notify.wellsfargo.com header.s=wfb1 header.b="RX7/onfN";      
  spf=pass (google.com: domain of alerts@notify.wellsfargo.com designates

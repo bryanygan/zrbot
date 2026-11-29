@@ -15,14 +15,18 @@ from utils.shop_db import ShopDB
 from utils.shop_utils import card_charge_cents, fmt, parse_money, payment_link, round_to
 
 
-def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=False, date=None):
+def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=False, date=None,
+               to="owner@gmail.com", signed_headers="from:to:subject:date"):
     msg = EmailMessage()
     if auth is not None:
         msg["Authentication-Results"] = auth
     if extra_auth is not None:
         msg["Authentication-Results"] = extra_auth
+    if signed_headers:
+        domain = from_addr.rsplit("@", 1)[-1].rstrip(">")
+        msg["DKIM-Signature"] = f"v=1; a=rsa-sha256; d={domain}; s=s1; h={signed_headers}; bh=x; b=x"
     msg["From"] = from_addr
-    msg["To"] = "owner@gmail.com"
+    msg["To"] = to
     msg["Subject"] = subject
     msg["Message-ID"] = f"<{time.time_ns()}@test>"
     msg["Date"] = (date or datetime.now(timezone.utc)).strftime("%a, %d %b %Y %H:%M:%S +0000")
@@ -325,6 +329,7 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = ShopDB(os.path.join(self.tmp.name, "shop.db"))
         self.shop = Shop(MagicMock(), db=self.db)
+        self.shop.recipients = {"owner@gmail.com", "owner@example.com"}
         self.shop.otp = MagicMock()
         self.shop.otp.configured = True
         self.shop.otp.stock = AsyncMock(return_value={"4": 86, "5": 49, "7": 0, "8": 31, "11": 0, "12": 0})
@@ -842,3 +847,47 @@ class TestPayPal(TestWalletExploits):
         raw = make_email(from_addr="member@paypal.com", subject="Mallory sent you $50.00 USD",
                          body=p["code"], auth=gmail_auth("paypal.com"))
         await self._assert_not_credited(raw, p)
+
+
+class TestReplayProtection(TestWalletExploits):
+    async def test_receipt_sent_to_another_account_is_not_credited(self):
+        # Customer pays their own second Venmo with the code, then replays that genuine email to us.
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Alt Account paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), to="customer-alt@gmail.com")
+        await self._assert_not_credited(raw, p)
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.REVIEW)
+        self.assertIn("not addressed", self.db.get_payment(p["id"])["review_reason"])
+
+    async def test_unsigned_to_header_is_not_trusted(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Alt Account paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), signed_headers="from:subject:date")
+        await self._assert_not_credited(raw, p)
+
+    async def test_gmail_alias_forms_still_match(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), to="Owner <O.W.N.E.R+shop@googlemail.com>")
+        await self.shop._handle_email(parse_email(raw), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 5000)
+
+    async def test_name_prefix_with_digits_or_symbols_needs_review(self):
+        for subject in ("Mallory 2 paid you $50.00", "Mallory: paid you $50.00"):
+            with self.subTest(subject):
+                p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+                raw = make_email(from_addr="venmo@venmo.com", subject=subject, body=p["code"], auth=gmail_auth("venmo.com"))
+                await self._assert_not_credited(raw, p)
+                self.db.update_payment(p["id"], status=sdb.CANCELLED)
+
+    async def test_paypal_needs_transaction_block_and_spaced_echeck_rejected(self):
+        p = self.db.create_payment(42, "paypal", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="service@paypal.com", subject="Sam Payer sent you $50.00 USD",
+                         body=f"Sam Payer sent you $50.00 USD {p['code']}", auth=gmail_auth("paypal.com"))
+        await self._assert_not_credited(raw, p)  # no "Transaction ID" block
+        q = self.db.create_payment(43, "paypal", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="service@paypal.com", subject="Sam Payer sent you $50.00 USD",
+                         body=f"Sam Payer sent you $50.00 USD Transaction ID 1 sent as an e - Check {q['code']}",
+                         auth=gmail_auth("paypal.com"))
+        await self.shop._handle_email(parse_email(raw), {q["code"]: q})
+        self.assertEqual(self.db.get_balance(43), 0)

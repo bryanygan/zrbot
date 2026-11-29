@@ -49,6 +49,9 @@ OTP_API_BASE = os.getenv('OTP_API_BASE', 'https://dev.oh-my-otp.com')
 GMAIL_ADDRESS = os.getenv('GMAIL_ADDRESS', '')
 GMAIL_APP_PASSWORD = os.getenv('GMAIL_APP_PASSWORD', '')
 GMAIL_FOLDER = os.getenv('GMAIL_FOLDER', '[Gmail]/All Mail')
+# Payment emails only auto-credit when addressed (in the provider-signed To:
+# header) to GMAIL_ADDRESS or one of these extra addresses (comma-separated).
+PAYMENT_RECIPIENTS = {a.strip().lower() for a in os.getenv('PAYMENT_RECIPIENTS', '').split(',') if a.strip()}
 
 # Stripe secret key (sk_live_... or a restricted rk_live_... key). Card
 # top-ups are hidden when this is empty.

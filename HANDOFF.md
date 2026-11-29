@@ -220,6 +220,7 @@ expired / cancelled ── late matching email ──▶ review
 | `STRIPE_SECRET_KEY` | For card | Restricted key with **Checkout Sessions: Write**. No webhook needed |
 | `SHOP_LOG_CHANNEL_ID` | No | Staff activity log channel |
 | `SHOP_ADMIN_IDS` | No | Extra admin user IDs, comma-separated |
+| `PAYMENT_RECIPIENTS` | No | Extra addresses payment emails may be sent to (besides `GMAIL_ADDRESS`), comma-separated. Only needed if a provider emails a different address that forwards into this inbox |
 
 Pre-existing variables (`DISCORD_TOKEN`, `GUILD_ID`, `OWNER_ID`, `TRACKING_ENABLED`, USPS keys, etc.) are unchanged. `requirements.txt` is unchanged; IMAP is in the standard library and Stripe/oh-my-otp use `aiohttp`.
 
@@ -265,7 +266,9 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 - Card top-ups have a **$5 minimum** (`card_min_cents`, editable in `/shopadmin` → Limits).
 - Top-up requests are limited per user per hour (`topup_requests_per_hour`, default 5; admins exempt; edit through settings JSON).
 - `/shopadmin` and `/stock` catch any stock/balance parsing exception and show it, so they can't crash.
-- Regression tests: `tests/test_shop.py::TestWalletExploits`.
+- **Recipient binding (replay protection, Nov 29 2026):** a genuine provider receipt for money the customer sent to *their own* second account could be re-sent to the owner's Gmail with DKIM still passing. Auto-credit now also requires the `To:` address to be `GMAIL_ADDRESS` (or `PAYMENT_RECIPIENTS`, comma-separated env; Gmail dots/+tags normalized) **and** the provider's DKIM signature `h=` to cover `To`. All real samples from every provider sign `To` and are addressed to `GMAIL_ADDRESS` (verified). Otherwise the email goes to review with a ⚠️ "not addressed to your account" reason (`outcome = "wrong_recipient"`).
+- Venmo/PayPal subject name prefixes are limited to letters, spaces and `. ' -`; PayPal also needs the body "sent you $X USD … Transaction ID" block; the eCheck check ignores spacing.
+- Regression tests: `tests/test_shop.py::TestWalletExploits`, `TestReplayProtection`, `TestPayPal`.
 
 ## 9. Backburner (requested, NOT implemented)
 

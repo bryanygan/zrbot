@@ -35,7 +35,7 @@ from discord.ext import commands, tasks
 
 from config import (
     GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
-    OWNER_ID, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
+    OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
 from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_money_value
@@ -153,6 +153,8 @@ class Shop:
         self.otp = OTPClient(OTP_API_KEY, OTP_API_BASE)
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
+        # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
+        self.recipients: set[str] = {a for a in {GMAIL_ADDRESS.strip().lower()} | PAYMENT_RECIPIENTS if a}
         self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.check_lock = asyncio.Lock()
         self._stock: dict[str, tuple[float, dict[str, int]]] = {}
@@ -599,6 +601,19 @@ class Shop:
             return
 
         # AWAITING / CHECKING / REVIEW
+        if em.verified_amount_cents is not None and not em.addressed_to(self.recipients):
+            # A genuine receipt sent to someone else's account (e.g. the customer paying
+            # their own second account) and then forwarded/replayed to this inbox.
+            logger.warning("Payment email for %s not provably addressed to us (to=%s, signed=%s)",
+                           p["code"], em.to_addrs, em.to_signed)
+            if self.db.mark_email(em.message_id, p["id"], "wrong_recipient"):
+                await self.send_review(
+                    p, "⚠️ A payment email with this code was **not addressed to your account** (or its recipient "
+                       "isn't covered by the provider's signature). It may be a forwarded/replayed receipt for a "
+                       "payment the customer sent to themselves. **Only approve if the money is in your account.**",
+                    email=em,
+                )
+            return
         if em.verified_amount_cents is None:
             # Has the code, but isn't a recognised "money received" email (PayPal, a
             # payment request/invoice, a note containing another amount, a new format...).
