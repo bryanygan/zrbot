@@ -22,7 +22,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import getaddresses, parseaddr, parsedate_to_datetime
 
 logger = logging.getLogger("zrbot.payments.email")
 
@@ -59,6 +59,8 @@ INCOMING_PATTERNS: dict[str, re.Pattern] = {
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _AMT = r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+# A payer's display name at the start of a subject: letters, spaces and . ' - only.
+_NAME = r"(?:[^\W\d_]|[ .'\-]){1,100}"
 
 # Strict, provider-specific rules for AUTO-crediting. Everything here is text
 # the provider writes itself (sender, subject, the opening line), never the
@@ -76,7 +78,7 @@ STRICT_RULES: dict[str, list[dict]] = {
     "venmo": [{
         "senders": ("venmo@venmo.com",),
         "sender_domains": (),
-        "subject": re.compile(r"^[^$\n]{1,100} paid you " + _AMT + r"\s*$", re.IGNORECASE),
+        "subject": re.compile(r"^" + _NAME + r" paid you " + _AMT + r"\s*$", re.IGNORECASE),
         "amount_in": "subject",
         "amount": re.compile(r" paid you " + _AMT + r"\s*$", re.IGNORECASE),
     }],
@@ -100,10 +102,11 @@ STRICT_RULES: dict[str, list[dict]] = {
     "paypal": [{
         "senders": ("service@paypal.com",),
         "sender_domains": (),
-        "subject": re.compile(r"^[^$\n]{1,100} sent you " + _AMT + r"\s*USD\s*$", re.IGNORECASE),
+        "subject": re.compile(r"^" + _NAME + r" sent you " + _AMT + r"\s*USD\s*$", re.IGNORECASE),
         "amount_in": "subject",
         "amount": re.compile(r" sent you " + _AMT + r"\s*USD\s*$", re.IGNORECASE),
-        "reject": re.compile(r"e-?check", re.IGNORECASE),
+        "require": re.compile(r" sent you " + _AMT + r"\s*USD.*Transaction ID", re.IGNORECASE | re.DOTALL),
+        "reject": re.compile(r"e\s*-?\s*check", re.IGNORECASE),
     }],
 }
 
@@ -128,7 +131,10 @@ def strict_amount(method: str | None, from_addr: str, subject: str, text: str,
             continue
         if not rule["subject"].search(subject):
             continue
-        if rule.get("reject") and rule["reject"].search(subject + "\n" + text):
+        flat = re.sub(r"\s+", " ", subject + "\n" + text)
+        if rule.get("reject") and rule["reject"].search(flat):
+            return None
+        if rule.get("require") and not rule["require"].search(flat):
             return None
         m = rule["amount"].search(subject if rule["amount_in"] == "subject" else text)
         if not m:
@@ -138,6 +144,37 @@ def strict_amount(method: str | None, from_addr: str, subject: str, text: str,
             return None
         return amount
     return None
+
+
+def normalize_address(addr: str) -> str:
+    """Lowercase; for Gmail, drop dots and +tags so aliases compare equal."""
+    addr = (addr or "").strip().lower()
+    if "@" not in addr:
+        return addr
+    local, domain = addr.rsplit("@", 1)
+    if domain in ("gmail.com", "googlemail.com"):
+        local = local.split("+", 1)[0].replace(".", "")
+        domain = "gmail.com"
+    return f"{local}@{domain}"
+
+
+def to_header_signed(dkim_signatures: list[str], from_domain: str) -> bool:
+    """True if a DKIM signature from the provider's own domain covers the To header.
+
+    Gmail has already checked the signature (is_authenticated); this makes sure
+    the recipient address is part of what was signed, so a genuine receipt sent
+    to someone else can't be replayed to us with an edited To: line.
+    """
+    base = next((b for b in ALL_DOMAINS if domain_matches(from_domain, b)), None)
+    if base is None:
+        return False
+    for sig in dkim_signatures:
+        flat = re.sub(r"\s+", "", sig)
+        d = re.search(r"(?:^|;)d=([^;]+)", flat)
+        h = re.search(r"(?:^|;)h=([^;]+)", flat)
+        if d and h and domain_matches(d.group(1), base) and "to" in [x.lower() for x in h.group(1).split(":")]:
+            return True
+    return False
 
 
 def domain_matches(domain: str, base: str) -> bool:
@@ -225,6 +262,13 @@ class PaymentEmail:
     incoming: bool = False
     # Set only when the email passes STRICT_RULES; the only amount trusted for auto-credit.
     verified_amount_cents: int | None = None
+    to_addrs: list[str] = field(default_factory=list)  # normalized To: addresses
+    to_signed: bool = False  # the provider's DKIM signature covers To:
+
+    def addressed_to(self, recipients) -> bool:
+        """True if this email was sent (provably) to one of ``recipients``."""
+        wanted = {normalize_address(r) for r in recipients if r}
+        return self.to_signed and any(a in wanted for a in self.to_addrs)
 
     @property
     def normalized(self) -> str:
@@ -279,6 +323,8 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
     auth = [str(h) for h in (msg.get_all("Authentication-Results") or [])]
     method = method_for_domain(from_domain)
     amounts = extract_amounts(subject + "\n" + text)
+    to_addrs = [normalize_address(a) for _, a in getaddresses([str(x) for x in (msg.get_all("To") or [])]) if a]
+    dkim = [str(h) for h in (msg.get_all("DKIM-Signature") or [])]
     return PaymentEmail(
         uid=uid,
         message_id=message_id,
@@ -294,6 +340,8 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         amounts=amounts,
         incoming=is_incoming(method, subject, text),
         verified_amount_cents=strict_amount(method, from_addr, subject, text, amounts),
+        to_addrs=to_addrs,
+        to_signed=to_header_signed(dkim, from_domain),
     )
 
 
