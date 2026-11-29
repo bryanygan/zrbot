@@ -1,0 +1,325 @@
+"""Gmail payment-notification verification.
+
+Reads payment notification emails (Cash App, Venmo, PayPal, Zelle via Wells
+Fargo) over IMAP and matches them to pending payment codes.
+
+Safety rules:
+* Only emails whose From domain belongs to a known payment provider are used.
+* The sender must be authenticated by Gmail itself: the top-most
+  ``Authentication-Results`` header (added by mx.google.com on receipt) must
+  show DMARC or DKIM passing for that provider's domain. A forged "you got
+  paid" email from anyone else fails this check.
+* An email can only ever credit one payment (tracked in ``processed_emails``).
+"""
+
+from __future__ import annotations
+
+import email
+import email.policy
+import html
+import imaplib
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parseaddr, parsedate_to_datetime
+
+logger = logging.getLogger("zrbot.payments.email")
+
+# Which sender domains count as which payment method.
+PROVIDER_DOMAINS: dict[str, tuple[str, ...]] = {
+    "cashapp": ("square.com", "cash.app", "squareup.com"),
+    "venmo": ("venmo.com",),
+    "paypal": ("paypal.com",),
+    "zelle": ("wellsfargo.com",),
+}
+
+ALL_DOMAINS: tuple[str, ...] = tuple(d for ds in PROVIDER_DOMAINS.values() for d in ds)
+
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+AMOUNT_RE = re.compile(r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)")
+KEYWORD_AMOUNT_RE = re.compile(
+    r"(?:amount|received|paid you|sent you|were sent|you've got|you got)[^$]{0,80}"
+    r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
+    re.IGNORECASE,
+)
+
+
+# Wording that only appears on money *received* notices. Outgoing receipts
+# ("You paid ...", "You sent money with Zelle") never match, so a refund you
+# send with a customer's code in the note can't credit their wallet.
+INCOMING_PATTERNS: dict[str, re.Pattern] = {
+    "cashapp": re.compile(r"you were sent|paid you|payment received", re.IGNORECASE),
+    "venmo": re.compile(r"paid you", re.IGNORECASE),
+    "zelle": re.compile(r"you received money|sent you", re.IGNORECASE),
+    "paypal": re.compile(r"you've got money|you received|sent you", re.IGNORECASE),
+}
+
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def is_incoming(method: str | None, subject: str, text: str) -> bool:
+    pattern = INCOMING_PATTERNS.get(method or "")
+    return bool(pattern and pattern.search(subject + "\n" + text))
+
+
+def domain_matches(domain: str, base: str) -> bool:
+    domain = domain.lower().strip(".")
+    return domain == base or domain.endswith("." + base)
+
+
+def method_for_domain(domain: str) -> str | None:
+    for method, bases in PROVIDER_DOMAINS.items():
+        if any(domain_matches(domain, b) for b in bases):
+            return method
+    return None
+
+
+def _to_cents(num: str) -> int:
+    num = num.replace(",", "")
+    if "." in num:
+        whole, frac = num.split(".", 1)
+        frac = (frac + "00")[:2]
+    else:
+        whole, frac = num, "00"
+    return int(whole or 0) * 100 + int(frac)
+
+
+def extract_amounts(text: str) -> list[int]:
+    return [_to_cents(m.group(1)) for m in AMOUNT_RE.finditer(text)]
+
+
+def primary_amount(subject: str, text: str) -> int | None:
+    """Best guess at the amount received: subject first, then "amount/received ... $X", then first $X."""
+    subj = extract_amounts(subject)
+    if subj:
+        return subj[0]
+    m = KEYWORD_AMOUNT_RE.search(text)
+    if m:
+        return _to_cents(m.group(1))
+    amounts = extract_amounts(text)
+    return amounts[0] if amounts else None
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
+
+
+def html_to_text(raw: str) -> str:
+    raw = re.sub(r"(?is)<(script|style|head).*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</td>", "\n", raw)
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    return re.sub(r"[ \t\r\f\v]+", " ", html.unescape(raw))
+
+
+def is_authenticated(auth_results: list[str], from_domain: str) -> bool:
+    """Check the top-most Gmail Authentication-Results header for this sender."""
+    if not auth_results or not from_domain:
+        return False
+    top = auth_results[0]
+    if not top.strip().lower().startswith("mx.google.com"):
+        return False
+    base = next((b for b in ALL_DOMAINS if domain_matches(from_domain, b)), None)
+    if base is None:
+        return False
+    for m in re.finditer(r"dmarc=pass[^;]*?header\.from=([A-Za-z0-9.-]+)", top, re.IGNORECASE):
+        if domain_matches(m.group(1), base) and m.group(1).lower() == from_domain.lower():
+            return True
+    for m in re.finditer(r"dkim=pass[^;]*?header\.[id]=@?([A-Za-z0-9.-]+)", top, re.IGNORECASE):
+        if domain_matches(m.group(1), base):
+            return True
+    return False
+
+
+@dataclass
+class PaymentEmail:
+    uid: str
+    message_id: str
+    from_addr: str
+    from_name: str
+    from_domain: str
+    subject: str
+    text: str
+    received_at: datetime | None
+    authentic: bool
+    method: str | None
+    amount_cents: int | None
+    amounts: list[int] = field(default_factory=list)
+    incoming: bool = False
+
+    @property
+    def normalized(self) -> str:
+        # Drop links first: receipt/tracking URLs are long random strings.
+        return normalize(URL_RE.sub(" ", self.subject + " " + self.text))
+
+    def find_code(self, codes: list[str]) -> str | None:
+        norm = self.normalized
+        for code in codes:
+            if normalize(code) in norm:
+                return code
+        return None
+
+    def snippet(self, length: int = 300) -> str:
+        body = re.sub(r"\s+", " ", self.text).strip()
+        return body[:length] + ("…" if len(body) > length else "")
+
+    def summary(self) -> str:
+        amt = f"${self.amount_cents / 100:.2f}" if self.amount_cents is not None else "?"
+        when = self.received_at.strftime("%Y-%m-%d %H:%M UTC") if self.received_at else "?"
+        return f"{self.method or '?'} | {amt} | {self.subject[:120]} | {when}"
+
+
+def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    from_name, from_addr = parseaddr(str(msg.get("From", "")))
+    from_domain = from_addr.rsplit("@", 1)[-1].lower() if "@" in from_addr else ""
+    subject = str(msg.get("Subject", "") or "")
+    message_id = str(msg.get("Message-ID", "") or "").strip() or f"uid:{uid}"
+    try:
+        received_at = parsedate_to_datetime(str(msg.get("Date"))) if msg.get("Date") else None
+        if received_at and received_at.tzinfo is None:
+            received_at = received_at.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        received_at = None
+
+    plain_parts, html_parts = [], []
+    for part in msg.walk():
+        if part.is_multipart() or part.get_content_disposition() == "attachment":
+            continue
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html"):
+            continue
+        try:
+            content = part.get_content()
+        except Exception:
+            payload = part.get_payload(decode=True) or b""
+            content = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        (plain_parts if ctype == "text/plain" else html_parts).append(content)
+    text = "\n".join(plain_parts + [html_to_text(h) for h in html_parts])
+
+    auth = [str(h) for h in (msg.get_all("Authentication-Results") or [])]
+    return PaymentEmail(
+        uid=uid,
+        message_id=message_id,
+        from_addr=from_addr,
+        from_name=from_name,
+        from_domain=from_domain,
+        subject=subject,
+        text=text,
+        received_at=received_at,
+        authentic=is_authenticated(auth, from_domain),
+        method=method_for_domain(from_domain),
+        amount_cents=primary_amount(subject, text),
+        amounts=extract_amounts(subject + "\n" + text),
+        incoming=is_incoming(method_for_domain(from_domain), subject, text),
+    )
+
+
+def imap_date(dt: datetime) -> str:
+    return f"{dt.day:02d}-{_MONTHS[dt.month - 1]}-{dt.year}"
+
+
+def _from_criteria(domains: tuple[str, ...]) -> list[str]:
+    terms: list[str] = []
+    for d in domains:
+        terms += ["FROM", f'"{d}"']
+    return ["OR"] * (len(domains) - 1) + terms
+
+
+class GmailWatcher:
+    """Blocking IMAP client. Call its methods via ``asyncio.to_thread``."""
+
+    def __init__(self, address: str, app_password: str, folder: str = "[Gmail]/All Mail",
+                 host: str = "imap.gmail.com"):
+        self.address = address
+        self.app_password = app_password.replace(" ", "")
+        self.folder = folder
+        self.host = host
+        self._imap: imaplib.IMAP4_SSL | None = None
+        self._uidvalidity: str | None = None
+        self._seen: set[str] = set()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.address and self.app_password)
+
+    def _connect(self) -> None:
+        imap = imaplib.IMAP4_SSL(self.host, 993, timeout=30)
+        imap.login(self.address, self.app_password)
+        typ, _ = imap.select(f'"{self.folder}"', readonly=True)
+        if typ != "OK":
+            logger.warning("Could not open %s, falling back to INBOX", self.folder)
+            typ, _ = imap.select("INBOX", readonly=True)
+            if typ != "OK":
+                raise imaplib.IMAP4.error("could not select a mailbox")
+        _, data = imap.response("UIDVALIDITY")
+        validity = data[0].decode() if data and data[0] else None
+        if validity != self._uidvalidity:
+            self._seen.clear()
+            self._uidvalidity = validity
+        self._imap = imap
+
+    def close(self) -> None:
+        if self._imap is not None:
+            try:
+                self._imap.logout()
+            except Exception:
+                pass
+            self._imap = None
+
+    def check_login(self) -> None:
+        """Raise if the credentials don't work."""
+        self.close()
+        self._connect()
+
+    def fetch_new(self, since: datetime) -> list[PaymentEmail]:
+        """Return provider emails received since ``since`` that this watcher hasn't returned before."""
+        for attempt in range(2):
+            try:
+                return self._fetch_new(since)
+            except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+                logger.warning("IMAP error (attempt %d): %s", attempt + 1, exc)
+                self.close()
+                if attempt == 1:
+                    raise
+        return []
+
+    def _fetch_new(self, since: datetime) -> list[PaymentEmail]:
+        if self._imap is None:
+            self._connect()
+        else:
+            self._imap.noop()
+        assert self._imap is not None
+        criteria = ["SINCE", imap_date(since - timedelta(days=1))] + _from_criteria(ALL_DOMAINS)
+        typ, data = self._imap.uid("SEARCH", *criteria)
+        if typ != "OK":
+            raise imaplib.IMAP4.error(f"search failed: {data}")
+        uids = [u.decode() for u in (data[0] or b"").split()]
+        new = [u for u in uids if u not in self._seen]
+        results: list[PaymentEmail] = []
+        for i in range(0, len(new), 25):
+            chunk = new[i:i + 25]
+            typ, msgdata = self._imap.uid("FETCH", ",".join(chunk), "(BODY.PEEK[])")
+            if typ != "OK":
+                raise imaplib.IMAP4.error(f"fetch failed: {msgdata}")
+            for item in msgdata:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                m = re.search(rb"UID (\d+)", item[0])
+                uid = m.group(1).decode() if m else ""
+                try:
+                    parsed = parse_email(item[1], uid)
+                except Exception as exc:  # never let one bad email stop the loop
+                    logger.warning("Failed to parse email uid=%s: %s", uid, exc)
+                    continue
+                if parsed.received_at and parsed.received_at < since - timedelta(hours=1):
+                    continue
+                results.append(parsed)
+            self._seen.update(chunk)
+        return results
+
+
+def evaluate_match(found_cents: int | None, expected_cents: int) -> str:
+    """'ok' when the amount received equals what was requested, else 'mismatch'."""
+    return "ok" if found_cents == expected_cents else "mismatch"

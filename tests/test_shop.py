@@ -1,0 +1,472 @@
+"""Tests for the shop: wallet storage, payment email matching and purchase flow."""
+
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from unittest.mock import AsyncMock, MagicMock
+
+from utils import shop_db as sdb
+from utils.otp_client import OTPError
+from utils.payment_verifier import extract_amounts, is_authenticated, parse_email, primary_amount
+from utils.shop_db import ShopDB
+from utils.shop_utils import card_charge_cents, fmt, parse_money, payment_link, round_to
+
+
+def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=False, date=None):
+    msg = EmailMessage()
+    if auth is not None:
+        msg["Authentication-Results"] = auth
+    if extra_auth is not None:
+        msg["Authentication-Results"] = extra_auth
+    msg["From"] = from_addr
+    msg["To"] = "owner@gmail.com"
+    msg["Subject"] = subject
+    msg["Message-ID"] = f"<{time.time_ns()}@test>"
+    msg["Date"] = (date or datetime.now(timezone.utc)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    if html:
+        msg.set_content("plain fallback")
+        msg.add_alternative(body, subtype="html")
+    else:
+        msg.set_content(body)
+    return msg.as_bytes()
+
+
+def gmail_auth(domain):
+    return (f"mx.google.com; dkim=pass header.i=@{domain} header.s=s1 header.b=abc; "
+            f"spf=pass (google.com: domain of x@{domain} designates 1.2.3.4) smtp.mailfrom=x@{domain}; "
+            f"dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from={domain}")
+
+
+class TestShopUtils(unittest.TestCase):
+    def test_fmt_and_parse(self):
+        self.assertEqual(fmt(150), "$1.50")
+        self.assertEqual(fmt(-205), "-$2.05")
+        self.assertEqual(parse_money("$12.5"), 1250)
+        self.assertEqual(parse_money("7"), 700)
+        self.assertEqual(parse_money("1,000.00"), 100000)
+        self.assertIsNone(parse_money("abc"))
+        self.assertIsNone(parse_money("1.234"))
+        self.assertIsNone(parse_money("-5"))
+
+    def test_card_fee_leaves_requested_amount_after_stripe_fee(self):
+        for amount in (100, 1000, 2000, 10000):
+            charge = card_charge_cents(amount, 2.9, 30)
+            stripe_fee = round(charge * 0.029) + 30
+            self.assertGreaterEqual(charge - stripe_fee, amount)
+            self.assertLessEqual(charge - stripe_fee - amount, 1)
+        self.assertEqual(card_charge_cents(2000, 2.9, 30), 2091)
+
+    def test_payment_links(self):
+        self.assertEqual(payment_link("cashapp", "$bygan", 1000, "ZR-AAAAAA"), "https://cash.app/$bygan/10.00")
+        self.assertIn("recipients=bghype", payment_link("venmo", "@bghype", 1000, "ZR-AAAAAA"))
+        self.assertIn("note=ZR-AAAAAA", payment_link("venmo", "@bghype", 1000, "ZR-AAAAAA"))
+        self.assertEqual(payment_link("paypal", "paypal.me/BGHype", 550, "x"), "https://paypal.me/BGHype/5.50USD")
+        self.assertIsNone(payment_link("zelle", "priinplup@gmail.com", 550, "x"))
+
+    def test_round_to(self):
+        self.assertEqual(round_to(60, 25), 75)
+        self.assertEqual(round_to(75, 25), 75)
+
+
+class TestShopDB(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ShopDB(os.path.join(self.tmp.name, "shop.db"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_settings_defaults_and_update(self):
+        s = self.db.get_settings()
+        self.assertEqual(s["services"]["cvs"]["offers"]["8"]["price_cents"], 150)
+        self.db.update_settings(lambda st: st["services"]["cvs"]["offers"]["8"].__setitem__("price_cents", 175))
+        s = self.db.get_settings()
+        self.assertEqual(s["services"]["cvs"]["offers"]["8"]["price_cents"], 175)
+        self.assertEqual(s["services"]["cvs"]["offers"]["4"]["price_cents"], 50)  # untouched
+
+    def test_wallet_never_negative(self):
+        self.assertEqual(self.db.adjust_balance(1, 500, "topup"), 500)
+        self.assertIsNone(self.db.adjust_balance(1, -600, "purchase"))
+        self.assertEqual(self.db.get_balance(1), 500)
+        self.assertEqual(self.db.adjust_balance(1, -600, "x", clamp=True), 0)
+        self.db.set_balance(1, 1234, actor_id=9)
+        self.assertEqual(self.db.get_balance(1), 1234)
+        self.assertEqual(sum(r["delta_cents"] for r in self.db.ledger_for(1, 50)), 1234)
+
+    def test_order_charge_and_partial_refund(self):
+        self.db.adjust_balance(1, 1000, "topup")
+        self.assertIsNone(self.db.create_order_and_charge(1, "cvs", "8", 7, 150))  # $10.50 > $10
+        self.assertEqual(self.db.orders_for_user(1), [])  # rolled back
+        order = self.db.create_order_and_charge(1, "cvs", "8", 4, 150)
+        self.assertEqual(self.db.get_balance(1), 400)
+        new = self.db.finish_order(order["id"], status=sdb.ORDER_PARTIAL, delivered_qty=3, items=[{}, {}, {}],
+                                   track_ids=["t"], cost_cents=150, refund_cents=150, error="stock")
+        self.assertEqual(new, 550)
+        refunded, bal = self.db.refund_order(order["id"], None, actor_id=9, note="x")
+        self.assertEqual((refunded, bal), (450, 1000))
+        self.assertEqual(self.db.refund_order(order["id"], None, actor_id=9, note="x"), (0, 1000))
+        self.assertEqual(self.db.get_order(order["id"])["status"], sdb.ORDER_REFUNDED)
+
+    def test_payment_completes_once(self):
+        p = self.db.create_payment(1, "venmo", 1000, 1000, time.time() + 60)
+        self.assertTrue(p["code"].startswith("ZR-"))
+        self.assertEqual(self.db.complete_payment(p["id"], 1000, resolved_by=None), 1000)
+        self.assertIsNone(self.db.complete_payment(p["id"], 1000, resolved_by=None))
+        self.assertEqual(self.db.get_balance(1), 1000)
+
+    def test_transition_and_active_payment(self):
+        p = self.db.create_payment(1, "zelle", 500, 500, time.time() + 60, intent={"service": "cvs", "offer": "8", "qty": 2})
+        self.assertEqual(self.db.active_payment_for_user(1)["id"], p["id"])
+        self.assertEqual(self.db.get_payment(p["id"])["intent"]["qty"], 2)
+        self.assertTrue(self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CHECKING, claimed_at=time.time()))
+        self.assertFalse(self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED))
+        self.db.update_payment(p["id"], intent=None)
+        self.assertIsNone(self.db.get_payment(p["id"])["intent"])
+
+    def test_mark_email_once(self):
+        self.assertTrue(self.db.mark_email("<a>", 1, "credited"))
+        self.assertFalse(self.db.mark_email("<a>", 1, "credited"))
+        self.assertTrue(self.db.email_processed("<a>"))
+
+
+class TestEmailParsing(unittest.TestCase):
+    def test_amounts(self):
+        self.assertEqual(extract_amounts("paid you $1,234.5 and $3"), [123450, 300])
+        self.assertEqual(primary_amount("John paid you $12.00", "balance $500.00"), 1200)
+        self.assertEqual(primary_amount("You received money with Zelle", "Hi\nAmount: $25.00\nBalance $900"), 2500)
+
+    def test_authentic_venmo_email_with_code(self):
+        raw = make_email(from_addr="Venmo <venmo@venmo.com>", subject="John Smith paid you $10.00",
+                         body="John Smith paid you $10.00\nzr k7q3pm\n", auth=gmail_auth("venmo.com"))
+        em = parse_email(raw, "1")
+        self.assertTrue(em.authentic)
+        self.assertEqual(em.method, "venmo")
+        self.assertEqual(em.amount_cents, 1000)
+        self.assertEqual(em.find_code(["ZR-AAAAAA", "ZR-K7Q3PM"]), "ZR-K7Q3PM")
+
+    def test_cashapp_html_email(self):
+        raw = make_email(from_addr="Cash App <cash@square.com>", subject="Jane sent you $5 for ZR-ABCDEF",
+                         body="<html><body><p>Jane sent you <b>$5.00</b></p><p>For ZR-ABCDEF</p></body></html>",
+                         auth=gmail_auth("square.com"), html=True)
+        em = parse_email(raw)
+        self.assertTrue(em.authentic)
+        self.assertEqual(em.method, "cashapp")
+        self.assertEqual(em.amount_cents, 500)
+        self.assertEqual(em.find_code(["ZR-ABCDEF"]), "ZR-ABCDEF")
+
+    def test_wells_fargo_zelle_subdomain(self):
+        raw = make_email(from_addr="Wells Fargo <alerts@notify.wellsfargo.com>", subject="You received money with Zelle",
+                         body="Amount $25.00\nMemo ZR-QQQQQQ", auth=gmail_auth("notify.wellsfargo.com"))
+        em = parse_email(raw)
+        self.assertTrue(em.authentic)
+        self.assertEqual(em.method, "zelle")
+        self.assertEqual(em.amount_cents, 2500)
+
+    def test_spoofed_emails_rejected(self):
+        # Attacker-added header below Gmail's real (failing) one.
+        raw = make_email(from_addr="service@paypal.com", subject="You've got money", body="You received $50.00 ZR-AAAAAA",
+                         auth="mx.google.com; dkim=fail header.i=@evil.com; dmarc=fail header.from=paypal.com",
+                         extra_auth=gmail_auth("paypal.com"))
+        self.assertFalse(parse_email(raw).authentic)
+        # No Authentication-Results at all.
+        raw = make_email(from_addr="service@paypal.com", subject="You've got money", body="$50.00")
+        self.assertFalse(parse_email(raw).authentic)
+        # Lookalike domain.
+        self.assertFalse(is_authenticated([gmail_auth("paypal.com.evil.com")], "paypal.com.evil.com"))
+        # DKIM from an unrelated domain doesn't vouch for paypal.com.
+        self.assertFalse(is_authenticated(["mx.google.com; dkim=pass header.i=@evil.com; dmarc=fail header.from=paypal.com"],
+                                          "paypal.com"))
+
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name), "rb") as f:
+        return parse_email(f.read(), name)
+
+
+class TestRealProviderEmails(unittest.TestCase):
+    """Sanitized copies of real Cash App / Venmo / Wells Fargo Zelle notifications."""
+
+    CASES = [
+        # file, method, amount, code that should be found (None = no code in the note)
+        ("cashapp_received_code.eml", "cashapp", 8748, "ZR-K7Q3PM"),
+        ("cashapp_received_no_code.eml", "cashapp", 1000, None),
+        ("venmo_received_code.eml", "venmo", 700, "ZR-ABCD23"),
+        ("zelle_wells_fargo_received_code.eml", "zelle", 1800, "ZR-QWER23"),
+    ]
+
+    def test_real_emails(self):
+        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-ZZZZZZ"]
+        for name, method, amount, code in self.CASES:
+            with self.subTest(name):
+                em = fixture(name)
+                self.assertTrue(em.authentic, "Gmail authentication should pass")
+                self.assertTrue(em.incoming)
+                self.assertEqual(em.method, method)
+                self.assertEqual(em.amount_cents, amount)
+                self.assertEqual(em.find_code(codes), code)
+
+    def test_outgoing_receipts_are_not_incoming(self):
+        from utils.payment_verifier import is_incoming
+        self.assertFalse(is_incoming("venmo", "You paid Sam Payer $7.00", "You paid Sam Payer $7.00 ZR-ABCD23"))
+        self.assertFalse(is_incoming("zelle", "You sent money with Zelle", "You sent $18.00 to PAT PAYER"))
+        self.assertFalse(is_incoming("cashapp", "Payment sent", "You sent $10 to Alex"))
+        self.assertFalse(is_incoming("paypal", "You sent a payment", "You sent $5.00 USD to Alex"))
+
+    def test_code_inside_a_url_is_ignored(self):
+        raw = make_email(from_addr="venmo@venmo.com", subject="A paid you $3.00",
+                         body="A paid you $3.00 https://venmo.com/story/ZRK7Q3PM123", auth=gmail_auth("venmo.com"))
+        self.assertIsNone(parse_email(raw).find_code(["ZR-K7Q3PM"]))
+
+
+class FakeIMAP:
+    def __init__(self, messages):
+        self.messages = messages  # uid -> raw bytes
+        self.searches = []
+
+    def noop(self):
+        return "OK", [b""]
+
+    def uid(self, command, *args):
+        if command == "SEARCH":
+            self.searches.append(args)
+            return "OK", [" ".join(self.messages).encode()]
+        if command == "FETCH":
+            data = []
+            for uid in args[0].split(","):
+                data.append((f"1 (UID {uid} BODY[] {{100}}".encode(), self.messages[uid]))
+                data.append(b")")
+            return "OK", data
+        raise AssertionError(command)
+
+
+class TestGmailWatcher(unittest.TestCase):
+    def test_fetch_new_parses_and_dedupes(self):
+        from utils.payment_verifier import GmailWatcher
+        raw = make_email(from_addr="venmo@venmo.com", subject="A paid you $3.00", body="ZR-ABCDEF", auth=gmail_auth("venmo.com"))
+        w = GmailWatcher("me@gmail.com", "abcd efgh ijkl mnop")
+        self.assertEqual(w.app_password, "abcdefghijklmnop")
+        w._imap = FakeIMAP({"7": raw, "8": raw})
+        since = datetime.now(timezone.utc)
+        got = w.fetch_new(since)
+        self.assertEqual([e.uid for e in got], ["7", "8"])
+        self.assertTrue(all(e.authentic and e.amount_cents == 300 for e in got))
+        criteria = w._imap.searches[0]
+        self.assertEqual(criteria[0], "SINCE")
+        self.assertIn('"venmo.com"', criteria)
+        self.assertEqual(w.fetch_new(since), [])  # already seen
+
+
+class FakeUser:
+    def __init__(self, uid):
+        self.id = uid
+        self.sent = []
+
+    async def send(self, **kwargs):
+        self.sent.append(kwargs)
+
+    def __str__(self):
+        return f"user{self.id}"
+
+
+class TestShopFlows(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from commands.shop import Shop
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ShopDB(os.path.join(self.tmp.name, "shop.db"))
+        self.shop = Shop(MagicMock(), db=self.db)
+        self.shop.otp = MagicMock()
+        self.shop.otp.configured = True
+        self.shop.otp.stock = AsyncMock(return_value={"4": 86, "5": 49, "7": 0, "8": 31, "11": 0, "12": 0})
+        self.shop.otp.balance = AsyncMock(return_value=50.0)
+        self.purchase_calls = []
+
+        async def purchase(service, offer, qty, key):
+            self.purchase_calls.append((service, offer, qty, key))
+            return {"status": "success", "cost": 0.5 * qty, "price_each": 0.5, "balance": 40.0, "track_id": f"T{len(self.purchase_calls)}",
+                    "accounts": [{"deal": int(offer), "expiration": "2026-12-31", "barcode_url": "https://x/b.png",
+                                  "extraCareNumber": "123"} for _ in range(qty)]}
+        self.shop.otp.purchase = purchase
+        self.shop.dm = AsyncMock(return_value=None)
+        self.shop.alert_owner = AsyncMock()
+        self.shop.log = AsyncMock()
+        self.shop.refresh_dashboard_soon = AsyncMock()
+        self.user = FakeUser(42)
+
+    async def asyncTearDown(self):
+        self.tmp.cleanup()
+
+    async def test_purchase_success_charges_and_delivers(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.purchase(self.user, "cvs", "8", 3)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(self.db.get_balance(42), 550)
+        self.assertEqual(out.order["delivered_qty"], 3)
+        self.assertEqual(out.order["cost_cents"], 150)
+        self.assertEqual(await self.shop.deliver(self.user, out.order), "dm")
+        self.assertEqual(len(self.user.sent[0]["embeds"]), 4)  # header + 3 coupons
+
+    async def test_insufficient_funds_reports_shortfall(self):
+        self.db.adjust_balance(42, 100, "topup")
+        out = await self.shop.purchase(self.user, "cvs", "8", 2)
+        self.assertTrue(out.insufficient)
+        self.assertEqual(out.shortfall_cents, 200)
+        self.assertEqual(self.purchase_calls, [])
+
+    async def test_out_of_stock_does_not_charge(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.purchase(self.user, "cvs", "7", 1)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_low_provider_balance_blocks_and_alerts(self):
+        self.db.adjust_balance(42, 10000, "topup")
+        self.shop.otp.balance = AsyncMock(return_value=1.0)
+        out = await self.shop.purchase(self.user, "cvs", "8", 10)  # needs ~$5 of provider balance
+        self.assertFalse(out.ok)
+        self.assertIn("staff", out.message)
+        self.assertEqual(self.db.get_balance(42), 10000)
+        self.shop.alert_owner.assert_awaited()
+        self.assertEqual(self.purchase_calls, [])
+
+    async def test_large_order_is_chunked_with_unique_idempotency_keys(self):
+        self.db.adjust_balance(42, 10000, "topup")
+        out = await self.shop.purchase(self.user, "cvs", "4", 45)
+        self.assertTrue(out.ok)
+        self.assertEqual([c[2] for c in self.purchase_calls], [20, 20, 5])
+        self.assertEqual(len({c[3] for c in self.purchase_calls}), 3)
+
+    async def test_supplier_failure_midway_refunds_undelivered(self):
+        self.db.adjust_balance(42, 10000, "topup")
+        original = self.shop.otp.purchase
+        calls = {"n": 0}
+
+        async def flaky(service, offer, qty, key):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OTPError(409, "Not enough stock")
+            return await original(service, offer, qty, key)
+        self.shop.otp.purchase = flaky
+        out = await self.shop.purchase(self.user, "cvs", "4", 30)
+        self.assertTrue(out.ok)
+        self.assertEqual(out.order["delivered_qty"], 20)
+        self.assertEqual(out.order["status"], sdb.ORDER_PARTIAL)
+        self.assertEqual(self.db.get_balance(42), 10000 - 20 * 50)
+
+    async def test_total_failure_refunds_everything(self):
+        self.db.adjust_balance(42, 1000, "topup")
+
+        async def broken(*a):
+            raise OTPError(402, "Not enough balance")
+        self.shop.otp.purchase = broken
+        out = await self.shop.purchase(self.user, "cvs", "8", 2)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    def _email(self, code, amount, domain="venmo.com", sender="venmo@venmo.com", authentic=True):
+        return parse_email(make_email(from_addr=sender, subject=f"Someone paid you {amount}",
+                                      body=f"Note: {code}", auth=gmail_auth(domain) if authentic else None))
+
+    async def test_matching_email_credits_wallet(self):
+        p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
+        await self.shop._handle_email(self._email(p["code"], "$10.00"), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        # Same email again does nothing.
+        await self.shop._handle_email(self._email(p["code"], "$10.00"), {p["code"]: self.db.get_payment(p["id"])})
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_real_cashapp_email_credits_matching_payment(self):
+        p = self.db.create_payment(42, "cashapp", 8748, 8748, time.time() + 600)
+        self.db.update_payment(p["id"], code="ZR-K7Q3PM")
+        p = self.db.get_payment(p["id"])
+        await self.shop._handle_email(fixture("cashapp_received_code.eml"), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 8748)
+
+    async def test_outgoing_receipt_never_credits(self):
+        p = self.db.create_payment(42, "venmo", 700, 700, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="You paid Sam Payer $7.00",
+                         body=f"You paid Sam Payer $7.00 {p['code']}", auth=gmail_auth("venmo.com"))
+        await self.shop._handle_email(parse_email(raw), {p["code"]: p})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.AWAITING)
+        self.assertEqual(self.db.get_balance(42), 0)
+
+    async def test_short_payment_goes_to_review(self):
+        p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
+        await self.shop._handle_email(self._email(p["code"], "$5.00"), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 0)
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.REVIEW)
+        self.assertIn("mismatch", self.db.get_payment(p["id"])["review_reason"])
+
+    async def test_spoofed_email_ignored(self):
+        p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
+        await self.shop._handle_email(self._email(p["code"], "$10.00", authentic=False), {p["code"]: p})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.AWAITING)
+
+    async def test_late_email_for_expired_request_goes_to_review(self):
+        p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() - 10)
+        self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.EXPIRED, resolved_at=time.time())
+        await self.shop._handle_email(self._email(p["code"], "$10.00"), {p["code"]: self.db.get_payment(p["id"])})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.REVIEW)
+        self.assertEqual(self.db.get_balance(42), 0)
+
+    async def test_timeouts(self):
+        s_verify = self.db.get_settings()["verify_timeout_minutes"] * 60
+        unclaimed = self.db.create_payment(42, "zelle", 500, 500, time.time() - 1)
+        claimed = self.db.create_payment(43, "zelle", 500, 500, time.time() + 600)
+        self.db.transition_payment(claimed["id"], [sdb.AWAITING], sdb.CHECKING, claimed_at=time.time() - s_verify - 5)
+        await self.shop._check_timeouts()
+        self.assertEqual(self.db.get_payment(unclaimed["id"])["status"], sdb.EXPIRED)
+        self.assertEqual(self.db.get_payment(claimed["id"])["status"], sdb.REVIEW)
+
+    async def test_owner_custom_credit_and_deny(self):
+        p = self.db.create_payment(42, "paypal", 2000, 2000, time.time() + 600)
+        self.assertTrue(await self.shop.complete_payment(p, 1500, resolved_by=1, note="short"))
+        self.assertEqual(self.db.get_balance(42), 1500)
+        self.assertFalse(await self.shop.complete_payment(p, 1500, resolved_by=1))
+        q = self.db.create_payment(42, "paypal", 2000, 2000, time.time() + 600)
+        self.assertTrue(await self.shop.deny_payment(q, 1, "no payment"))
+        self.assertEqual(self.db.get_payment(q["id"])["status"], sdb.DENIED)
+        self.assertEqual(self.db.get_balance(42), 1500)
+
+
+class TestCommandSchemas(unittest.TestCase):
+    def test_all_commands_serialize(self):
+        os.environ.setdefault("DATA_PATH", tempfile.mkdtemp())
+        import bot
+        names = set()
+        for cmd in bot.bot.tree.get_commands():
+            cmd.to_dict(bot.bot.tree)
+            names.add(cmd.name)
+        for expected in ("payments", "prinpayments", "wallet", "shopadmin", "balance", "setbalance", "addbalance", "refund", "orders", "stock", "payment"):
+            self.assertIn(expected, names)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class TestPrinPayments(unittest.IsolatedAsyncioTestCase):
+    async def test_buttons_and_copy(self):
+        from commands.prinpayments import CopyableView, PrinPaymentsView, method_embed
+        view = PrinPaymentsView()
+        view.to_components()
+        self.assertEqual([b.label for b in view.children], ["Zelle", "Venmo", "PayPal", "CashApp", "Crypto"])
+        self.assertTrue(all(b.custom_id.startswith("prinpay:") for b in view.children))
+        self.assertEqual([b.emoji.id for b in view.children],
+                         [1576511919714476053, 1576511914081788085, 1576511917269323927, 1576511918498250784, 1576511915885076571])
+        self.assertIn("@BGHype", method_embed("venmo").fields[0].value)
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+        await view.children[3].callback(interaction)
+        kwargs = interaction.response.send_message.await_args.kwargs
+        self.assertIn("$bygan", kwargs["embed"].fields[0].value)
+        self.assertTrue(kwargs["ephemeral"])
+        copy = CopyableView("cashapp")
+        await copy.children[0].callback(interaction)
+        self.assertEqual(interaction.response.send_message.await_args.args[0], "$bygan")

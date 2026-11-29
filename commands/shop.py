@@ -1,0 +1,1601 @@
+"""Shop: customer dashboard, wallet top-ups, payment verification and purchases.
+
+Flow
+----
+1. A permanent dashboard message in SHOP_CHANNEL_ID lists services, prices and
+   stock, with Shop / Top Up / Wallet buttons.
+2. Top Up: pick an amount and a method. Cash App / Venmo / Zelle / PayPal get a
+   unique code to put in the payment note; Card gets a Stripe Checkout link.
+3. The customer presses "I've paid". Every 30 seconds the bot checks Gmail
+   (or Stripe) for the payment. A matching code + exact amount credits the
+   wallet automatically.
+4. If nothing is found within the verify timeout, or the amount is wrong, the
+   owner gets a DM with Approve / Credit different amount / Deny buttons.
+5. After a top-up the customer is DMed their balance, plus a button to finish
+   the order they were trying to place (if any).
+6-7. Shop: pick a service, an offer and a quantity; the bot buys from
+   oh-my-otp and DMs the coupons.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import secrets
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from config import (
+    GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
+    OWNER_ID, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
+)
+from utils import shop_db as sdb
+from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError
+from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
+from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
+from utils.shop_utils import (
+    PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money, payment_link,
+)
+from utils.stripe_client import StripeClient, StripeError
+
+logger = logging.getLogger("zrbot.shop")
+
+DATA_DIR = Path(os.environ.get("DATA_PATH", Path(__file__).resolve().parent.parent / "data"))
+
+COLOR_SHOP = 0xCC0000
+COLOR_OK = 0x57F287
+COLOR_WARN = 0xFEE75C
+COLOR_ERR = 0xED4245
+COLOR_INFO = 0x5865F2
+
+CHECK_INTERVAL_SECONDS = 30
+DASHBOARD_REFRESH_SECONDS = 180
+LATE_EMAIL_WINDOW_SECONDS = 3 * 86400
+UNMATCHED_KEEP_SECONDS = 2 * 86400
+VIEW_TIMEOUT = 900
+
+GENERIC_UNAVAILABLE = (
+    "This item is temporarily unavailable. Please let staff know so we can fix it. "
+    "You have **not** been charged."
+)
+
+_shop: "Shop | None" = None
+
+
+def get_shop() -> "Shop":
+    if _shop is None:
+        raise RuntimeError("shop not initialised")
+    return _shop
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in SHOP_ADMIN_IDS
+
+
+def ts(t: float | None, style: str = "R") -> str:
+    return f"<t:{int(t)}:{style}>" if t else "—"
+
+
+def sorted_offers(svc: dict) -> list[tuple[str, dict]]:
+    return sorted(svc["offers"].items(), key=lambda kv: float(kv[0]))
+
+
+def _embed_fingerprint(embed: discord.Embed) -> str:
+    d = embed.to_dict()
+    d.pop("timestamp", None)
+    return repr(d)
+
+
+@dataclass
+class PurchaseOutcome:
+    ok: bool
+    title: str
+    message: str
+    order: dict | None = None
+    shortfall_cents: int = 0
+    balance_cents: int | None = None
+
+    @property
+    def insufficient(self) -> bool:
+        return self.shortfall_cents > 0
+
+
+async def _safe_respond(interaction: discord.Interaction, content: str) -> None:
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(content, ephemeral=True)
+        else:
+            await interaction.response.send_message(content, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+async def run_safely(interaction: discord.Interaction, coro) -> None:
+    """Run an interaction handler, reporting unexpected errors to the user and owner."""
+    try:
+        await coro
+    except Exception as exc:
+        logger.exception("Shop interaction failed")
+        await _safe_respond(interaction, "⚠️ Something went wrong. Please try again, or contact staff if it keeps happening.")
+        if _shop is not None:
+            await _shop.alert_owner(f"error:{type(exc).__name__}",
+                                    f"⚠️ Shop error for {interaction.user} ({interaction.user.id}): `{exc!r}`"[:1900],
+                                    cooldown=300)
+
+
+class ShopView(discord.ui.View):
+    def __init__(self, timeout: float | None = VIEW_TIMEOUT):
+        super().__init__(timeout=timeout)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        logger.exception("Shop view error", exc_info=error)
+        await _safe_respond(interaction, "⚠️ Something went wrong. Please try again.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Core shop service
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class Shop:
+    def __init__(self, bot: commands.Bot, db: ShopDB | None = None):
+        self.bot = bot
+        self.db = db or ShopDB(DATA_DIR / "shop.db")
+        self.otp = OTPClient(OTP_API_KEY, OTP_API_BASE)
+        self.stripe = StripeClient(STRIPE_SECRET_KEY)
+        self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
+        self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.check_lock = asyncio.Lock()
+        self._stock: dict[str, tuple[float, dict[str, int]]] = {}
+        self.recent_unmatched: list[PaymentEmail] = []
+        self._alert_times: dict[str, float] = {}
+        self.gmail_error: str | None = None
+        self.last_check_at: float | None = None
+        self._dashboard_fingerprint: str | None = None
+        self._started = False
+        self._tasks: set[asyncio.Task] = set()
+        self.install_id = self.db.kv_get("install_id")
+        if not self.install_id:
+            self.install_id = secrets.token_hex(4)
+            self.db.kv_set("install_id", self.install_id)
+        self.checker = tasks.loop(seconds=CHECK_INTERVAL_SECONDS)(self._checker_tick)
+        self.dashboard_refresher = tasks.loop(seconds=DASHBOARD_REFRESH_SECONDS)(self._dashboard_tick)
+
+    def spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    # ── settings helpers ────────────────────────────────────────────────
+
+    def settings(self) -> dict:
+        return self.db.get_settings()
+
+    @staticmethod
+    def enabled_services(s: dict) -> list[tuple[str, dict]]:
+        return [(k, v) for k, v in s["services"].items() if v.get("enabled")]
+
+    def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
+        out = []
+        for key in PAYMENT_METHOD_ORDER:
+            m = s["payment_methods"].get(key)
+            if not m or not m.get("enabled"):
+                continue
+            if key == "card" and not self.stripe.configured:
+                continue
+            out.append((key, m))
+        return out
+
+    def method_label(self, method: str, s: dict | None = None) -> str:
+        s = s or self.settings()
+        return s["payment_methods"].get(method, {}).get("label", method)
+
+    def offer_info(self, s: dict, service_key: str, offer: str) -> tuple[dict | None, dict | None]:
+        svc = s["services"].get(service_key)
+        off = svc["offers"].get(str(offer)) if svc else None
+        return svc, off
+
+    # ── messaging helpers ───────────────────────────────────────────────
+
+    async def fetch_user(self, user_id: int) -> discord.User | None:
+        user = self.bot.get_user(user_id)
+        if user:
+            return user
+        try:
+            return await self.bot.fetch_user(user_id)
+        except discord.HTTPException:
+            return None
+
+    async def dm(self, user_id: int, **kwargs) -> discord.Message | None:
+        user = await self.fetch_user(user_id)
+        if not user:
+            return None
+        try:
+            return await user.send(**kwargs)
+        except discord.HTTPException as exc:
+            logger.info("Could not DM %s: %s", user_id, exc)
+            return None
+
+    async def alert_owner(self, key: str, text: str, *, cooldown: float = 3600, embed: discord.Embed | None = None) -> None:
+        now = time.time()
+        if now - self._alert_times.get(key, 0) < cooldown:
+            return
+        self._alert_times[key] = now
+        await self.dm(OWNER_ID, content=text[:2000], embed=embed)
+
+    async def log(self, text: str) -> None:
+        if not SHOP_LOG_CHANNEL_ID:
+            return
+        try:
+            channel = self.bot.get_channel(int(SHOP_LOG_CHANNEL_ID)) or await self.bot.fetch_channel(int(SHOP_LOG_CHANNEL_ID))
+            await channel.send(text[:2000], allowed_mentions=discord.AllowedMentions.none())
+        except Exception as exc:
+            logger.warning("Shop log failed: %s", exc)
+
+    # ── stock ───────────────────────────────────────────────────────────
+
+    async def get_stock(self, service_key: str, *, max_age: float = 60) -> dict[str, int] | None:
+        s = self.settings()
+        svc = s["services"].get(service_key)
+        if not svc:
+            return None
+        cached = self._stock.get(service_key)
+        if cached and time.time() - cached[0] < max_age:
+            return cached[1]
+        if not self.otp.configured:
+            return cached[1] if cached else None
+        try:
+            stock = await self.otp.stock(svc["api_service"])
+        except OTPError as exc:
+            logger.warning("Stock check failed for %s: %s", service_key, exc)
+            return cached[1] if cached else None
+        self._stock[service_key] = (time.time(), stock)
+        return stock
+
+    # ── embeds ──────────────────────────────────────────────────────────
+
+    def catalog_text(self, svc: dict, stock: dict[str, int] | None) -> str:
+        lines = []
+        for key, off in sorted_offers(svc):
+            if not off.get("enabled"):
+                continue
+            n = stock.get(key) if stock is not None else None
+            if n is None:
+                avail = ""
+            elif n <= 0:
+                avail = " · *sold out*"
+            else:
+                avail = f" · {n} in stock"
+            lines.append(f"`{off['label']:>7}` **{fmt(off['price_cents'])}** each{avail}")
+        return "\n".join(lines) or "*Nothing available right now.*"
+
+    async def dashboard_embed(self) -> discord.Embed:
+        s = self.settings()
+        embed = discord.Embed(title="\U0001f6cd️ ZR Shop", color=COLOR_SHOP, timestamp=datetime.now(timezone.utc))
+        if not s["shop_open"]:
+            embed.description = "\U0001f534 **The shop is temporarily closed.** Check back soon!"
+        else:
+            embed.description = (
+                "**How it works**\n"
+                "**1.** Press **Top Up** to add funds to your wallet\n"
+                "**2.** Press **Shop**, pick a service and how many you want\n"
+                "**3.** Your items arrive instantly in your DMs"
+            )
+        for key, svc in self.enabled_services(s):
+            stock = await self.get_stock(key, max_age=120)
+            value = (svc.get("description", "") + "\n" + self.catalog_text(svc, stock)).strip()
+            embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(), value=value[:1024], inline=False)
+        methods = " · ".join(method_with_emoji(k, m["label"]) for k, m in self.enabled_methods(s))
+        embed.add_field(name="\U0001f4b3 Payment methods", value=methods or "None available", inline=False)
+        embed.set_footer(text="Keep your DMs open so the bot can deliver your items. Prices & stock update automatically.")
+        return embed
+
+    def services_embed(self, title: str = "\U0001f6d2 Choose a service") -> discord.Embed:
+        s = self.settings()
+        embed = discord.Embed(title=title, color=COLOR_SHOP)
+        services = self.enabled_services(s)
+        if not services:
+            embed.description = "No services are available right now."
+        for key, svc in services:
+            cached = self._stock.get(key)
+            embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(),
+                            value=self.catalog_text(svc, cached[1] if cached else None)[:1024], inline=False)
+        return embed
+
+    def payment_embed(self, p: dict, *, note: str | None = None) -> discord.Embed:
+        s = self.settings()
+        label = self.method_label(p["method"], s)
+        status = p["status"]
+        card = p["method"] == "card"
+        amount, charge, code = p["amount_cents"], p["charge_cents"], p["code"]
+
+        if status == sdb.AWAITING:
+            embed = discord.Embed(title=f"\U0001f4b0 Top up {fmt(amount)} with {method_with_emoji(p['method'], label)}",
+                                  color=COLOR_INFO)
+            handle = s["payment_methods"].get(p["method"], {}).get("handle", "")
+            steps = method_instructions(p["method"], handle, charge, code)
+            steps.append("Press **I've paid** after checkout." if card else "Press **I've paid** once you've sent it.")
+            embed.description = "\n".join(f"**{i}.** {t}" for i, t in enumerate(steps, 1))
+            if card:
+                embed.add_field(name="Card total", value=f"{fmt(charge)} (includes {fmt(charge - amount)} processing fee)", inline=True)
+            else:
+                embed.add_field(name="Your code", value=f"```{code}```", inline=True)
+                embed.add_field(name="Exact amount", value=f"```{fmt(charge)}```", inline=True)
+            embed.add_field(name="Expires", value=ts(p["expires_at"]), inline=True)
+            if not card:
+                embed.add_field(
+                    name="⚠️ Important",
+                    value="Use the **exact amount** and **only the code** as the note. "
+                          "Anything else needs manual review and takes longer.",
+                    inline=False,
+                )
+        elif status == sdb.CHECKING:
+            verify = s["verify_timeout_minutes"]
+            embed = discord.Embed(
+                title="⏳ Checking for your payment",
+                description=(
+                    f"Looking for your **{label}** payment of **{fmt(charge)}** with code `{code}`.\n\n"
+                    "I'll DM you as soon as it's confirmed. If I can't confirm it automatically within "
+                    f"**{verify} minutes**, staff will check it by hand."
+                ),
+                color=COLOR_WARN,
+            )
+        elif status == sdb.REVIEW:
+            embed = discord.Embed(
+                title="\U0001f50e Your payment is being reviewed",
+                description=f"Staff have been notified about `{code}` and will confirm it shortly. You'll get a DM.",
+                color=COLOR_WARN,
+            )
+        elif status == sdb.COMPLETED:
+            embed = discord.Embed(
+                title="✅ Top up complete",
+                description=f"**{fmt(p['credited_cents'])}** was added to your wallet.",
+                color=COLOR_OK,
+            )
+        elif status == sdb.DENIED:
+            embed = discord.Embed(
+                title="❌ Top up not approved",
+                description=(p.get("resolution_note") or "Contact staff if you think this is a mistake."),
+                color=COLOR_ERR,
+            )
+        elif status == sdb.EXPIRED:
+            embed = discord.Embed(
+                title="⌛ Top up request expired",
+                description="If you already paid, contact staff with your code and we'll sort it out.",
+                color=COLOR_ERR,
+            )
+        else:
+            embed = discord.Embed(title="Top up cancelled", color=COLOR_ERR)
+        if note:
+            embed.description = f"{note}\n\n{embed.description or ''}".strip()
+        embed.set_footer(text=f"Code {code} · Request #{p['id']}")
+        return embed
+
+    def payment_view(self, p: dict) -> discord.ui.View | None:
+        status = p["status"]
+        if status not in (sdb.AWAITING, sdb.CHECKING):
+            return None
+        s = self.settings()
+        view = discord.ui.View(timeout=600)
+        card = p["method"] == "card"
+        if card:
+            link = p.get("stripe_url")
+        else:
+            handle = s["payment_methods"].get(p["method"], {}).get("handle", "")
+            link = payment_link(p["method"], handle, p["charge_cents"], p["code"])
+        if link:
+            view.add_item(discord.ui.Button(
+                label="Pay by card" if card else f"Open {self.method_label(p['method'], s)}",
+                url=link, style=discord.ButtonStyle.link, emoji=PAYMENT_EMOJIS.get(p["method"]),
+            ))
+        view.add_item(PaidButton(p["id"], again=status == sdb.CHECKING))
+        if not card:
+            view.add_item(CopyCodeButton(p["id"]))
+        view.add_item(CancelPaymentButton(p["id"]))
+        return view
+
+    # ── dashboard message ───────────────────────────────────────────────
+
+    async def ensure_dashboard(self, *, repost: bool = False) -> str:
+        if not SHOP_CHANNEL_ID:
+            return "SHOP_CHANNEL_ID is not set."
+        try:
+            channel = self.bot.get_channel(int(SHOP_CHANNEL_ID)) or await self.bot.fetch_channel(int(SHOP_CHANNEL_ID))
+        except discord.HTTPException as exc:
+            return f"Could not open the shop channel: {exc}"
+        embed = await self.dashboard_embed()
+        fingerprint = _embed_fingerprint(embed)
+        mid = self.db.kv_get("dashboard_message_id")
+        if mid:
+            try:
+                msg = await channel.fetch_message(int(mid))
+                if repost:
+                    await msg.delete()
+                else:
+                    if fingerprint != self._dashboard_fingerprint:
+                        await msg.edit(embed=embed, view=DashboardView())
+                        self._dashboard_fingerprint = fingerprint
+                    return "Shop message updated."
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as exc:
+                return f"Could not update the shop message: {exc}"
+        msg = await channel.send(embed=embed, view=DashboardView())
+        self.db.kv_set("dashboard_message_id", msg.id)
+        self._dashboard_fingerprint = fingerprint
+        return "Shop message posted."
+
+    async def refresh_dashboard_soon(self) -> None:
+        self._dashboard_fingerprint = None
+        try:
+            await self.ensure_dashboard()
+        except Exception:
+            logger.exception("Dashboard refresh failed")
+
+    # ── lifecycle ───────────────────────────────────────────────────────
+
+    async def on_ready(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        self.checker.start()
+        self.dashboard_refresher.start()
+        if not self.otp.configured:
+            logger.warning("OTP_API_KEY not set: purchases are disabled")
+        if self.gmail.configured:
+            try:
+                await asyncio.to_thread(self.gmail.check_login)
+                logger.info("Gmail login OK (%s)", GMAIL_ADDRESS)
+            except Exception as exc:
+                self.gmail_error = str(exc)
+                await self.alert_owner("gmail-login", f"⚠️ **Shop:** Gmail login failed (`{exc}`). "
+                                       "Payments will go to manual review until this is fixed.")
+        else:
+            logger.warning("Gmail not configured: Cash App/Venmo/Zelle/PayPal payments need manual review")
+
+    async def _dashboard_tick(self) -> None:
+        try:
+            await self.ensure_dashboard()
+        except Exception:
+            logger.exception("Dashboard tick failed")
+
+    async def _checker_tick(self) -> None:
+        try:
+            await self.run_checks()
+        except Exception as exc:
+            logger.exception("Payment check tick failed")
+            await self.alert_owner("checker-crash", f"⚠️ **Shop:** payment checker error `{exc!r}`"[:1900], cooldown=3600)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Payment checking
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def run_checks(self) -> None:
+        async with self.check_lock:
+            self.last_check_at = time.time()
+            await self._check_stripe()
+            await self._check_emails()
+            await self._check_timeouts()
+
+    async def _check_stripe(self) -> None:
+        if not self.stripe.configured:
+            return
+        for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING, sdb.REVIEW]):
+            if p["method"] != "card" or not p.get("stripe_session_id"):
+                continue
+            try:
+                session = await self.stripe.get_checkout(p["stripe_session_id"])
+            except StripeError as exc:
+                logger.warning("Stripe check failed for %s: %s", p["code"], exc)
+                continue
+            if session.get("payment_status") == "paid":
+                await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
+                                            email_summary=f"Stripe session {session.get('id')}")
+            elif session.get("status") == "expired" and p["status"] != sdb.REVIEW:
+                if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.EXPIRED, resolved_at=time.time()):
+                    if p["status"] == sdb.CHECKING:
+                        await self.dm(p["user_id"], embed=self.payment_embed(self.db.get_payment(p["id"])))
+
+    async def _check_emails(self) -> None:
+        if not self.gmail.configured:
+            return
+        now = time.time()
+        candidates = [
+            p for p in self.db.payments_with_status(
+                [sdb.AWAITING, sdb.CHECKING, sdb.REVIEW, sdb.EXPIRED, sdb.CANCELLED, sdb.DENIED, sdb.COMPLETED],
+                since=now - LATE_EMAIL_WINDOW_SECONDS,
+            )
+            if p["method"] != "card"
+        ]
+        # Only poll Gmail while there is something worth waiting for (an open
+        # request, or one that closed within the last day and may get a late payment).
+        if not any(p["status"] in sdb.ACTIVE_PAYMENT_STATUSES
+                   or (p["status"] != sdb.COMPLETED and now - (p["resolved_at"] or p["expires_at"]) < 86400)
+                   for p in candidates):
+            return
+        since = datetime.fromtimestamp(min(p["created_at"] for p in candidates), tz=timezone.utc)
+        try:
+            emails = await asyncio.to_thread(self.gmail.fetch_new, since)
+            self.gmail_error = None
+        except Exception as exc:
+            self.gmail_error = str(exc)
+            logger.warning("Gmail fetch failed: %s", exc)
+            await self.alert_owner("gmail-fetch", f"⚠️ **Shop:** can't read Gmail (`{exc}`). "
+                                   "Payments will go to manual review until this is fixed.", cooldown=6 * 3600)
+            return
+
+        self.recent_unmatched = [e for e in self.recent_unmatched
+                                 if e.received_at and now - e.received_at.timestamp() < UNMATCHED_KEEP_SECONDS]
+        by_code = {p["code"]: p for p in candidates}
+        for em in emails:
+            await self._handle_email(em, by_code)
+
+    async def _handle_email(self, em: PaymentEmail, by_code: dict[str, dict]) -> None:
+        if not em.method:
+            return
+        if not em.authentic:
+            logger.warning("Ignoring unauthenticated email claiming to be %s: from=%s subject=%r",
+                           em.method, em.from_addr, em.subject)
+            return
+        if not em.incoming:
+            return  # an outgoing receipt (e.g. a refund you sent), never a top up
+        if self.db.email_processed(em.message_id):
+            return
+        code = em.find_code(list(by_code))
+        if not code:
+            self.recent_unmatched.append(em)
+            return
+        p = self.db.get_payment(by_code[code]["id"])
+        status = p["status"]
+        found = em.amount_cents
+
+        if status == sdb.COMPLETED:
+            if p.get("email_message_id") == em.message_id:
+                return
+            if self.db.mark_email(em.message_id, p["id"], "after_completed"):
+                await self.alert_owner(
+                    f"dup:{em.message_id}",
+                    f"ℹ️ **Shop:** a {em.method} payment email with code `{p['code']}` ({fmt(found)}) arrived, "
+                    f"but that request was already completed (credited {fmt(p['credited_cents'])} to <@{p['user_id']}>). "
+                    "If this is a second payment, credit it with `/addbalance`.\n"
+                    f"> {em.summary()}",
+                    cooldown=0,
+                )
+            return
+
+        if status in (sdb.EXPIRED, sdb.CANCELLED, sdb.DENIED):
+            if self.db.mark_email(em.message_id, p["id"], "late"):
+                await self.send_review(p, f"Payment email arrived after the request was **{status}**.", email=em)
+            return
+
+        # AWAITING / CHECKING / REVIEW
+        if evaluate_match(found, p["charge_cents"]) == "ok":
+            if self.db.mark_email(em.message_id, p["id"], "credited"):
+                await self.complete_payment(p, p["amount_cents"], resolved_by=None,
+                                            note=f"auto-verified {em.method} email",
+                                            email_message_id=em.message_id, email_summary=em.summary())
+        else:
+            if self.db.mark_email(em.message_id, p["id"], "mismatch"):
+                await self.send_review(
+                    p, f"Amount mismatch: requested **{fmt(p['charge_cents'])}**, email shows **{fmt(found)}**.",
+                    email=em,
+                )
+
+    async def _check_timeouts(self) -> None:
+        s = self.settings()
+        now = time.time()
+        verify_seconds = s["verify_timeout_minutes"] * 60
+        for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING]):
+            if p["method"] == "card":
+                # Stripe is authoritative; expire a little after the session would have.
+                if now > p["expires_at"] + 300 and p["status"] == sdb.AWAITING:
+                    self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.EXPIRED, resolved_at=now)
+                continue
+            if p["status"] == sdb.AWAITING and now > p["expires_at"]:
+                if self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.EXPIRED, resolved_at=now):
+                    await self.dm(p["user_id"], embed=self.payment_embed(self.db.get_payment(p["id"])))
+            elif p["status"] == sdb.CHECKING and now > (p["claimed_at"] or p["created_at"]) + verify_seconds:
+                reason = (f"No matching payment email found within {s['verify_timeout_minutes']} minutes of "
+                          "the customer pressing **I've paid**.")
+                if not self.gmail.configured:
+                    reason = "Gmail is not configured, so this payment can't be verified automatically."
+                elif self.gmail_error:
+                    reason += f" (Gmail error: `{self.gmail_error[:200]}`)"
+                await self.send_review(p, reason)
+
+    # ── completing / reviewing ──────────────────────────────────────────
+
+    async def complete_payment(self, p: dict, credited_cents: int, *, resolved_by: int | None,
+                               note: str | None = None, email_message_id: str | None = None,
+                               email_summary: str | None = None) -> bool:
+        new_balance = self.db.complete_payment(
+            p["id"], credited_cents, resolved_by=resolved_by, note=note,
+            email_message_id=email_message_id, email_summary=email_summary,
+        )
+        if new_balance is None:
+            return False
+        p = self.db.get_payment(p["id"])
+        await self.notify_topup_complete(p, new_balance)
+        who = f"<@{resolved_by}>" if resolved_by else "auto-verified"
+        await self.update_owner_message(p, f"✅ Credited **{fmt(credited_cents)}** ({who})", COLOR_OK)
+        await self.log(f"\U0001f4b0 Top up `{p['code']}`: <@{p['user_id']}> +{fmt(credited_cents)} via "
+                       f"{self.method_label(p['method'])} ({who}). Balance {fmt(new_balance)}")
+        return True
+
+    async def notify_topup_complete(self, p: dict, balance: int) -> None:
+        embed = discord.Embed(
+            title="✅ Top up complete!",
+            description=f"**{fmt(p['credited_cents'])}** was added to your wallet.",
+            color=COLOR_OK,
+        )
+        embed.add_field(name="\U0001f45b Wallet balance", value=f"**{fmt(balance)}**", inline=True)
+        embed.add_field(name="Method", value=self.method_label(p["method"]), inline=True)
+        embed.add_field(name="Code", value=f"`{p['code']}`", inline=True)
+        if p["credited_cents"] != p["amount_cents"]:
+            embed.add_field(
+                name="Note",
+                value=f"You requested {fmt(p['amount_cents'])}; staff credited {fmt(p['credited_cents'])}."
+                      + (f"\nReason: {p['resolution_note']}" if p.get("resolution_note") else ""),
+                inline=False,
+            )
+        embeds = [embed]
+        view = discord.ui.View(timeout=None)
+        intent = p.get("intent")
+        s = self.settings()
+        svc, off = self.offer_info(s, intent["service"], intent["offer"]) if intent else (None, None)
+        if intent and svc and off:
+            total = off["price_cents"] * intent["qty"]
+            cont = discord.Embed(
+                title="\U0001f6d2 Finish your order",
+                description=(f"**{intent['qty']}× {svc['name']} {off['label']}** for **{fmt(total)}**\n"
+                             "Press the button below to complete it now."),
+                color=COLOR_SHOP,
+            )
+            embeds.append(cont)
+            view.add_item(ResumeOrderButton(p["id"]))
+        else:
+            embeds.append(self.services_embed("\U0001f6cd️ What would you like?"))
+            view = DashboardView()
+        await self.dm(p["user_id"], embeds=embeds, view=view)
+
+    async def send_review(self, p: dict, reason: str, email: PaymentEmail | None = None) -> None:
+        p = self.db.get_payment(p["id"])
+        if p["status"] == sdb.COMPLETED:
+            return
+        previous = p["status"]
+        self.db.update_payment(p["id"], status=sdb.REVIEW, review_reason=reason)
+        p = self.db.get_payment(p["id"])
+        user = await self.fetch_user(p["user_id"])
+
+        embed = discord.Embed(title=f"\U0001f50e Payment needs review — {p['code']}", color=COLOR_WARN)
+        embed.add_field(name="Customer", value=f"<@{p['user_id']}>\n{user or 'unknown'}\n`{p['user_id']}`", inline=True)
+        embed.add_field(name="Method", value=self.method_label(p["method"]), inline=True)
+        embed.add_field(name="Requested", value=f"**{fmt(p['charge_cents'])}**", inline=True)
+        embed.add_field(name="Payment code", value=f"`{p['code']}`", inline=True)
+        embed.add_field(name="Requested at", value=ts(p["created_at"], "f"), inline=True)
+        embed.add_field(name="\"I've paid\" pressed", value=ts(p["claimed_at"], "f") if p.get("claimed_at") else "No", inline=True)
+        embed.add_field(name="Reason", value=reason[:1024], inline=False)
+        if email is not None:
+            embed.add_field(name="Matched email", value=f"{email.summary()}\n> {email.snippet(250)}"[:1024], inline=False)
+        else:
+            maybe = [e for e in self.recent_unmatched
+                     if e.amount_cents == p["charge_cents"]
+                     and e.received_at and e.received_at.timestamp() >= p["created_at"] - 600]
+            if maybe:
+                lines = [f"• {e.summary()}\n> {e.snippet(140)}" for e in maybe[-5:]]
+                embed.add_field(name="Possible matches (same amount, no/incorrect code)", value="\n".join(lines)[:1024], inline=False)
+            elif self.gmail.configured:
+                embed.add_field(name="Emails", value="No payment email with this amount was found.", inline=False)
+        if previous in (sdb.EXPIRED, sdb.CANCELLED, sdb.DENIED):
+            embed.set_footer(text=f"Request was {previous} before this review.")
+        msg = await self.dm(OWNER_ID, embed=embed, view=review_view(p["id"], p["amount_cents"]))
+        if msg:
+            self.db.update_payment(p["id"], owner_message_id=msg.id, owner_channel_id=msg.channel.id)
+        await self.dm(p["user_id"], embed=self.payment_embed(p))
+        await self.log(f"\U0001f50e Review needed for `{p['code']}` (<@{p['user_id']}>, {fmt(p['charge_cents'])}): {reason}")
+
+    async def update_owner_message(self, p: dict, resolution: str, color: int) -> None:
+        if not p.get("owner_message_id") or not p.get("owner_channel_id"):
+            return
+        try:
+            channel = self.bot.get_channel(p["owner_channel_id"]) or await self.bot.fetch_channel(p["owner_channel_id"])
+            msg = await channel.fetch_message(p["owner_message_id"])
+            embed = msg.embeds[0] if msg.embeds else discord.Embed(title=p["code"])
+            embed.color = color
+            embed.add_field(name="Resolution", value=resolution[:1024], inline=False)
+            await msg.edit(embed=embed, view=None)
+        except discord.HTTPException as exc:
+            logger.info("Could not update owner review message: %s", exc)
+
+    async def deny_payment(self, p: dict, actor_id: int, reason: str | None) -> bool:
+        note = reason or "Payment could not be verified."
+        ok = self.db.transition_payment(
+            p["id"], [sdb.AWAITING, sdb.CHECKING, sdb.REVIEW, sdb.EXPIRED, sdb.CANCELLED], sdb.DENIED,
+            resolved_at=time.time(), resolved_by=actor_id, resolution_note=note,
+        )
+        if not ok:
+            return False
+        p = self.db.get_payment(p["id"])
+        if p["method"] == "card" and p.get("stripe_session_id"):
+            await self.stripe.expire_checkout(p["stripe_session_id"])
+        await self.dm(p["user_id"], embed=self.payment_embed(p))
+        await self.update_owner_message(p, f"❌ Denied by <@{actor_id}>: {note}", COLOR_ERR)
+        await self.log(f"❌ Top up `{p['code']}` for <@{p['user_id']}> denied by <@{actor_id}>: {note}")
+        return True
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Purchases
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int) -> PurchaseOutcome:
+        s = self.settings()
+        svc, off = self.offer_info(s, service_key, offer)
+        if not s["shop_open"]:
+            return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
+        if not svc or not off or not svc.get("enabled") or not off.get("enabled"):
+            return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
+        if qty < 1:
+            return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
+        if not self.otp.configured:
+            await self.alert_owner("otp-missing", "⚠️ **Shop:** a customer tried to buy but `OTP_API_KEY` is not set.")
+            return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
+
+        lock = self.user_locks[user.id]
+        if lock.locked():
+            return PurchaseOutcome(False, "Please wait", "You already have a purchase in progress.")
+        async with lock:
+            unit = off["price_cents"]
+            total = unit * qty
+            balance = self.db.get_balance(user.id)
+            if balance < total:
+                return PurchaseOutcome(False, "Not enough funds",
+                                       f"This costs **{fmt(total)}** but your wallet has **{fmt(balance)}**.",
+                                       shortfall_cents=total - balance, balance_cents=balance)
+
+            try:
+                stock = await self.otp.stock(svc["api_service"])
+                self._stock[service_key] = (time.time(), stock)
+            except OTPError as exc:
+                logger.warning("Stock check failed: %s", exc)
+                return PurchaseOutcome(False, "Supplier unavailable",
+                                       "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
+            available = stock.get(str(offer), 0)
+            if available < qty:
+                msg = "That item is sold out." if available <= 0 else f"Only **{available}** left in stock."
+                return PurchaseOutcome(False, "Not enough stock", msg + " You have **not** been charged.")
+
+            estimated_cost = off.get("cost_cents", 0) * qty
+            try:
+                provider_balance = round(await self.otp.balance() * 100)
+            except OTPError as exc:
+                logger.warning("Provider balance check failed: %s", exc)
+                return PurchaseOutcome(False, "Supplier unavailable",
+                                       "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
+            if provider_balance < estimated_cost:
+                await self.alert_owner(
+                    "provider-low-blocked",
+                    f"\U0001f6a8 **Shop:** oh-my-otp balance is **{fmt(provider_balance)}**, but an order needs about "
+                    f"**{fmt(estimated_cost)}** ({qty}× {svc['name']} {off['label']} for {user} `{user.id}`). "
+                    "Top up your oh-my-otp account.",
+                    cooldown=900,
+                )
+                return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
+
+            order = self.db.create_order_and_charge(user.id, service_key, str(offer), qty, unit)
+            if order is None:
+                balance = self.db.get_balance(user.id)
+                return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
+                                       shortfall_cents=max(total - balance, 1), balance_cents=balance)
+
+            items: list[dict] = []
+            track_ids: list[str] = []
+            cost_cents = 0
+            error: str | None = None
+            last_provider_balance: float | None = None
+            remaining, chunk = qty, 0
+            while remaining > 0:
+                n = min(MAX_QTY_PER_REQUEST, remaining)
+                key = f"zr-{self.install_id}-o{order['id']}-{chunk}"
+                try:
+                    resp = await self.otp.purchase(svc["api_service"], offer, n, key)
+                except OTPError as exc:
+                    error = exc.message
+                    if exc.is_low_balance:
+                        await self.alert_owner("provider-402", f"\U0001f6a8 **Shop:** oh-my-otp says *not enough balance* "
+                                               f"during order #{order['id']}. Top up your oh-my-otp account.", cooldown=900)
+                    break
+                accounts = resp.get("accounts") or []
+                items.extend(accounts)
+                if resp.get("track_id"):
+                    track_ids.append(resp["track_id"])
+                cost_cents += round(float(resp.get("cost") or 0) * 100)
+                if resp.get("balance") is not None:
+                    last_provider_balance = float(resp["balance"])
+                remaining -= n
+                chunk += 1
+
+            delivered = min(len(items), qty)
+            items = items[:qty]
+            refund = (qty - delivered) * unit
+            status = sdb.ORDER_DELIVERED if delivered == qty else (sdb.ORDER_FAILED if delivered == 0 else sdb.ORDER_PARTIAL)
+            self.db.finish_order(order["id"], status=status, delivered_qty=delivered, items=items,
+                                 track_ids=track_ids, cost_cents=cost_cents, refund_cents=refund, error=error)
+            order = self.db.get_order(order["id"])
+            balance = self.db.get_balance(user.id)
+
+            if last_provider_balance is not None and last_provider_balance * 100 < s["provider_low_balance_cents"]:
+                await self.alert_owner("provider-low", f"⚠️ **Shop:** oh-my-otp balance is down to "
+                                       f"**${last_provider_balance:.2f}**. Top up soon.", cooldown=6 * 3600)
+            if error:
+                await self.alert_owner(f"order-fail:{order['id']}",
+                                       f"⚠️ **Shop:** order #{order['id']} for {user} `{user.id}` "
+                                       f"delivered {delivered}/{qty}. Error: `{error}`. Refunded {fmt(refund)} to their wallet.",
+                                       cooldown=0)
+            await self.log(f"\U0001f6d2 Order #{order['id']}: <@{user.id}> {delivered}/{qty}× {svc['name']} "
+                           f"{off['label']} for {fmt(unit * delivered)} ({status})")
+            self.spawn(self.refresh_dashboard_soon())
+
+            if delivered == 0:
+                return PurchaseOutcome(False, "Purchase failed",
+                                       "The supplier couldn't fill this order. You were **not** charged "
+                                       f"(refunded {fmt(refund)}). Please try again later or contact staff.",
+                                       order=order, balance_cents=balance)
+            msg = f"**{delivered}× {svc['name']} {off['label']}** for **{fmt(unit * delivered)}**."
+            if refund:
+                msg += f"\nOnly {delivered} of {qty} could be filled, so **{fmt(refund)}** was refunded to your wallet."
+            return PurchaseOutcome(True, "✅ Purchase complete", msg, order=order, balance_cents=balance)
+
+    def coupon_embeds(self, order: dict) -> list[discord.Embed]:
+        s = self.settings()
+        svc, off = self.offer_info(s, order["service"], order["offer"])
+        name = svc["name"] if svc else order["service"].upper()
+        label = off["label"] if off else f"${order['offer']} off"
+        items = order["items"]
+        embeds = []
+        for i, item in enumerate(items, 1):
+            e = discord.Embed(title=f"{name} {label} coupon ({i}/{len(items)})", color=COLOR_SHOP)
+            barcode = item.get("barcode_url")
+            if item.get("expiration"):
+                e.add_field(name="Expires", value=str(item["expiration"]), inline=True)
+            if item.get("extraCareNumber"):
+                e.add_field(name="ExtraCare #", value=f"`{item['extraCareNumber']}`", inline=True)
+            if item.get("deal") is not None:
+                e.add_field(name="Deal", value=f"${item['deal']} off", inline=True)
+            extra = {k: v for k, v in item.items() if k not in ("barcode_url", "expiration", "extraCareNumber", "deal") and v}
+            for k, v in list(extra.items())[:5]:
+                e.add_field(name=str(k)[:256], value=f"`{str(v)[:1000]}`", inline=False)
+            if barcode:
+                e.description = f"[Open barcode]({barcode})"
+                e.set_image(url=barcode)
+            e.set_footer(text=f"Order #{order['id']}")
+            embeds.append(e)
+        return embeds
+
+    def order_header_embed(self, order: dict) -> discord.Embed:
+        s = self.settings()
+        svc, off = self.offer_info(s, order["service"], order["offer"])
+        name = svc["name"] if svc else order["service"].upper()
+        label = off["label"] if off else f"${order['offer']} off"
+        e = discord.Embed(
+            title=f"\U0001f389 Your {name} order #{order['id']}",
+            description=(f"**{order['delivered_qty']}× {label}**\n"
+                         "Show the barcode at checkout (or enter the ExtraCare number). Save these somewhere safe."),
+            color=COLOR_OK,
+        )
+        return e
+
+    async def deliver(self, user: discord.abc.User, order: dict,
+                      fallback: discord.Webhook | None = None) -> str:
+        """Send the coupons by DM. Returns 'dm', 'fallback' or 'failed'."""
+        embeds = self.coupon_embeds(order)
+        header = self.order_header_embed(order)
+        batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
+        try:
+            for batch in batches:
+                await user.send(embeds=batch)
+            return "dm"
+        except discord.HTTPException as exc:
+            logger.info("DM delivery failed for order %s: %s", order["id"], exc)
+        if fallback is not None:
+            try:
+                for batch in batches:
+                    await fallback.send(embeds=batch, ephemeral=True)
+                return "fallback"
+            except discord.HTTPException as exc:
+                logger.warning("Fallback delivery failed for order %s: %s", order["id"], exc)
+        await self.alert_owner(f"deliver-fail:{order['id']}",
+                               f"⚠️ **Shop:** couldn't deliver order #{order['id']} to {user} `{user.id}` "
+                               "(DMs closed). They can resend it from **Wallet** once DMs are open.", cooldown=0)
+        return "failed"
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Customer screens
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def _show(self, interaction: discord.Interaction, *, edit: bool, embed: discord.Embed,
+                    view: discord.ui.View | None) -> None:
+        kwargs = {"embed": embed}
+        if view is not None:
+            kwargs["view"] = view
+        if interaction.response.is_done():
+            if edit:
+                await interaction.edit_original_response(embed=embed, view=view)
+            else:
+                await interaction.followup.send(ephemeral=True, **kwargs)
+        elif edit:
+            await interaction.response.edit_message(embed=embed, view=view)
+        else:
+            await interaction.response.send_message(ephemeral=True, **kwargs)
+
+    async def open_shop(self, interaction: discord.Interaction, *, edit: bool = False) -> None:
+        s = self.settings()
+        if not s["shop_open"]:
+            embed = discord.Embed(title="\U0001f534 Shop closed", description="The shop is temporarily closed. Check back soon!",
+                                  color=COLOR_ERR)
+            return await self._show(interaction, edit=edit, embed=embed, view=None)
+        services = self.enabled_services(s)
+        embed = self.services_embed()
+        embed.description = f"\U0001f45b Wallet: **{fmt(self.db.get_balance(interaction.user.id))}**"
+        view = ShopView()
+        if services:
+            view.add_item(ServicePicker(services))
+        view.add_item(NavButton("Wallet", "wallet", emoji="\U0001f45b"))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def show_offers(self, interaction: discord.Interaction, service_key: str) -> None:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        s = self.settings()
+        svc = s["services"].get(service_key)
+        if not svc or not svc.get("enabled"):
+            return await self.open_shop(interaction, edit=True)
+        stock = await self.get_stock(service_key, max_age=30)
+        balance = self.db.get_balance(interaction.user.id)
+        embed = discord.Embed(
+            title=f"{svc.get('emoji', '')} {svc['name']}".strip(),
+            description=f"{svc.get('description', '')}\n\n{self.catalog_text(svc, stock)}\n\n\U0001f45b Wallet: **{fmt(balance)}**",
+            color=COLOR_SHOP,
+        )
+        options = []
+        for key, off in sorted_offers(svc):
+            if not off.get("enabled"):
+                continue
+            n = stock.get(key) if stock is not None else None
+            if n is not None and n <= 0:
+                continue
+            options.append(discord.SelectOption(
+                label=f"{off['label']} — {fmt(off['price_cents'])} each", value=key,
+                description=f"{n} in stock" if n is not None else "Stock unknown",
+            ))
+        view = ShopView()
+        if options:
+            view.add_item(OfferPicker(service_key, options, stock))
+        else:
+            embed.add_field(name="Sold out", value="Everything is sold out right now. Check back soon!", inline=False)
+        view.add_item(NavButton("Back", "shop", emoji="⬅️"))
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    def confirm_screen(self, user_id: int, service_key: str, offer: str, qty: int,
+                       note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
+        s = self.settings()
+        svc, off = self.offer_info(s, service_key, offer)
+        unit = off["price_cents"]
+        total = unit * qty
+        balance = self.db.get_balance(user_id)
+        embed = discord.Embed(title="\U0001f9fe Confirm your order", color=COLOR_SHOP)
+        if note:
+            embed.description = note
+        embed.add_field(name="Item", value=f"{svc['name']} {off['label']}", inline=True)
+        embed.add_field(name="Quantity", value=str(qty), inline=True)
+        embed.add_field(name="Price each", value=fmt(unit), inline=True)
+        embed.add_field(name="Total", value=f"**{fmt(total)}**", inline=True)
+        embed.add_field(name="Wallet", value=fmt(balance), inline=True)
+        view = ShopView()
+        if balance >= total:
+            embed.add_field(name="After purchase", value=fmt(balance - total), inline=True)
+            view.add_item(ConfirmPurchaseButton(service_key, offer, qty))
+        else:
+            shortfall = total - balance
+            topup = max(shortfall, s["topup_min_cents"])
+            embed.add_field(name="You need", value=f"**{fmt(shortfall)}** more", inline=True)
+            embed.color = COLOR_WARN
+            intent = {"service": service_key, "offer": str(offer), "qty": qty}
+            if topup <= s["topup_max_cents"]:
+                view.add_item(TopUpForOrderButton(topup, intent))
+            view.add_item(OtherTopUpButton(intent, topup))
+        view.add_item(BackToOffersButton(service_key))
+        return embed, view
+
+    async def confirm_purchase(self, interaction: discord.Interaction, service_key: str, offer: str, qty: int) -> None:
+        await interaction.response.defer()
+        await interaction.edit_original_response(
+            embed=discord.Embed(title="⏳ Processing your order…", color=COLOR_INFO), view=None)
+        outcome = await self.purchase(interaction.user, service_key, offer, qty)
+        await self._show_outcome(interaction, outcome, service_key, offer, qty)
+
+    async def _show_outcome(self, interaction: discord.Interaction, outcome: PurchaseOutcome,
+                            service_key: str, offer: str, qty: int) -> None:
+        if outcome.insufficient:
+            embed, view = self.confirm_screen(interaction.user.id, service_key, offer, qty,
+                                              note=f"⚠️ {outcome.message}")
+            return await interaction.edit_original_response(embed=embed, view=view)
+        view = ShopView()
+        view.add_item(NavButton("Shop", "shop", emoji="\U0001f6d2"))
+        view.add_item(NavButton("Wallet", "wallet", emoji="\U0001f45b"))
+        if not outcome.ok:
+            embed = discord.Embed(title=f"❌ {outcome.title}", description=outcome.message, color=COLOR_ERR)
+            return await interaction.edit_original_response(embed=embed, view=view)
+        where = await self.deliver(interaction.user, outcome.order, fallback=interaction.followup)
+        embed = discord.Embed(title=outcome.title, description=outcome.message, color=COLOR_OK)
+        if where == "dm":
+            embed.add_field(name="Delivery", value="\U0001f4ec Sent to your DMs.", inline=False)
+        elif where == "fallback":
+            embed.add_field(name="Delivery", value="Your DMs are closed, so your items are shown below. "
+                            "Save them now: this message disappears.", inline=False)
+        else:
+            embed.add_field(name="Delivery", value="Your DMs are closed. Open them, then use **Wallet → Resend** "
+                            "to get your items.", inline=False)
+        embed.add_field(name="\U0001f45b Wallet balance", value=fmt(outcome.balance_cents), inline=False)
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    # ── top up screens ──────────────────────────────────────────────────
+
+    async def open_topup(self, interaction: discord.Interaction, *, edit: bool = False,
+                         intent: dict | None = None, suggested: int | None = None) -> None:
+        active = self.db.active_payment_for_user(interaction.user.id)
+        if active:
+            embed = self.payment_embed(active, note="ℹ️ You already have a top up in progress:")
+            return await self._show(interaction, edit=edit, embed=embed, view=self.payment_view(active))
+        s = self.settings()
+        methods = self.enabled_methods(s)
+        if not methods:
+            embed = discord.Embed(title="Top ups unavailable", description="No payment methods are available right now.",
+                                  color=COLOR_ERR)
+            return await self._show(interaction, edit=edit, embed=embed, view=None)
+        embed = discord.Embed(
+            title="\U0001f4b0 Top up your wallet",
+            description=(f"\U0001f45b Current balance: **{fmt(self.db.get_balance(interaction.user.id))}**\n\n"
+                         f"Choose an amount ({fmt(s['topup_min_cents'])} – {fmt(s['topup_max_cents'])})."),
+            color=COLOR_INFO,
+        )
+        embed.add_field(name="Accepted", value=" · ".join(method_with_emoji(k, m["label"]) for k, m in methods), inline=False)
+        view = ShopView()
+        amounts = [a for a in s["topup_presets_cents"] if s["topup_min_cents"] <= a <= s["topup_max_cents"]]
+        if suggested and suggested not in amounts and s["topup_min_cents"] <= suggested <= s["topup_max_cents"]:
+            amounts = [suggested] + amounts
+        for a in amounts[:4]:
+            view.add_item(AmountButton(a, intent, highlight=(a == suggested)))
+        view.add_item(CustomAmountButton(intent))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def show_methods(self, interaction: discord.Interaction, amount: int, intent: dict | None) -> None:
+        s = self.settings()
+        embed = discord.Embed(title=f"\U0001f4b3 How do you want to pay {fmt(amount)}?", color=COLOR_INFO)
+        lines = []
+        view = ShopView()
+        for key, m in self.enabled_methods(s):
+            if key == "card":
+                charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
+                lines.append(f"{method_with_emoji(key, '**' + m['label'] + '**')} — {fmt(charge)} (includes {fmt(charge - amount)} card fee)")
+            else:
+                lines.append(f"{method_with_emoji(key, '**' + m['label'] + '**')} — {fmt(amount)}")
+            view.add_item(MethodButton(key, m["label"], amount, intent))
+        embed.description = "\n".join(lines)
+        view.add_item(NavButton("Back", "topup", emoji="⬅️", intent=intent))
+        await self._show(interaction, edit=True, embed=embed, view=view)
+
+    async def create_topup(self, interaction: discord.Interaction, amount: int, method: str, intent: dict | None) -> None:
+        s = self.settings()
+        if not (s["topup_min_cents"] <= amount <= s["topup_max_cents"]):
+            return await _safe_respond(interaction, f"Top ups must be between {fmt(s['topup_min_cents'])} and {fmt(s['topup_max_cents'])}.")
+        if method not in dict(self.enabled_methods(s)):
+            return await _safe_respond(interaction, "That payment method isn't available right now.")
+        if self.db.active_payment_for_user(interaction.user.id):
+            return await self.open_topup(interaction, edit=True)
+        await interaction.response.defer()
+        now = time.time()
+        window = int(s["payment_window_minutes"]) * 60
+        if method == "card":
+            charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
+            expires = now + max(window, 31 * 60)
+            p = self.db.create_payment(interaction.user.id, "card", amount, charge, expires, intent)
+            channel_part = f"{interaction.guild_id}/{SHOP_CHANNEL_ID}" if interaction.guild_id and SHOP_CHANNEL_ID else "@me"
+            try:
+                session = await self.stripe.create_checkout(
+                    amount_cents=charge, product_name=f"Wallet top up {fmt(amount)}", reference=p["code"],
+                    metadata={"payment_id": p["id"], "code": p["code"], "discord_user_id": interaction.user.id},
+                    success_url=f"https://discord.com/channels/{channel_part}", expires_at=int(expires),
+                )
+            except StripeError as exc:
+                self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time(),
+                                           resolution_note="Stripe checkout failed")
+                await self.alert_owner("stripe-fail", f"⚠️ **Shop:** Stripe checkout failed: `{exc}`", cooldown=1800)
+                embed = discord.Embed(title="Card payments unavailable",
+                                      description="Card payments aren't working right now. Please pick another method.",
+                                      color=COLOR_ERR)
+                return await interaction.edit_original_response(embed=embed, view=None)
+            self.db.update_payment(p["id"], stripe_session_id=session["id"], stripe_url=session["url"])
+        else:
+            p = self.db.create_payment(interaction.user.id, method, amount, amount, now + window, intent)
+        p = self.db.get_payment(p["id"])
+        await interaction.edit_original_response(embed=self.payment_embed(p), view=self.payment_view(p))
+        await self.log(f"\U0001f9fe Top up requested `{p['code']}`: <@{p['user_id']}> {fmt(p['charge_cents'])} via {self.method_label(method, s)}")
+
+    async def on_paid(self, interaction: discord.Interaction, payment_id: int) -> None:
+        p = self.db.get_payment(payment_id)
+        if not p or p["user_id"] != interaction.user.id:
+            return await _safe_respond(interaction, "This isn't your payment.")
+        if p["status"] == sdb.AWAITING:
+            self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CHECKING, claimed_at=time.time())
+            p = self.db.get_payment(p["id"])
+            await self.log(f"⏳ <@{p['user_id']}> says they paid `{p['code']}` ({fmt(p['charge_cents'])})")
+        if p["status"] == sdb.CHECKING:
+            await interaction.response.edit_message(embed=self.payment_embed(p), view=self.payment_view(p))
+            self.spawn(self._check_soon())
+        else:
+            await interaction.response.edit_message(embed=self.payment_embed(p), view=self.payment_view(p))
+
+    async def _check_soon(self) -> None:
+        try:
+            await self.run_checks()
+        except Exception:
+            logger.exception("Immediate payment check failed")
+
+    async def on_cancel(self, interaction: discord.Interaction, payment_id: int) -> None:
+        p = self.db.get_payment(payment_id)
+        if not p or p["user_id"] != interaction.user.id:
+            return await _safe_respond(interaction, "This isn't your payment.")
+        if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time()):
+            if p["method"] == "card" and p.get("stripe_session_id"):
+                await self.stripe.expire_checkout(p["stripe_session_id"])
+        p = self.db.get_payment(payment_id)
+        note = None
+        if p["status"] == sdb.CANCELLED:
+            note = "If you already sent money, contact staff with your code."
+        await interaction.response.edit_message(embed=self.payment_embed(p, note=note), view=self.payment_view(p))
+
+    async def on_resume(self, interaction: discord.Interaction, payment_id: int) -> None:
+        p = self.db.get_payment(payment_id)
+        if not p or p["user_id"] != interaction.user.id:
+            return await _safe_respond(interaction, "This isn't your order.")
+        intent = p.get("intent")
+        if not intent:
+            return await _safe_respond(interaction, "This order was already placed or is no longer available. "
+                                                    "Use the shop to buy again.")
+        self.db.update_payment(p["id"], intent=None)  # one click = one order
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        outcome = await self.purchase(interaction.user, intent["service"], intent["offer"], int(intent["qty"]))
+        if not outcome.ok:
+            self.db.update_payment(p["id"], intent=intent)
+        if outcome.insufficient:
+            embed, view = self.confirm_screen(interaction.user.id, intent["service"], intent["offer"], int(intent["qty"]),
+                                              note=f"⚠️ {outcome.message}")
+            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+        if not outcome.ok:
+            return await interaction.followup.send(embed=discord.Embed(title=f"❌ {outcome.title}",
+                                                                       description=outcome.message, color=COLOR_ERR),
+                                                   ephemeral=True)
+        where = await self.deliver(interaction.user, outcome.order, fallback=interaction.followup)
+        embed = discord.Embed(title=outcome.title, description=outcome.message, color=COLOR_OK)
+        embed.add_field(name="\U0001f45b Wallet balance", value=fmt(outcome.balance_cents), inline=False)
+        if where == "failed":
+            embed.add_field(name="Delivery", value="Couldn't DM you. Open your DMs and use **Wallet → Resend**.", inline=False)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        try:
+            await interaction.message.edit(view=None)
+        except (discord.HTTPException, AttributeError):
+            pass
+
+    async def show_wallet(self, interaction: discord.Interaction, *, edit: bool = False) -> None:
+        uid = interaction.user.id
+        balance = self.db.get_balance(uid)
+        embed = discord.Embed(title="\U0001f45b Your wallet", description=f"Balance: **{fmt(balance)}**", color=COLOR_INFO)
+        active = self.db.active_payment_for_user(uid)
+        if active:
+            embed.add_field(name="Top up in progress",
+                            value=f"`{active['code']}` · {fmt(active['charge_cents'])} via "
+                                  f"{self.method_label(active['method'])} · **{active['status']}**", inline=False)
+        ledger = self.db.ledger_for(uid, 6)
+        if ledger:
+            kinds = {"topup": "Top up", "purchase": "Purchase", "refund": "Refund", "admin_set": "Adjustment",
+                     "admin_adjust": "Adjustment"}
+            lines = [f"`{'+' if r['delta_cents'] >= 0 else ''}{fmt(r['delta_cents'])}` {kinds.get(r['kind'], r['kind'])} "
+                     f"· {ts(r['created_at'])}" for r in ledger]
+            embed.add_field(name="Recent activity", value="\n".join(lines)[:1024], inline=False)
+        orders = [o for o in self.db.orders_for_user(uid, 10) if o["delivered_qty"] > 0]
+        view = ShopView()
+        view.add_item(NavButton("Top Up", "topup", emoji="\U0001f4b0", style=discord.ButtonStyle.success))
+        view.add_item(NavButton("Shop", "shop", emoji="\U0001f6d2", style=discord.ButtonStyle.primary))
+        if active:
+            view.add_item(NavButton("View top up", "topup", emoji="\U0001f9fe"))
+        if orders:
+            s = self.settings()
+            lines = []
+            for o in orders[:5]:
+                svc, off = self.offer_info(s, o["service"], o["offer"])
+                lines.append(f"#{o['id']} · {o['delivered_qty']}× {(svc or {}).get('name', o['service'])} "
+                             f"{(off or {}).get('label', o['offer'])} · {ts(o['created_at'])}")
+            embed.add_field(name="Recent orders", value="\n".join(lines), inline=False)
+            view.add_item(ResendOrderSelect(orders[:10], s, self))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def resend_order(self, interaction: discord.Interaction, order_id: int) -> None:
+        order = self.db.get_order(order_id)
+        if not order or (order["user_id"] != interaction.user.id and not is_admin(interaction.user.id)):
+            return await _safe_respond(interaction, "Order not found.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        where = await self.deliver(interaction.user, order, fallback=interaction.followup)
+        if where == "dm":
+            await interaction.followup.send(f"\U0001f4ec Order #{order_id} sent to your DMs.", ephemeral=True)
+        elif where == "failed":
+            await interaction.followup.send("Couldn't DM you. Please open your DMs and try again.", ephemeral=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Views & components
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class DashboardView(discord.ui.View):
+    """Persistent buttons on the shop dashboard (and in DMs)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Shop", emoji="\U0001f6d2", style=discord.ButtonStyle.primary, custom_id="shop:dash:browse")
+    async def browse(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await run_safely(interaction, get_shop().open_shop(interaction))
+
+    @discord.ui.button(label="Top Up", emoji="\U0001f4b0", style=discord.ButtonStyle.success, custom_id="shop:dash:topup")
+    async def topup(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await run_safely(interaction, get_shop().open_topup(interaction))
+
+    @discord.ui.button(label="Wallet", emoji="\U0001f45b", style=discord.ButtonStyle.secondary, custom_id="shop:dash:wallet")
+    async def wallet(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await run_safely(interaction, get_shop().show_wallet(interaction))
+
+
+class NavButton(discord.ui.Button):
+    def __init__(self, label: str, target: str, *, emoji: str | None = None,
+                 style: discord.ButtonStyle = discord.ButtonStyle.secondary, intent: dict | None = None):
+        super().__init__(label=label, emoji=emoji, style=style)
+        self.target = target
+        self.intent = intent
+
+    async def callback(self, interaction: discord.Interaction):
+        shop = get_shop()
+        if self.target == "shop":
+            coro = shop.open_shop(interaction, edit=True)
+        elif self.target == "topup":
+            coro = shop.open_topup(interaction, edit=True, intent=self.intent)
+        else:
+            coro = shop.show_wallet(interaction, edit=True)
+        await run_safely(interaction, coro)
+
+
+class ServicePicker(discord.ui.Select):
+    def __init__(self, services: list[tuple[str, dict]]):
+        options = [discord.SelectOption(label=svc["name"], value=key, emoji=svc.get("emoji") or None,
+                                        description=(svc.get("description") or "")[:100] or None)
+                   for key, svc in services[:25]]
+        super().__init__(placeholder="Choose a service…", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().show_offers(interaction, self.values[0]))
+
+
+class OfferPicker(discord.ui.Select):
+    def __init__(self, service_key: str, options: list[discord.SelectOption], stock: dict[str, int] | None):
+        super().__init__(placeholder="Choose an amount…", options=options[:25])
+        self.service_key = service_key
+        self.stock = stock
+
+    async def callback(self, interaction: discord.Interaction):
+        offer = self.values[0]
+        available = self.stock.get(offer) if self.stock is not None else None
+        await interaction.response.send_modal(QuantityModal(self.service_key, offer, available))
+
+
+class QuantityModal(discord.ui.Modal):
+    def __init__(self, service_key: str, offer: str, available: int | None):
+        s = get_shop().settings()
+        svc, off = get_shop().offer_info(s, service_key, offer)
+        super().__init__(title=f"{svc['name']} {off['label']}"[:45])
+        self.service_key, self.offer, self.available = service_key, offer, available
+        label = f"How many? ({available} in stock)" if available is not None else "How many?"
+        self.qty = discord.ui.TextInput(label=label[:45], default="1", min_length=1, max_length=4)
+        self.add_item(self.qty)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        shop = get_shop()
+        raw = self.qty.value.strip()
+        if not raw.isdigit() or int(raw) < 1:
+            return await interaction.response.send_message("Please enter a whole number of at least 1.", ephemeral=True)
+        qty = int(raw)
+        if self.available is not None and qty > self.available:
+            return await interaction.response.send_message(f"Only {self.available} in stock.", ephemeral=True)
+        embed, view = shop.confirm_screen(interaction.user.id, self.service_key, self.offer, qty)
+        await run_safely(interaction, interaction.response.edit_message(embed=embed, view=view))
+
+
+class ConfirmPurchaseButton(discord.ui.Button):
+    def __init__(self, service_key: str, offer: str, qty: int):
+        super().__init__(label="Confirm purchase", emoji="✅", style=discord.ButtonStyle.success)
+        self.service_key, self.offer, self.qty = service_key, offer, qty
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().confirm_purchase(interaction, self.service_key, self.offer, self.qty))
+
+
+class BackToOffersButton(discord.ui.Button):
+    def __init__(self, service_key: str):
+        super().__init__(label="Back", emoji="⬅️", style=discord.ButtonStyle.secondary)
+        self.service_key = service_key
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().show_offers(interaction, self.service_key))
+
+
+class TopUpForOrderButton(discord.ui.Button):
+    def __init__(self, amount: int, intent: dict):
+        super().__init__(label=f"Top up {fmt(amount)}", emoji="\U0001f4b0", style=discord.ButtonStyle.success)
+        self.amount, self.intent = amount, intent
+
+    async def callback(self, interaction: discord.Interaction):
+        shop = get_shop()
+        if shop.db.active_payment_for_user(interaction.user.id):
+            return await run_safely(interaction, shop.open_topup(interaction, edit=True, intent=self.intent))
+        await run_safely(interaction, shop.show_methods(interaction, self.amount, self.intent))
+
+
+class OtherTopUpButton(discord.ui.Button):
+    def __init__(self, intent: dict, suggested: int):
+        super().__init__(label="Other amount", style=discord.ButtonStyle.secondary)
+        self.intent, self.suggested = intent, suggested
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_topup(interaction, edit=True, intent=self.intent, suggested=self.suggested))
+
+
+class AmountButton(discord.ui.Button):
+    def __init__(self, amount: int, intent: dict | None, highlight: bool = False):
+        super().__init__(label=fmt(amount),
+                         style=discord.ButtonStyle.success if highlight else discord.ButtonStyle.primary)
+        self.amount, self.intent = amount, intent
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().show_methods(interaction, self.amount, self.intent))
+
+
+class CustomAmountButton(discord.ui.Button):
+    def __init__(self, intent: dict | None):
+        super().__init__(label="Custom amount", emoji="✏️", style=discord.ButtonStyle.secondary)
+        self.intent = intent
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(CustomAmountModal(self.intent))
+
+
+class CustomAmountModal(discord.ui.Modal, title="Custom top up amount"):
+    def __init__(self, intent: dict | None):
+        super().__init__()
+        s = get_shop().settings()
+        self.intent = intent
+        self.amount = discord.ui.TextInput(
+            label=f"Amount in USD ({fmt(s['topup_min_cents'])}–{fmt(s['topup_max_cents'])})"[:45],
+            placeholder="e.g. 15", max_length=10)
+        self.add_item(self.amount)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        s = get_shop().settings()
+        cents = parse_money(self.amount.value)
+        if cents is None or not (s["topup_min_cents"] <= cents <= s["topup_max_cents"]):
+            return await interaction.response.send_message(
+                f"Enter an amount between {fmt(s['topup_min_cents'])} and {fmt(s['topup_max_cents'])}.", ephemeral=True)
+        await run_safely(interaction, get_shop().show_methods(interaction, cents, self.intent))
+
+
+class MethodButton(discord.ui.Button):
+    def __init__(self, method: str, label: str, amount: int, intent: dict | None):
+        super().__init__(label=label[:80], style=discord.ButtonStyle.primary, emoji=PAYMENT_EMOJIS.get(method))
+        self.method, self.amount, self.intent = method, amount, intent
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().create_topup(interaction, self.amount, self.method, self.intent))
+
+
+class ResendOrderSelect(discord.ui.Select):
+    def __init__(self, orders: list[dict], s: dict, shop: Shop):
+        options = []
+        for o in orders:
+            svc, off = shop.offer_info(s, o["service"], o["offer"])
+            options.append(discord.SelectOption(
+                label=f"Resend order #{o['id']}",
+                description=f"{o['delivered_qty']}× {(svc or {}).get('name', o['service'])} {(off or {}).get('label', o['offer'])}"[:100],
+                value=str(o["id"]),
+            ))
+        super().__init__(placeholder="\U0001f4ec Resend an order to my DMs…", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().resend_order(interaction, int(self.values[0])))
+
+
+# ── dynamic (restart-proof) buttons ─────────────────────────────────────────
+
+
+class PaidButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:paid:(?P<pid>\d+)"):
+    def __init__(self, pid: int, again: bool = False):
+        super().__init__(discord.ui.Button(
+            label="Check again" if again else "I've paid", emoji="\U0001f504" if again else "✅",
+            style=discord.ButtonStyle.success, custom_id=f"shop:paid:{pid}",
+        ))
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().on_paid(interaction, self.pid))
+
+
+class CancelPaymentButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:cancelpay:(?P<pid>\d+)"):
+    def __init__(self, pid: int):
+        super().__init__(discord.ui.Button(label="Cancel", style=discord.ButtonStyle.danger,
+                                           custom_id=f"shop:cancelpay:{pid}"))
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().on_cancel(interaction, self.pid))
+
+
+class CopyCodeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:copy:(?P<pid>\d+)"):
+    def __init__(self, pid: int):
+        super().__init__(discord.ui.Button(label="Copy code", emoji="\U0001f4cb", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"shop:copy:{pid}"))
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        p = get_shop().db.get_payment(self.pid)
+        if not p or p["user_id"] != interaction.user.id:
+            return await _safe_respond(interaction, "This isn't your payment.")
+        await interaction.response.send_message(p["code"], ephemeral=True)
+
+
+class ResumeOrderButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:resume:(?P<pid>\d+)"):
+    def __init__(self, pid: int):
+        super().__init__(discord.ui.Button(label="Complete my order", emoji="\U0001f6d2", style=discord.ButtonStyle.success,
+                                           custom_id=f"shop:resume:{pid}"))
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().on_resume(interaction, self.pid))
+
+
+def review_view(pid: int, amount_cents: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=600)
+    view.add_item(ReviewButton("ok", pid, f"Approve {fmt(amount_cents)}"))
+    view.add_item(ReviewButton("amt", pid))
+    view.add_item(ReviewButton("no", pid))
+    return view
+
+
+class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:rv:(?P<action>ok|amt|no):(?P<pid>\d+)"):
+    LABELS = {
+        "ok": ("Approve", "✅", discord.ButtonStyle.success),
+        "amt": ("Credit different amount", "✏️", discord.ButtonStyle.primary),
+        "no": ("Deny", "❌", discord.ButtonStyle.danger),
+    }
+
+    def __init__(self, action: str, pid: int, label: str | None = None):
+        default_label, emoji, style = self.LABELS[action]
+        super().__init__(discord.ui.Button(label=label or default_label, emoji=emoji, style=style,
+                                           custom_id=f"shop:rv:{action}:{pid}"))
+        self.action, self.pid = action, pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["action"], int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user.id):
+            return await _safe_respond(interaction, "Only staff can review payments.")
+        shop = get_shop()
+        p = shop.db.get_payment(self.pid)
+        if not p:
+            return await _safe_respond(interaction, "Payment not found.")
+        if p["status"] == sdb.COMPLETED:
+            return await _safe_respond(interaction, f"Already completed (credited {fmt(p['credited_cents'])}).")
+        if self.action == "ok":
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            ok = await shop.complete_payment(p, p["amount_cents"], resolved_by=interaction.user.id, note="approved by staff")
+            await interaction.followup.send(f"✅ Credited {fmt(p['amount_cents'])} to <@{p['user_id']}>." if ok
+                                            else "Already handled.", ephemeral=True)
+        elif self.action == "amt":
+            await interaction.response.send_modal(CreditModal(p))
+        else:
+            await interaction.response.send_modal(DenyModal(p))
+
+
+class CreditModal(discord.ui.Modal, title="Credit a different amount"):
+    def __init__(self, p: dict):
+        super().__init__()
+        self.pid = p["id"]
+        self.amount = discord.ui.TextInput(label="Amount to credit (USD)", default=f"{p['amount_cents'] / 100:.2f}", max_length=10)
+        self.note = discord.ui.TextInput(label="Note for the customer (optional)", required=False, max_length=200,
+                                         placeholder="e.g. Payment was $5 short")
+        self.add_item(self.amount)
+        self.add_item(self.note)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        shop = get_shop()
+        cents = parse_money(self.amount.value)
+        if cents is None or cents <= 0:
+            return await interaction.response.send_message("Enter a positive amount, or use Deny.", ephemeral=True)
+        p = shop.db.get_payment(self.pid)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        ok = await shop.complete_payment(p, cents, resolved_by=interaction.user.id,
+                                         note=self.note.value.strip() or "amount adjusted by staff")
+        await interaction.followup.send(f"✅ Credited {fmt(cents)} to <@{p['user_id']}>." if ok else "Already handled.",
+                                        ephemeral=True)
+
+
+class DenyModal(discord.ui.Modal, title="Deny payment"):
+    def __init__(self, p: dict):
+        super().__init__()
+        self.pid = p["id"]
+        self.reason = discord.ui.TextInput(label="Reason (shown to the customer)", required=False, max_length=300,
+                                           placeholder="e.g. No payment received")
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        shop = get_shop()
+        p = shop.db.get_payment(self.pid)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        ok = await shop.deny_payment(p, interaction.user.id, self.reason.value.strip() or None)
+        await interaction.followup.send("❌ Denied." if ok else "Already handled.", ephemeral=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Setup
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def setup(bot: commands.Bot) -> Shop:
+    global _shop
+    _shop = Shop(bot)
+    bot.shop = _shop
+    bot.add_view(DashboardView())
+    bot.add_dynamic_items(PaidButton, CancelPaymentButton, CopyCodeButton, ResumeOrderButton, ReviewButton)
+    bot.add_listener(_shop.on_ready, "on_ready")
+
+    @bot.tree.command(name="wallet", description="Show your shop wallet balance and recent activity")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def wallet_cmd(interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().show_wallet(interaction))
+
+    from commands import shop_admin
+    shop_admin.setup(bot, _shop)
+    logger.info("Shop registered (wallet + admin commands)")
+    return _shop

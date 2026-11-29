@@ -442,9 +442,13 @@ async def on_interaction(interaction: discord.Interaction):
 
 from commands import address as address_commands
 from commands import yupoo as yupoo_commands
+from commands import shop as shop_commands
+from commands import prinpayments as prinpayments_commands
 
 address_commands.setup(bot)
 yupoo_commands.setup(bot)
+prinpayments_commands.setup(bot)
+shop_commands.setup(bot)  # wallet top-ups + oh-my-otp CVS shop (see commands/shop.py)
 
 # USPS tracking is gated by TRACKING_ENABLED — flip the flag in config.py (or
 # set TRACKING_ENABLED=1 in .env) to register the slash commands and start the

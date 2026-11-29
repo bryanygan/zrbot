@@ -1,0 +1,384 @@
+Authentication-Results: mx.google.com;       dkim=pass
+ header.i=@notify.wellsfargo.com header.s=wfb1 header.b="RX7/onfN";      
+ spf=pass (google.com: domain of alerts@notify.wellsfargo.com designates
+ 159.45.16.111 as permitted sender)
+ smtp.mailfrom=alerts@notify.wellsfargo.com;       dmarc=pass (p=REJECT
+ sp=REJECT dis=NONE) header.from=wellsfargo.com
+From: Wells Fargo <alerts@notify.wellsfargo.com>
+To: owner@example.com
+Subject: You received money with Zelle
+Date: Sat, 14 Nov 2026 22:05:31 -0800
+Message-ID: <772566372.1565147.1794722731589@mn2-195a-ixb-al.wellsfargo.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============2169856651104174282=="
+
+--===============2169856651104174282==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+
+
+--===============2169856651104174282==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE HTML>
+<html lang=3D"en" xmlns=3D"https://example.com/x" xmlns:v=3D"urn:schemas-micr=
+osoft-com:vml" xmlns:o=3D"urn:schemas-microsoft-com:office:office">
+	<base href=3D"https://example.com/x"/>
+	 <head>
+		<meta http-equiv=3D"Content-Type" content=3D"text/html; charset=3Dutf-8">
+		<meta name=3D"viewport" content=3D"width=3Ddevice-width, initial-scale=3D1.=
+0" />
+		<title>Wells Fargo Alert</title>
+		 		 <!--[if gte mso 9]>
+			<xml>
+			 <o:OfficeDocumentSettings>
+				 <o:AllowPNG/>
+				 <o:PixelsPerInch>96</o:PixelsPerInch>
+			 </o:OfficeDocumentSettings>
+		 </xml>
+	<![endif]-->
+	 </head>
+	<body align=3D"center" style=3D"display:flex;align-items: center;width:100%;=
+ padding:0; margin:0; font-family: Wells Fargo Sans, -apple-system-body,  Ari=
+al,   Helvetica, Verdana, sans-serif;">
+		<table id=3D"messageContainer" cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" class=3D"devicewidth" role=3D"presentation" style=3D" align-content: c=
+enter; min-width:750px;  vertical-align:top; background-color: #E2DEDE;   pad=
+ding:0; margin:0; width:100%; border-collapse: collapse; border-spacing: 0; b=
+order:0; ">
+			<tr>
+				<td class=3D"devicewidth" style=3D"vertical-align: top; padding: 0;  min-=
+width:100%; justify-content: center;">
+					<table id=3D"container" class=3D"devicewidth"  role=3D"presentation"  ce=
+llspacing=3D"0" cellpadding=3D"0" border=3D"0" align=3D"center"   style=3D" w=
+idth:750px; background-color:#ffffff; min-width:750px; border-collapse: colla=
+pse; border-spacing: 0; border:0; ">
+						<tr>
+							<td style=3D"padding:0;">
+									<table id=3D"logoWidget" role=3D"presentation"   style=3D"text-align=
+:center; background-color:#ffffff; width:100%; border-collapse: collapse; ">
+	<tr>
+    	<td style=3D"padding: 16px 0 8px 0; text-align:center;">
+          <a id=3D"logolink" href=3D"https://example.com/x"><img valign=3D"bo=
+ttom" id=3D"logoImage" height=3D"16" src=3D"https://example.com/x" alt=3D"Wel=
+ls Fargo home page" /></a>
+	</td></tr>									</table>
+							</td>
+						</tr>
+						<tr>
+							<td style=3D"padding:0;">
+							<table id=3D"body" role=3D"presentation"  cellspacing=3D"0" cellpaddin=
+g=3D"0" border=3D"0"  style=3D"text-align:center;background-color:#ffffff;wid=
+th: 100%; border-collapse: collapse; border-spacing: 0; border:0; ">
+    <tr>
+        <td style=3D"padding: 16px 8px 0 8px">
+            <table id=3D"headerWidget" role=3D"presentation" cellspacing=3D"0=
+" cellpadding=3D"0" border=3D"0"
+                   style=3D"background-color: #FFFFFF;border-radius: 8px;widt=
+h:100%;   border-spacing: 0; border:0; ">
+                <tr>
+                    <td align=3D"center" style=3D"padding: 0 0 16px 0;">
+                        <table role=3D"presentation" cellspacing=3D"0" cellpa=
+dding=3D"0" border=3D"0" style=3D"padding:0; width:100%;">
+												<tr><td>
+							<table cellpadding=3D"0" cellspacing=3D"0" border=3D"0" role=3D"presen=
+tation"   style=3D"width: 100%;  border-spacing: 0; border:0; border-collapse=
+: collapse;">
+						<tr><td style=3D"align-content: center;  padding:0;"><img style=3D"max-=
+width:100%;height:auto;border-top-left-radius: 8px;border-top-right-radius: 8=
+px;"  src=3D"https://example.com/x" alt=3D"" align=3D"center"></td></tr>
+				 	</table>
+				 </td></tr>
+				 	=09
+						<tr><td style=3D"padding:0 16px;">
+					<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" style=3D"width: 100%;  border-spacing: 0; border:0; border-collapse:co=
+llapse;">
+					<tr><td  style=3D"text-align: center; padding:0;">
+							<h1 style=3D"padding:16px 0 0 0; text-align: center; font-weight: 600;=
+ font-size: 40px; color: #3B3331; margin-top: 0; margin-bottom: 0;letter-spac=
+ing: -1px">
+								PAT PAYER sent you $18.00</h1>
+						</td></tr>
+			 </table>
+			 </td></tr>
+			                         </table>
+                    </td>
+                </tr>
+            </table>
+        </td>
+    </tr>
+
+<tr>
+    <td style=3D"padding: 16px 8px 0 8px">
+        <table id=3D"bodyWidget" role=3D"presentation" cellspacing=3D"0" cell=
+padding=3D"0" border=3D"0"
+               style=3D"padding:0; background-color:#FFFFFF; border-radius: 8=
+px; width: 100%; border-spacing: 0; border:0; ">
+            <tr>
+                <td align=3D"center" style=3D"padding: 0 0 16px 0;">
+                    <table role=3D"presentation" cellspacing=3D"0" cellpaddin=
+g=3D"0" border=3D"0" style=3D"padding:0; width:100%;">
+	=09
+							<tr><td style=3D"padding:0 16px;">
+						<table role=3D"presentation" cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" style=3D"width: 100%;   border-spacing: 0; border:0; border-collapse: =
+collapse;">
+								<tr>
+									<!--[if mso]>
+									<td style=3D"padding:16px 0 0 0; text-align: left; font-weight: 400;=
+ font-size: 16px; color: #3B3331; margin-top: 0; margin-bottom: 0;">
+									<![endif]-->
+									<!--[if !mso]><!-->
+									<td style=3D" padding:0;">
+										<!--<![endif]-->
+										<div class=3D"bodycontentarea"><p>Date: <strong>11/14/2026</strong>=
+</p></div></td></tr>
+						</table>
+					</td></tr>
+			  	=09
+		=09
+				<tr><td style=3D"padding:0 16px;">
+						<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" borde=
+r=3D"0" style=3D"width: 100%;   border-spacing: 0; border:0; border-collapse:=
+ collapse;">
+						<tr>
+						<!--[if mso]>
+							<td style=3D"padding:16px 0 0 0; text-align: left; font-weight: 400; f=
+ont-size: 16px; color: #3B3331; margin-top: 0; margin-bottom: 0;">
+		                <![endif]-->
+		                <!--[if !mso]><!-->
+							<td style=3D" padding:0;">
+		                 <!--<![endif]-->
+								<div class=3D"bodycontentarea"><p>Confirmation: <strong>WFCTTEST0001<=
+/strong></p></div></td></tr>
+				</table>
+				</td></tr>
+  	=09
+		=09
+				<tr><td style=3D"padding:0 16px;">
+						<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" borde=
+r=3D"0" style=3D"width: 100%;   border-spacing: 0; border:0; border-collapse:=
+ collapse;">
+						<tr>
+						<!--[if mso]>
+							<td style=3D"padding:16px 0 0 0; text-align: left; font-weight: 400; f=
+ont-size: 16px; color: #3B3331; margin-top: 0; margin-bottom: 0;">
+		                <![endif]-->
+		                <!--[if !mso]><!-->
+							<td style=3D" padding:0;">
+		                 <!--<![endif]-->
+								<div class=3D"bodycontentarea"><p>Memo: <strong>ZR QWER23</strong></p=
+></div></td></tr>
+				</table>
+				</td></tr>
+  	=09
+		=09
+				<tr><td style=3D"padding:0 16px;">
+						<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" borde=
+r=3D"0" style=3D"width: 100%;   border-spacing: 0; border:0; border-collapse:=
+ collapse;">
+						<tr>
+						<!--[if mso]>
+							<td style=3D"padding:16px 0 0 0; text-align: left; font-weight: 400; f=
+ont-size: 16px; color: #3B3331; margin-top: 0; margin-bottom: 0;">
+		                <![endif]-->
+		                <!--[if !mso]><!-->
+							<td style=3D" padding:0;">
+		                 <!--<![endif]-->
+								<div class=3D"bodycontentarea"><p>We deposited the money into your We=
+lls Fargo account ending in ...0000.</p></div></td></tr>
+				</table>
+				</td></tr>
+  	=09
+		=09
+  	=09
+		=09
+  	=09
+		=09
+  	=09
+		=09
+  	=09
+		=09
+  					                <tr><td  align=3D"center"  style=3D"align-content: cen=
+ter; padding: 24px 16px 8px 16px;">
+                        <table role=3D"presentation"    style=3D"align-conten=
+t:center;width: 100%;  border-spacing: 0; border:0;  border-collapse: collaps=
+e;">
+                                <tr><td  align=3D"center"  style=3D"align-con=
+tent: center; padding:0;">
+                                        <div class=3D"btncontainer">
+                                            <!--[if mso]>
+                                     <table role=3D"presentation" style=3D"bo=
+rder-collapse: collapse; border-spacing: 0; border:0; border-collapse: collap=
+se;">
+                                         <tr style=3D"align-content: center;">
+                                             <td style=3D"background-color: #=
+3B3331;align-content: center;  padding:0;">
+                                                 <a href=3D"https://example.c=
+om/x" class=3D"primary_cta_button">Go to accounts</a>
+                                             </td>
+                                         </tr>
+                                     </table>
+                                           <![endif]-->
+                                            <!--[if !mso]><!-->
+                                            <a href=3D"https://example.com/x"=
+ class=3D"primary_cta_button">Go to accounts</a>
+                                            <!--<![endif]-->
+                                        </div>
+                                    </td></tr>
+                        </table>
+                    </td></tr>
+			 	=09
+		=09
+  	=09
+		=09
+				<tr><td style=3D"padding:0 16px;">
+						<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" borde=
+r=3D"0" style=3D"width: 100%;   border-spacing: 0; border:0; border-collapse:=
+ collapse;">
+						<tr>
+						<!--[if mso]>
+							<td style=3D"padding:16px 0 0 0; text-align: left; font-weight: 400; f=
+ont-size: 16px; color: #3B3331; margin-top: 0; margin-bottom: 0;">
+		                <![endif]-->
+		                <!--[if !mso]><!-->
+							<td style=3D" padding:0;">
+		                 <!--<![endif]-->
+								<div class=3D"bodycontentarea"><p>Have any questions? Please <a href=
+=3D"https://example.com/x" enrollmentid=3D"0000">contact us</a>.</p></div></t=
+d></tr>
+				</table>
+				</td></tr>
+                      </table>
+                </td>
+            </tr>
+        </table>
+    </td>
+</tr>
+							</table>
+							</td>
+						</tr>
+						<tr>
+							<td style=3D"padding-top: 40px;margin: 0 auto;" align=3D"center">
+								<table role=3D"presentation" cellspacing=3D"0" cellpadding=3D"0" bord=
+er=3D"0" style=3D"width:100%;">
+									<tr>
+										<td style=3D"padding-bottom:40px;margin: 0 auto;  background-color:=
+ #F9F7F6;  color: #3B3331;">
+											<table role=3D"presentation" cellspacing=3D"0" cellpadding=3D"0" b=
+order=3D"0" style=3D"background-color:#F9F7F6;width: 100%; border-collapse: c=
+ollapse; border-spacing: 0; border:0; ">
+    	    <tr><td style =3D "text-align :center;">
+	<table  role=3D"presentation"   cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0"  style=3D"width: 100%;border-collapse: collapse; border-spacing: 0; bo=
+rder:0;  text-align:center;">
+	    <tr>
+	    	<td style=3D"padding:24px 0 16px 0; "><a id=3D"homeIconLink" href=3D"ht=
+tps://example.com/x"><img style=3D"padding:0 0 10px 0;"  id=3D"homeIconImage"=
+ src=3D"https://example.com/x" alt=3D"Wells Fargo home page"></a>
+	    		<br><span class=3D"footerIcon">WellsFargo.com</span>
+	    	</td>
+	    </tr>
+	</table>
+           	</td></tr>
+						<tr><td style=3D"padding:0 24px;">
+					<table role=3D"presentation"  cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" style=3D"width: 100%; border-spacing: 0; border:0; border-collapse: co=
+llapse;">
+							<tr>
+								<!--[if mso]>
+								<td style=3D"font-weight: 400; font-size: 13px; color: #3B3331; text-=
+align: left; margin: 0; padding: 8px 0 0 0;">
+								<![endif]-->
+								<!--[if !mso]><!-->
+								<td style=3D"padding:0;">
+									<!--<![endif]-->
+									<div class=3D"footercontentarea" ><p>Enrollment with Zelle<sup>=C2=
+=AE</sup> through Wells Fargo Online<sup>=C2=AE</sup> or Wells Fargo Business=
+ Online<sup>=C2=AE</sup> is required. Terms and conditions apply. To send or =
+receive money with Zelle<sup>=C2=AE</sup>, both parties must have an eligible=
+ checking or savings account enrolled with Zelle<sup>=C2=AE</sup> through the=
+ir bank. Transactions between enrolled users typically occur in minutes. For =
+your protection, Zelle<sup>=C2=AE</sup> should only be used for sending money=
+ to friends, family, or others you trust. Neither Wells Fargo nor Zelle<sup>=
+=C2=AE</sup> offers purchase protection for payments made with Zelle<sup>=C2=
+=AE </sup>- for example, if you do not receive the item you paid for or the i=
+tem is not as described or as you expected. Payment requests must be sent to =
+enrolled Zelle<sup>=C2=AE</sup> users. For more information, view the=C2=A0<a=
+ href=3D"https://example.com/x" enrollmentid=3D"0000">Zelle<sup>=C2=AE</sup> =
+Transfer Service Addendum to the Wells Fargo Online Access Agreement</a>. You=
+r mobile carrier's message and data rates may apply. Account fees (e.g., mont=
+hly service, overdraft, Business Account Analysis fees) may apply to Wells Fa=
+rgo account(s) with which you use Zelle<sup>=C2=AE</sup>.</p></div>
+								</td></tr>
+							<tr>
+								<!--[if mso]>
+								<td style=3D"font-weight: 400; font-size: 13px; color: #3B3331; text-=
+align: left; margin: 0; padding: 8px 0 0 0;">
+								<![endif]-->
+								<!--[if !mso]><!-->
+								<td style=3D"padding:0;">
+									<!--<![endif]-->
+									<div class=3D"footercontentarea" ><p  >Zelle<sup>=C2=AE</sup> and th=
+e Zelle<sup>=C2=AE</sup> related marks are wholly owned by Early Warning Serv=
+ices, LLC and are used herein under license. </p></div>
+								</td></tr>
+					</table>
+				</td></tr>
+
+	<tr><td style=3D"padding:0 24px;">
+			<table role=3D"presentation"   cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" style=3D"width: 100%; border-spacing: 0; border:0; border-collapse: co=
+llapse;">
+				<tr>
+					<!--[if mso]>
+					<td style=3D"font-weight: 400; font-size: 13px; color: #3B3331; text-ali=
+gn: left; margin: 0; padding-top: 8px;">
+					<![endif]-->
+					<!--[if !mso]><!-->
+					<td style=3D"padding:0;">
+						<!--<![endif]-->
+						<div class=3D"footercontentarea" ><p>Please do not reply to this automa=
+ted email.</p></div>
+					</td></tr>
+			</table>
+		</td></tr>
+<tr><td style=3D"padding:0 24px;">
+		<table role=3D"presentation"   cellspacing=3D"0" cellpadding=3D"0" border=
+=3D"0" style=3D"width: 100%; border-spacing: 0; border:0; border-collapse: co=
+llapse;">
+			<tr>
+				<!--[if mso]>
+				<td style=3D"font-weight: 400; font-size: 13px; color: #3B3331; text-alig=
+n: left; margin: 0; padding-top: 8px;">
+				<![endif]-->
+				<!--[if !mso]><!-->
+				<td style=3D"padding:0;">
+					<!--<![endif]-->
+					<div class=3D"footercontentarea" ><p>00000000-0000-0000-0000-00000000000=
+0  6334</p></div>
+				</td></tr>
+		</table>
+	</td></tr>
+
+											</table>
+										</td>
+									</tr>
+								</table>
+							</td>
+						</tr>
+					</table>
+				</td>
+			</tr>
+		</table>
+	</body>
+<img src=3D"https://example.com/x" height=3D"1" width=3D"1" alt=3D"" id=3D"tr=
+ackingURL" />
+</html>
+
+--===============2169856651104174282==--

@@ -1,0 +1,316 @@
+Authentication-Results: mx.google.com;       dkim=pass header.i=@venmo.com
+ header.s=yzlavq3ml4jl4lt6dltbgmnoftxftkly header.b=m6HU+2o0;       dkim=pass
+ header.i=@amazonses.com header.s=224i4yxa5dv7c2xz3womw6peuasteono
+ header.b=FeTERYUa;       spf=pass (google.com: domain of
+ 010001a1c157c925-33a82b6b-edb8-4158-83ab-47fca0917576-000000@amazonses.com
+ designates 54.240.37.129 as permitted sender) =?utf-8?q?smtp=2Emailfrom=3D0?=
+ =?utf-8?q?10001a1c157c925-33a82b6b-edb8-4158-83ab-47fca0917576-000000=40ama?=
+ =?utf-8?q?zonses=2Ecom=3B?=       dmarc=pass (p=REJECT sp=REJECT dis=NONE)
+ header.from=venmo.com
+From: Venmo <venmo@venmo.com>
+To: owner@example.com
+Subject: Sam Payer paid you $7.00
+Date: Mon, 09 Nov 2026 17:25:18 +0000
+Message-ID: <010001a1c157c925-33a82b6b-edb8-4158-83ab-47fca0917576-000000@email.amazonses.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============3026738603647080842=="
+
+--===============3026738603647080842==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+
+
+--===============3026738603647080842==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "https://examp=
+le.com/x"><html xmlns=3D"https://example.com/x" lang=3D"en" xml:lang=3D"en" s=
+tyle=3D"box-sizing:border-box;color:#2f3033;font-family:'Helvetica Neue',Helv=
+etica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;text-=
+align:center"><head><meta http-equiv=3D"Content-Type" content=3D"text/html; c=
+harset=3Dutf-8"><meta name=3D"viewport" content=3D"width=3Ddevice-width"><tit=
+le>Sam Payer paid you $7.00</title></head><body style=3D"-moz-box-sizing:bord=
+er-box;-ms-text-size-adjust:100%;-webkit-box-sizing:border-box;-webkit-text-s=
+ize-adjust:100%;margin:0;box-sizing:border-box;color:#2f3033;font-family:'Hel=
+vetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-h=
+eight:1.375;margin:0;min-width:100%;padding:0;text-align:center;width:100%!im=
+portant">  <span class=3D"preheader" style=3D"color:#f1f2f4;display:none!impo=
+rtant;font-size:1px;line-height:1px;max-height:0;max-width:0;mso-hide:all!imp=
+ortant;opacity:0;overflow:hidden;visibility:hidden">Sam Payer paid you $7.00<=
+/span><table role=3D"presentation" class=3D"body p2p-table" style=3D"margin:0=
+;background:#fff;background-color:#fff;border-collapse:collapse;border-spacin=
+g:0;box-sizing:border-box;color:#2f3033;font-family:'Helvetica Neue',Helvetic=
+a,Arial,sans-serif;font-size:16px;font-weight:400;height:100%;line-height:1.3=
+75;margin:0;padding:0;text-align:center;vertical-align:top;width:100%"><tr st=
+yle=3D"padding:0;text-align:left;vertical-align:top"><td class=3D"center" ali=
+gn=3D"center" valign=3D"top" style=3D"-moz-hyphens:auto;-webkit-hyphens:auto;=
+margin:0;border-collapse:collapse!important;color:#2f3033;font-family:'Helvet=
+ica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;hyphens:a=
+uto;line-height:1.375;margin:0;padding:0;text-align:left;vertical-align:top;w=
+ord-wrap:break-word"><table role=3D"presentation" class=3D"wrapper venmo-logo=
+-container" align=3D"center" style=3D"border-collapse:collapse;border-spacing=
+:0;box-sizing:border-box;color:#2f3033;font-family:'Helvetica Neue',Helvetica=
+,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;padding:0;=
+text-align:center;vertical-align:top;width:100%"><tbody><tr style=3D"padding:=
+0;text-align:left;vertical-align:top"><td class=3D"wrapper-inner" style=3D"-m=
+oz-hyphens:auto;-webkit-hyphens:auto;margin:0;border-collapse:collapse!import=
+ant;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fon=
+t-size:16px;font-weight:400;hyphens:auto;line-height:1.375;margin:0;padding:0=
+;padding-top:16px;text-align:left;vertical-align:top;word-wrap:break-word"><t=
+able role=3D"presentation" align=3D"center" class=3D"container" style=3D"marg=
+in:0 auto;background:#fff;border-collapse:collapse;border-spacing:0;box-sizin=
+g:border-box;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-=
+serif;font-size:16px;font-weight:400;line-height:1.375;margin:0 auto;padding:=
+0;text-align:inherit;vertical-align:top;width:450px"><tbody><tr style=3D"padd=
+ing:0;text-align:left;vertical-align:top"><td style=3D"-moz-hyphens:auto;-web=
+kit-hyphens:auto;margin:0;border-collapse:collapse!important;color:#2f3033;fo=
+nt-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-wei=
+ght:400;hyphens:auto;line-height:1.375;margin:0;padding:0;text-align:left;ver=
+tical-align:top;word-wrap:break-word"><table role=3D"presentation" class=3D"r=
+ow" style=3D"border-collapse:collapse;border-spacing:0;box-sizing:border-box;=
+color:#2f3033;display:table;font-family:'Helvetica Neue',Helvetica,Arial,sans=
+-serif;font-size:16px;font-weight:400;line-height:1.375;padding:0;position:re=
+lative;text-align:center;vertical-align:top;width:100%"><tbody><tr style=3D"p=
+adding:0;text-align:left;vertical-align:top"><th class=3D"small-12 large-12 c=
+olumns first last" style=3D"margin:0 auto;color:#2f3033;font-family:'Helvetic=
+a Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-height=
+:1.375;margin:0 auto;padding:0;padding-bottom:0;padding-left:16px;padding-rig=
+ht:16px;text-align:left;width:-zf-grid-calc-px(12,12,580px)"><table role=3D"p=
+resentation" style=3D"border-collapse:collapse;border-spacing:0;box-sizing:bo=
+rder-box;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-seri=
+f;font-size:16px;font-weight:400;line-height:1.375;padding:0;text-align:cente=
+r;vertical-align:top;width:100%"><tbody><tr style=3D"padding:0;text-align:lef=
+t;vertical-align:top"><th style=3D"margin:0;color:#2f3033;font-family:'Helvet=
+ica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-heig=
+ht:1.375;margin:0;padding:0;text-align:left"><img style=3D"-ms-interpolation-=
+mode:bicubic;clear:both;display:block;height:auto;margin:0 auto;max-width:100=
+%;outline:0;text-decoration:none;width:110px" src=3D"https://example.com/x" a=
+lt=3D"Venmo logo"></th><th class=3D"expander" style=3D"margin:0;color:#2f3033=
+;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-=
+weight:400;line-height:1.375;margin:0;padding:0!important;text-align:left;vis=
+ibility:hidden;width:0"></th></tr></tbody></table></th></tr></tbody></table><=
+/td></tr></tbody></table></td></tr></tbody></table><center style=3D"min-width=
+:580px;width:100%"><table role=3D"presentation" align=3D"center" class=3D"wra=
+pper float-center" style=3D"margin:0 auto;border-collapse:collapse;border-spa=
+cing:0;box-sizing:border-box;color:#2f3033;float:none;font-family:'Helvetica =
+Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1=
+.375;margin:0 auto;padding:0;text-align:center;vertical-align:top;width:100%"=
+><tbody><tr style=3D"padding:0;text-align:left;vertical-align:top"><td class=
+=3D"wrapper-inner" style=3D"-moz-hyphens:auto;-webkit-hyphens:auto;margin:0;b=
+order-collapse:collapse!important;color:#2f3033;font-family:'Helvetica Neue',=
+Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;hyphens:auto;line-h=
+eight:1.375;margin:0;padding:0;padding-top:16px;text-align:left;vertical-alig=
+n:top;word-wrap:break-word"><table role=3D"presentation" align=3D"center" cla=
+ss=3D"container" style=3D"margin:0 auto;background:#fff;border-collapse:colla=
+pse;border-spacing:0;box-sizing:border-box;color:#2f3033;font-family:'Helveti=
+ca Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-heigh=
+t:1.375;margin:0 auto;padding:0;text-align:inherit;vertical-align:top;width:4=
+50px"><tbody><tr style=3D"padding:0;text-align:left;vertical-align:top"><td s=
+tyle=3D"-moz-hyphens:auto;-webkit-hyphens:auto;margin:0;border-collapse:colla=
+pse!important;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans=
+-serif;font-size:16px;font-weight:400;hyphens:auto;line-height:1.375;margin:0=
+;padding:0;text-align:left;vertical-align:top;word-wrap:break-word"><table ro=
+le=3D"presentation" class=3D"row" style=3D"border-collapse:collapse;border-sp=
+acing:0;box-sizing:border-box;color:#2f3033;display:table;font-family:'Helvet=
+ica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-heig=
+ht:1.375;padding:0;position:relative;text-align:center;vertical-align:top;wid=
+th:100%"><tbody><tr style=3D"padding:0;text-align:left;vertical-align:top"><t=
+h class=3D"p2p-container small-12 large-12 columns first last" style=3D"margi=
+n:0 auto;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-seri=
+f;font-size:16px;font-weight:400;line-height:1.375;margin:0 auto;padding:0;pa=
+dding-bottom:0;padding-left:16px;padding-right:16px;text-align:left;width:-zf=
+-grid-calc-px(12,12,580px)"><table role=3D"presentation" style=3D"border-coll=
+apse:collapse;border-spacing:0;box-sizing:border-box;color:#2f3033;font-famil=
+y:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;=
+line-height:1.375;padding:0;text-align:center;vertical-align:top;width:100%">=
+<tbody><tr style=3D"padding:0;text-align:left;vertical-align:top"><th style=
+=3D"margin:0;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-=
+serif;font-size:16px;font-weight:400;line-height:1.375;margin:0;padding:0;tex=
+t-align:left"><div class=3D"card-container" style=3D"background-color:#e6f4ff=
+;border-radius:15px 35px;margin-bottom:0;margin-top:24px;padding:0 12px 12px =
+0;position:relative"><div class=3D"content-container" style=3D"background-col=
+or:#fff;border:1px solid #ccc;border-radius:10.25px;box-sizing:border-box;pad=
+ding:40px 0 28px 0;width:100%;z-index:1"><p class=3D"profile-image" style=3D"=
+margin:0;margin-bottom:15px;color:#2f3033;font-family:'Helvetica Neue',Helvet=
+ica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;margin:=
+0;margin-bottom:16px;padding:0;text-align:left"><img src=3D"https://example.c=
+om/x" alt=3D"Sam Payer image" style=3D"-ms-interpolation-mode:bicubic;border-=
+radius:50%;clear:both;display:block;height:93px;margin-left:auto;margin-right=
+:auto;max-width:100%;outline:0;text-decoration:none;width:93px"></p><p class=
+=3D"text-center secondary-text title" style=3D"margin:0;margin-bottom:15px;co=
+lor:#2f3033;font-family:Arial;font-size:18px;font-style:normal;font-weight:40=
+0;line-height:24px;margin:0;margin-bottom:8px;padding:0;text-align:center">Sa=
+m Payer paid you</p> <div class=3D"amount-container" style=3D"display:flex;ma=
+rgin-bottom:16px;text-align:center"><div class=3D"amount-container__centered"=
+ style=3D"display:flex;flex-direction:row;margin:0 auto 0 auto"><div class=3D=
+"amount-container__text-high" style=3D"font-family:Arial;font-size:20px;font-=
+style:normal;font-weight:400;line-height:25px;padding-top:1px">$</div><div cl=
+ass=3D"amount-container__amount-text" style=3D"color:#2e3034;font-family:Aria=
+l;font-size:41px;font-style:normal;font-weight:400;line-height:40px">7</div><=
+span style=3D"display:none">.</span><div class=3D"amount-container__text-high=
+" style=3D"font-family:Arial;font-size:20px;font-style:normal;font-weight:400=
+;line-height:25px;padding-top:1px">00</div></div></div> <p class=3D"transacti=
+on-note secondary-text" style=3D"margin:0;margin-bottom:15px;color:#6b6e76;fo=
+nt-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:18px;font-wei=
+ght:400;line-height:24px;margin:0;margin-bottom:16px;margin-left:32px;margin-=
+right:32px;padding:0;text-align:left">ZR-ABCD23</p><p class=3D"text-center" s=
+tyle=3D"margin:0;margin-bottom:15px;color:#2f3033;font-family:'Helvetica Neue=
+',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375=
+;margin:0;margin-bottom:15px;padding:0;text-align:center"><a class=3D"venmo-b=
+utton-v2" href=3D"https://example.com/x" target=3D"_blank" rel=3D"noopener no=
+referrer" style=3D"margin:0;background-color:#0074de;border-radius:24px;color=
+:#fff;display:inline-block;font-family:'Helvetica Neue',Helvetica,Arial,sans-=
+serif;font-size:18px;font-weight:700;line-height:1.375;margin:0;padding:12px =
+24px;text-align:center;text-decoration:none;width:75%">See transaction</a></p=
+></div><div class=3D"light-blue-shadow"></div></div><div class=3D"transaction=
+-detail"><h2 class=3D"transaction-detail__message" style=3D"margin:0;margin-b=
+ottom:10px;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-se=
+rif;font-size:16px;font-weight:400;line-height:22px;margin:0;margin-bottom:0;=
+padding:0;padding-bottom:0;padding-top:24px;text-align:left;word-wrap:normal"=
+> Money credited to your Venmo account.<br></h2><h2 class=3D"transaction-deta=
+il__title" style=3D"margin:0;margin-bottom:10px;color:#2f3033;font-family:'He=
+lvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-=
+height:22px;margin:0;margin-bottom:0;padding:0;padding-bottom:16px;padding-to=
+p:24px;text-align:left;word-wrap:normal">Transaction details</h2><h3 style=3D=
+"margin:0;margin-bottom:10px;color:#6b6e76;font-family:'Helvetica Neue',Helve=
+tica,Arial,sans-serif;font-size:16px;font-weight:700;line-height:1.375;margin=
+:0;margin-bottom:4px;padding:0;text-align:left;word-wrap:normal">Date</h3><p =
+class=3D"transaction-value" style=3D"margin:0;margin-bottom:15px;color:#2f303=
+3;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:14px;font=
+-weight:400;line-height:1.375;margin:0;margin-bottom:24px!important;padding:0=
+;text-align:left">Nov 09, 2026</p><h3 style=3D"margin:0;margin-bottom:10px;co=
+lor:#6b6e76;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size=
+:16px;font-weight:700;line-height:1.375;margin:0;margin-bottom:4px;padding:0;=
+text-align:left;word-wrap:normal">Transaction ID</h3><p class=3D"transaction-=
+value" style=3D"margin:0;margin-bottom:15px;color:#2f3033;font-family:'Helvet=
+ica Neue',Helvetica,Arial,sans-serif;font-size:14px;font-weight:400;line-heig=
+ht:1.375;margin:0;margin-bottom:24px!important;padding:0;text-align:left">100=
+0000000000000001</p><h3 style=3D"margin:0;margin-bottom:10px;color:#6b6e76;fo=
+nt-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-wei=
+ght:700;line-height:1.375;margin:0;margin-bottom:4px;padding:0;text-align:lef=
+t;word-wrap:normal">Sent to</h3><p class=3D"transaction-value" style=3D"margi=
+n:0;margin-bottom:15px;color:#2f3033;font-family:'Helvetica Neue',Helvetica,A=
+rial,sans-serif;font-size:14px;font-weight:400;line-height:1.375;margin:0;mar=
+gin-bottom:24px!important;padding:0;text-align:left"> @BGHype </p>   </div> <=
+/th><th class=3D"expander" style=3D"margin:0;color:#2f3033;font-family:'Helve=
+tica Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-hei=
+ght:1.375;margin:0;padding:0!important;text-align:left;visibility:hidden;widt=
+h:0"></th></tr></tbody></table></th></tr></tbody></table><table role=3D"prese=
+ntation" align=3D"center" class=3D"container" style=3D"margin:0 auto;backgrou=
+nd:#fff;border-collapse:collapse;border-spacing:0;box-sizing:border-box;color=
+:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16=
+px;font-weight:400;line-height:1.375;margin:0 auto;padding:0;text-align:inher=
+it;vertical-align:top;width:450px"><tbody><tr style=3D"padding:0;text-align:l=
+eft;vertical-align:top"><td style=3D"-moz-hyphens:auto;-webkit-hyphens:auto;m=
+argin:0;border-collapse:collapse!important;color:#2f3033;font-family:'Helveti=
+ca Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;hyphens:au=
+to;line-height:1.375;margin:0;padding:0;text-align:left;vertical-align:top;wo=
+rd-wrap:break-word"><table role=3D"presentation" class=3D"row" style=3D"borde=
+r-collapse:collapse;border-spacing:0;box-sizing:border-box;color:#2f3033;disp=
+lay:table;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:1=
+6px;font-weight:400;line-height:1.375;padding:0;position:relative;text-align:=
+center;vertical-align:top;width:100%"><tbody><tr style=3D"padding:0;text-alig=
+n:left;vertical-align:top"><th class=3D"small-12 large-12 columns first last"=
+ style=3D"margin:0 auto;color:#2f3033;font-family:'Helvetica Neue',Helvetica,=
+Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;margin:0 au=
+to;padding:0;padding-bottom:0;padding-left:16px;padding-right:16px;text-align=
+:left;width:-zf-grid-calc-px(12,12,580px)"><table role=3D"presentation" style=
+=3D"border-collapse:collapse;border-spacing:0;box-sizing:border-box;color:#2f=
+3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:16px;f=
+ont-weight:400;line-height:1.375;padding:0;text-align:center;vertical-align:t=
+op;width:100%"><tbody><tr style=3D"padding:0;text-align:left;vertical-align:t=
+op"><th style=3D"margin:0;color:#2f3033;font-family:'Helvetica Neue',Helvetic=
+a,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;margin:0;=
+padding:0;text-align:left"><img class=3D"venmo-wordmark-v2" src=3D"https://ex=
+ample.com/x" alt=3D"Venmo logo" style=3D"-ms-interpolation-mode:bicubic;clear=
+:both;display:block;height:auto;margin-bottom:16px;margin-top:16px;max-width:=
+100%;outline:0;text-decoration:none;width:61px"></th><th class=3D"expander" s=
+tyle=3D"margin:0;color:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,s=
+ans-serif;font-size:16px;font-weight:400;line-height:1.375;margin:0;padding:0=
+!important;text-align:left;visibility:hidden;width:0"></th></tr></tbody></tab=
+le></th></tr></tbody></table></td></tr></tbody></table><table role=3D"present=
+ation" class=3D"row" style=3D"border-collapse:collapse;border-spacing:0;box-s=
+izing:border-box;color:#2f3033;display:table;font-family:'Helvetica Neue',Hel=
+vetica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;padd=
+ing:0;position:relative;text-align:center;vertical-align:top;width:100%"><tbo=
+dy><tr style=3D"padding:0;text-align:left;vertical-align:top"><th class=3D"di=
+sclosures-v2 small-12 large-12 columns first last" style=3D"margin:0 auto;col=
+or:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:=
+16px;font-weight:400;line-height:1.375;margin:0 auto;padding:0;padding-bottom=
+:0;padding-left:16px;padding-right:16px;text-align:left;width:-zf-grid-calc-p=
+x(12,12,580px)"><table role=3D"presentation" style=3D"border-collapse:collaps=
+e;border-spacing:0;box-sizing:border-box;color:#2f3033;font-family:'Helvetica=
+ Neue',Helvetica,Arial,sans-serif;font-size:16px;font-weight:400;line-height:=
+1.375;padding:0;text-align:center;vertical-align:top;width:100%"><tbody><tr s=
+tyle=3D"padding:0;text-align:left;vertical-align:top"><th style=3D"margin:0;c=
+olor:#2f3033;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-siz=
+e:16px;font-weight:400;line-height:1.375;margin:0;padding:0;text-align:left">=
+<p style=3D"margin:0;margin-bottom:15px;color:#6b6e76;font-family:'Helvetica =
+Neue',Helvetica,Arial,sans-serif;font-size:11px;font-weight:400;line-height:1=
+5px;margin:0;margin-bottom:15px;mso-line-height-rule:exactly;padding:0;text-a=
+lign:left">For any issues, including the recipient not receiving funds, pleas=
+e contact us at Help Center at <a href=3D"https://example.com/x" target=3D"_b=
+lank" rel=3D"noopener noreferrer" style=3D"margin:0;color:#0074de;font-family=
+:'Helvetica Neue',Helvetica,Arial,sans-serif;font-weight:400;line-height:1.37=
+5;margin:0;padding:0;text-align:left;text-decoration:underline">help.venmo.co=
+m</a> or call <a href=3D"tel:855-812-4430" style=3D"margin:0;color:#0074de;fo=
+nt-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-weight:400;line-he=
+ight:1.375;margin:0;padding:0;text-align:left;text-decoration:underline">1-85=
+5-812-4430</a>.</p> <p style=3D"margin:0;margin-bottom:15px;color:#6b6e76;fon=
+t-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:11px;font-weig=
+ht:400;line-height:15px;margin:0;margin-bottom:15px;mso-line-height-rule:exac=
+tly;padding:0;text-align:left">See our <a href=3D"https://example.com/x" styl=
+e=3D"margin:0;color:#0074de;font-family:'Helvetica Neue',Helvetica,Arial,sans=
+-serif;font-weight:400;line-height:1.375;margin:0;padding:0;text-align:left;t=
+ext-decoration:underline">disclosures</a> for more information.</p><p style=
+=3D"margin:0;margin-bottom:15px;color:#6b6e76;font-family:'Helvetica Neue',He=
+lvetica,Arial,sans-serif;font-size:11px;font-weight:400;line-height:15px;marg=
+in:0;margin-bottom:15px;mso-line-height-rule:exactly;padding:0;text-align:lef=
+t">This payment will be reviewed for compliance with our User Agreement and i=
+f we determine that there is a violation by either party, it may be reversed =
+or your ability to transfer to your bank account may be restricted.</p><p sty=
+le=3D"margin:0;margin-bottom:15px;color:#6b6e76;font-family:'Helvetica Neue',=
+Helvetica,Arial,sans-serif;font-size:11px;font-weight:400;line-height:15px;ma=
+rgin:0;margin-bottom:15px;mso-line-height-rule:exactly;padding:0;text-align:l=
+eft">If you don't recognize this payment or want to report it as unauthorized=
+, you can file a dispute in the Venmo app or at any time. To file a dispute, =
+go to the Venmo app or contact Venmo Customer support at <a href=3D"tel:855-8=
+12-4430" style=3D"margin:0;color:#0074de;font-family:'Helvetica Neue',Helveti=
+ca,Arial,sans-serif;font-weight:400;line-height:1.375;margin:0;padding:0;text=
+-align:left;text-decoration:underline">(855) 812-4430</a>.</p> <p style=3D"ma=
+rgin:0;margin-bottom:15px;color:#6b6e76;font-family:'Helvetica Neue',Helvetic=
+a,Arial,sans-serif;font-size:11px;font-weight:400;line-height:15px;margin:0;m=
+argin-bottom:15px;mso-line-height-rule:exactly;padding:0;text-align:left">Ven=
+mo is a service of PayPal, Inc., a licensed provider of money transfer servic=
+es. All money transmission is provided by PayPal, Inc. pursuant to PayPal, In=
+c.'s <a href=3D"https://example.com/x" style=3D"margin:0;color:#0074de;font-f=
+amily:'Helvetica Neue',Helvetica,Arial,sans-serif;font-weight:400;line-height=
+:1.375;margin:0;padding:0;text-align:left;text-decoration:underline">licenses=
+</a>. (NMLS ID #: 910457)</p><p style=3D"margin:0;margin-bottom:15px;color:#6=
+b6e76;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:11px;=
+font-weight:400;line-height:15px;margin:0;margin-bottom:15px;mso-line-height-=
+rule:exactly;padding:0;text-align:left">PayPal is located at 2211 North First=
+ Street, San Jose, CA 95131</p><p style=3D"margin:0;margin-bottom:15px;color:=
+#6b6e76;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:11p=
+x;font-weight:400;line-height:15px;margin:0;margin-bottom:15px;mso-line-heigh=
+t-rule:exactly;padding:0;text-align:left">For security reasons, you cannot un=
+subscribe from payment emails.</p><p style=3D"margin:0;margin-bottom:15px;col=
+or:#6b6e76;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;font-size:=
+11px;font-weight:400;line-height:15px;margin:0;margin-bottom:15px;mso-line-he=
+ight-rule:exactly;padding:0;text-align:left">Venmo RT</p></th><th class=3D"ex=
+pander" style=3D"margin:0;color:#2f3033;font-family:'Helvetica Neue',Helvetic=
+a,Arial,sans-serif;font-size:16px;font-weight:400;line-height:1.375;margin:0;=
+padding:0!important;text-align:left;visibility:hidden;width:0"></th></tr></tb=
+ody></table></th></tr></tbody></table></td></tr></tbody></table></td></tr></t=
+body></table></center></td></tr></table><!-- prevent Gmail on iOS font size m=
+anipulation --><div style=3D"display:none;white-space:nowrap;font:15px courie=
+r;line-height:0">&nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbs=
+p; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbs=
+p; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;</div=
+></body></html>
+
+--===============3026738603647080842==--
