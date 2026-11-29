@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, deal hunting, and payment management.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, and payment management.
 
 ## Features
 
@@ -67,27 +67,6 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 |---------|-------------|------------|
 | `/qc <url> [max_images]` | Fetch QC images from a Yupoo album URL | Authorized users |
 
-### Weekend Deal Hunter
-
-- Automated weekend travel deal scanning powered by Ollama
-- Searches for flights and trains from PHL to configured destinations
-- Rich deal embeds with transport, hotel, pricing, and schedule details
-- Reaction buttons for deal feedback (Interested / Not for me / Booked it!)
-- Preference learning from feedback to personalize future recommendations
-- City watch list with price drop alerts (max 5 watches)
-- API quota tracking for Amadeus, Kiwi, and SerpAPI
-
-**Commands:**
-
-| Command | Description | Permission |
-|---------|-------------|------------|
-| `/deals [destinations]` | Run a deal scan and DM results | Authorized users |
-| `/dealstatus` | Show deal hunter status and stats | Everyone |
-| `/watch <city> [date]` | Add a city to your watch list (max 5) | Authorized users |
-| `/unwatch <city>` | Remove a city from your watch list | Authorized users |
-| `/watchlist` | Show active deal watches | Everyone |
-| `/preferences [action]` | View or reset learned deal preferences | Authorized users |
-
 ### Address Parsing
 
 - Right-click a message containing an address to generate a shipping CSV
@@ -146,8 +125,6 @@ TRACKINGMORE_API_KEY=your_trackingmore_api_key
 # Optional: persistent data directory (e.g., Railway Volume mount)
 DATA_PATH=/path/to/persistent/data
 
-# Optional: path to deal hunter project
-DEAL_HUNTER_PATH=/path/to/weekendmaxxing
 ```
 
 ### Installation
@@ -173,7 +150,6 @@ zrbot/
 ├── Procfile                  # Deployment process file
 ├── commands/
 │   ├── address.py            # Address-to-CSV context menu command
-│   ├── deals.py              # /deals, /watch, /preferences, etc.
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/

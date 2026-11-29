@@ -441,11 +441,9 @@ async def on_interaction(interaction: discord.Interaction):
 # ---------------------------------------------------------------------------
 
 from commands import address as address_commands
-from commands import deals as deals_commands
 from commands import yupoo as yupoo_commands
 
 address_commands.setup(bot)
-deals_commands.setup(bot)
 yupoo_commands.setup(bot)
 
 # USPS tracking is gated by TRACKING_ENABLED — flip the flag in config.py (or
