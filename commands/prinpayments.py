@@ -9,10 +9,12 @@ import discord
 from discord import ButtonStyle
 from discord.ext import commands
 
+from utils.shop_utils import PAYMENT_EMOJIS
+
 logger = logging.getLogger("zrbot.prinpayments")
 
-# Order = button order. Custom emojis from the other bot are application emojis
-# that only that bot can use, so standard emojis are used here instead.
+# Order = button order. Button emojis come from PAYMENT_EMOJIS (this bot's
+# application emojis); "emoji" below is the fallback.
 PRIN_METHODS: dict[str, dict] = {
     "zelle": {
         "label": "Zelle", "style": ButtonStyle.danger, "emoji": "\U0001f3e6",
@@ -65,7 +67,8 @@ def method_embed(key: str) -> discord.Embed:
 class PrinMethodButton(discord.ui.Button):
     def __init__(self, key: str):
         m = PRIN_METHODS[key]
-        super().__init__(label=m["label"], style=m["style"], emoji=m["emoji"], custom_id=f"prinpay:{key}")
+        super().__init__(label=m["label"], style=m["style"], emoji=PAYMENT_EMOJIS.get(key, m["emoji"]),
+                         custom_id=f"prinpay:{key}")
         self.key = key
 
     async def callback(self, interaction: discord.Interaction):

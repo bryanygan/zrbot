@@ -6,6 +6,22 @@ import math
 import re
 from urllib.parse import quote
 
+# Custom emojis uploaded to this bot's application (Developer Portal -> Emojis).
+PAYMENT_EMOJIS: dict[str, str] = {
+    "zelle": "<:zelle:1576511919714476053>",
+    "cashapp": "<:cashapp:1576511918498250784>",
+    "paypal": "<:paypal:1576511917269323927>",
+    "crypto": "<:crypto:1576511915885076571>",
+    "venmo": "<:venmo:1576511914081788085>",
+    "card": "<:card:1576512154725785741>",
+}
+
+
+def method_with_emoji(method: str, label: str) -> str:
+    emoji = PAYMENT_EMOJIS.get(method)
+    return f"{emoji} {label}" if emoji else label
+
+
 _MONEY_RE = re.compile(r"^\$?\s*(\d{1,6})(?:\.(\d{1,2}))?$")
 
 

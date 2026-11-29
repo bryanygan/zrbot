@@ -41,7 +41,9 @@ from utils import shop_db as sdb
 from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError
 from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
-from utils.shop_utils import card_charge_cents, fmt, method_instructions, parse_money, payment_link
+from utils.shop_utils import (
+    PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money, payment_link,
+)
 from utils.stripe_client import StripeClient, StripeError
 
 logger = logging.getLogger("zrbot.shop")
@@ -291,7 +293,7 @@ class Shop:
             stock = await self.get_stock(key, max_age=120)
             value = (svc.get("description", "") + "\n" + self.catalog_text(svc, stock)).strip()
             embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(), value=value[:1024], inline=False)
-        methods = " · ".join(m["label"] for _, m in self.enabled_methods(s))
+        methods = " · ".join(method_with_emoji(k, m["label"]) for k, m in self.enabled_methods(s))
         embed.add_field(name="\U0001f4b3 Payment methods", value=methods or "None available", inline=False)
         embed.set_footer(text="Keep your DMs open so the bot can deliver your items. Prices & stock update automatically.")
         return embed
@@ -316,7 +318,8 @@ class Shop:
         amount, charge, code = p["amount_cents"], p["charge_cents"], p["code"]
 
         if status == sdb.AWAITING:
-            embed = discord.Embed(title=f"\U0001f4b0 Top up {fmt(amount)} with {label}", color=COLOR_INFO)
+            embed = discord.Embed(title=f"\U0001f4b0 Top up {fmt(amount)} with {method_with_emoji(p['method'], label)}",
+                                  color=COLOR_INFO)
             handle = s["payment_methods"].get(p["method"], {}).get("handle", "")
             steps = method_instructions(p["method"], handle, charge, code)
             steps.append("Press **I've paid** after checkout." if card else "Press **I've paid** once you've sent it.")
@@ -391,7 +394,7 @@ class Shop:
         if link:
             view.add_item(discord.ui.Button(
                 label="Pay by card" if card else f"Open {self.method_label(p['method'], s)}",
-                url=link, style=discord.ButtonStyle.link,
+                url=link, style=discord.ButtonStyle.link, emoji=PAYMENT_EMOJIS.get(p["method"]),
             ))
         view.add_item(PaidButton(p["id"], again=status == sdb.CHECKING))
         if not card:
@@ -1063,7 +1066,7 @@ class Shop:
                          f"Choose an amount ({fmt(s['topup_min_cents'])} – {fmt(s['topup_max_cents'])})."),
             color=COLOR_INFO,
         )
-        embed.add_field(name="Accepted", value=" · ".join(m["label"] for _, m in methods), inline=False)
+        embed.add_field(name="Accepted", value=" · ".join(method_with_emoji(k, m["label"]) for k, m in methods), inline=False)
         view = ShopView()
         amounts = [a for a in s["topup_presets_cents"] if s["topup_min_cents"] <= a <= s["topup_max_cents"]]
         if suggested and suggested not in amounts and s["topup_min_cents"] <= suggested <= s["topup_max_cents"]:
@@ -1081,9 +1084,9 @@ class Shop:
         for key, m in self.enabled_methods(s):
             if key == "card":
                 charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
-                lines.append(f"**{m['label']}** — {fmt(charge)} (includes {fmt(charge - amount)} card fee)")
+                lines.append(f"{method_with_emoji(key, '**' + m['label'] + '**')} — {fmt(charge)} (includes {fmt(charge - amount)} card fee)")
             else:
-                lines.append(f"**{m['label']}** — {fmt(amount)}")
+                lines.append(f"{method_with_emoji(key, '**' + m['label'] + '**')} — {fmt(amount)}")
             view.add_item(MethodButton(key, m["label"], amount, intent))
         embed.description = "\n".join(lines)
         view.add_item(NavButton("Back", "topup", emoji="⬅️", intent=intent))
@@ -1402,7 +1405,7 @@ class CustomAmountModal(discord.ui.Modal, title="Custom top up amount"):
 
 class MethodButton(discord.ui.Button):
     def __init__(self, method: str, label: str, amount: int, intent: dict | None):
-        super().__init__(label=label[:80], style=discord.ButtonStyle.primary)
+        super().__init__(label=label[:80], style=discord.ButtonStyle.primary, emoji=PAYMENT_EMOJIS.get(method))
         self.method, self.amount, self.intent = method, amount, intent
 
     async def callback(self, interaction: discord.Interaction):

@@ -458,6 +458,8 @@ class TestPrinPayments(unittest.IsolatedAsyncioTestCase):
         view.to_components()
         self.assertEqual([b.label for b in view.children], ["Zelle", "Venmo", "PayPal", "CashApp", "Crypto"])
         self.assertTrue(all(b.custom_id.startswith("prinpay:") for b in view.children))
+        self.assertEqual([b.emoji.id for b in view.children],
+                         [1576511919714476053, 1576511914081788085, 1576511917269323927, 1576511918498250784, 1576511915885076571])
         self.assertIn("@BGHype", method_embed("venmo").fields[0].value)
         interaction = MagicMock()
         interaction.response.send_message = AsyncMock()
