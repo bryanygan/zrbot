@@ -13,6 +13,38 @@ from utils.otp_client import OTPError
 from utils.payment_verifier import extract_amounts, is_authenticated, parse_email, primary_amount
 from utils.shop_db import ShopDB
 from utils.shop_utils import card_charge_cents, fmt, parse_money, payment_link, round_to
+import base64
+import subprocess
+
+import dkim
+
+from utils import payment_verifier
+
+
+def _make_test_key():
+    """A throwaway RSA key for DKIM-signing test emails (generated per run, never committed)."""
+    pem = subprocess.run(["openssl", "genrsa", "2048"], capture_output=True, check=True).stdout
+    der = subprocess.run(["openssl", "rsa", "-pubout", "-outform", "DER"], input=pem,
+                         capture_output=True, check=True).stdout
+    return pem, base64.b64encode(der)
+
+
+TEST_DKIM_KEY, TEST_DKIM_PUB = _make_test_key()
+
+
+def _fake_dns(name, timeout=5):
+    if name.startswith(b"test._domainkey."):
+        return b"v=DKIM1; k=rsa; p=" + TEST_DKIM_PUB
+    return None
+
+
+payment_verifier.DKIM_DNSFUNC = _fake_dns
+
+
+def dkim_sign(raw: bytes, domain: str, headers: str = "from:to:subject:date") -> bytes:
+    sig = dkim.sign(raw, b"test", domain.encode(), TEST_DKIM_KEY,
+                    include_headers=[h.encode() for h in headers.split(":")])
+    return sig + raw
 
 
 def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=False, date=None,
@@ -22,9 +54,6 @@ def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=Fal
         msg["Authentication-Results"] = auth
     if extra_auth is not None:
         msg["Authentication-Results"] = extra_auth
-    if signed_headers:
-        domain = from_addr.rsplit("@", 1)[-1].rstrip(">")
-        msg["DKIM-Signature"] = f"v=1; a=rsa-sha256; d={domain}; s=s1; h={signed_headers}; bh=x; b=abc123SIGNATURE"
     msg["From"] = from_addr
     msg["To"] = to
     msg["Subject"] = subject
@@ -35,7 +64,10 @@ def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=Fal
         msg.add_alternative(body, subtype="html")
     else:
         msg.set_content(body)
-    return msg.as_bytes()
+    raw = msg.as_bytes()
+    if signed_headers:
+        raw = dkim_sign(raw, from_addr.rsplit("@", 1)[-1].rstrip(">"), signed_headers)
+    return raw
 
 
 def gmail_auth(domain):
@@ -232,8 +264,13 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 
 
 def fixture(name):
+    """Load a sanitized fixture, replacing its placeholder DKIM signature with a real test one."""
+    import re as _re
     with open(os.path.join(FIXTURES, name), "rb") as f:
-        return parse_email(f.read(), name)
+        raw = f.read()
+    raw = _re.sub(rb"^DKIM-Signature:.*?\r?\n(?![ \t])", b"", raw, flags=_re.S | _re.M)
+    from_domain = parse_email(raw).from_domain
+    return parse_email(dkim_sign(raw, from_domain, "from:to:subject:date:message-id"), name)
 
 
 class TestRealProviderEmails(unittest.TestCase):
@@ -899,7 +936,7 @@ class TestDkimToBinding(TestWalletExploits):
         p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
         raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
                          auth=gmail_auth("venmo.com"), signed_headers="from:subject:date")
-        raw = (b"DKIM-Signature: v=1; a=rsa-sha256; d=venmo.com; s=x; h=from:to:subject; bh=x; b=FORGEDFORGED\n" + raw)
+        raw = (b"DKIM-Signature: v=1; a=rsa-sha256; d=venmo.com; s=test; h=from:to:subject; bh=x; b=FORGEDFORGED\n" + raw)
         await self._assert_not_credited(raw, p)
 
     async def test_duplicate_to_header_is_rejected(self):
@@ -914,3 +951,37 @@ class TestDkimToBinding(TestWalletExploits):
         raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
                          auth=gmail_auth("venmo.com"), to="owner@gmail.com, customer-alt@gmail.com")
         await self._assert_not_credited(raw, p)
+
+
+class TestLocalDkim(TestWalletExploits):
+    async def test_tampered_body_fails_dkim_and_is_not_credited(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=f"{p['code']} original",
+                         auth=gmail_auth("venmo.com"))
+        raw = raw.replace(b"original", b"tampered")
+        em = parse_email(raw)
+        self.assertFalse(em.dkim_verified)
+        await self._assert_not_credited(raw, p)
+
+    async def test_signature_from_other_domain_does_not_count(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), signed_headers=None)
+        raw = dkim_sign(raw, "evil.com")  # valid signature, wrong domain
+        self.assertFalse(parse_email(raw).to_signed)
+        await self._assert_not_credited(raw, p)
+
+    def test_auth_results_comment_cannot_fake_a_pass(self):
+        # Attacker-chosen envelope sender echoed inside Gmail's SPF comment.
+        hdr = ('mx.google.com; spf=pass (google.com: domain of "x; dmarc=pass header.from=venmo.com"@evil.com '
+               'designates 1.2.3.4) smtp.mailfrom=evil.com; dkim=fail header.d=evil.com; dmarc=fail header.from=venmo.com')
+        self.assertFalse(is_authenticated([hdr], "venmo.com"))
+        hdr2 = "mx.google.com; dkim=pass (header.d=venmo.com) header.i=@venmo.com.evil.com header.b=x"
+        self.assertFalse(is_authenticated([hdr2], "venmo.com"))
+        self.assertTrue(is_authenticated([gmail_auth("venmo.com")], "venmo.com"))
+        # A ")" inside a quoted address must not close the comment early.
+        hdr3 = ('mx.google.com; spf=pass (google.com: domain of "a); dmarc=pass header.from=venmo.com; (x"@evil.com '
+                'designates 1.2.3.4) smtp.mailfrom=evil.com; dmarc=fail header.from=venmo.com')
+        self.assertFalse(is_authenticated([hdr3], "venmo.com"))
+        hdr4 = 'mx.google.com; spf=pass (domain of a\\); dmarc=pass header.from=venmo.com; \\(@evil.com) smtp.mailfrom=evil.com'
+        self.assertFalse(is_authenticated([hdr4], "venmo.com"))

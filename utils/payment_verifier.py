@@ -158,48 +158,44 @@ def normalize_address(addr: str) -> str:
     return f"{local}@{domain}"
 
 
-def _passing_dkim_b_prefixes(auth_results: list[str], base: str) -> list[str]:
-    """``header.b=`` prefixes of DKIM signatures Gmail verified for the provider's domain."""
-    if not auth_results or not auth_results[0].strip().lower().startswith("mx.google.com"):
-        return []
-    out = []
-    for clause in auth_results[0].split(";"):
-        if not re.search(r"\bdkim=pass\b", clause, re.IGNORECASE):
-            continue
-        dom = re.search(r"header\.[id]=@?([A-Za-z0-9.-]+)", clause, re.IGNORECASE)
-        b = re.search(r'header\.b="?([A-Za-z0-9+/=]+)"?', clause, re.IGNORECASE)
-        if dom and b and domain_matches(dom.group(1), base) and len(b.group(1)) >= 6:
-            out.append(b.group(1))
-    return out
+# Override in tests to serve DKIM public keys without real DNS.
+DKIM_DNSFUNC = None
 
 
-def to_header_signed(dkim_signatures: list[str], auth_results: list[str], from_domain: str) -> bool:
-    """True if the DKIM signature Gmail actually verified (for the provider's domain) covers To.
+def verify_provider_dkim(raw: bytes, from_domain: str) -> set[str] | None:
+    """Verify the provider's DKIM signature ourselves.
 
-    Only the signature whose ``b=`` value matches a ``dkim=pass ... header.b=``
-    entry in Gmail's own top Authentication-Results counts, so an extra,
-    unverified DKIM-Signature header added by an attacker is ignored. This makes
-    sure the recipient address is part of what the provider signed, so a genuine
-    receipt sent to someone else can't be replayed to us with an edited To: line.
+    Returns the set of header names covered by a signature that cryptographically
+    verifies and whose ``d=`` is within the sender's provider domain, or None.
+    Reading ``h=`` from the signature that actually verified (rather than matching
+    Authentication-Results text back to a header) means a forged extra
+    DKIM-Signature header can't vouch for anything.
     """
     base = next((b for b in ALL_DOMAINS if domain_matches(from_domain, b)), None)
     if base is None:
-        return False
-    prefixes = _passing_dkim_b_prefixes(auth_results, base)
-    if not prefixes:
-        return False
-    for sig in dkim_signatures:
-        flat = re.sub(r"\s+", "", sig)
-        d = re.search(r"(?:^|;)d=([^;]+)", flat)
-        h = re.search(r"(?:^|;)h=([^;]+)", flat)
-        b = re.search(r"(?:^|;)b=([^;]+)", flat)
-        if not (d and h and b and domain_matches(d.group(1), base)):
+        return None
+    try:
+        import dkim
+    except ImportError:  # pragma: no cover - dependency missing: never auto-credit
+        logger.error("dkimpy is not installed; payment emails can't be auto-verified")
+        return None
+    msg = email.message_from_bytes(raw)
+    for idx in range(len(msg.get_all("DKIM-Signature") or [])):
+        try:
+            d = dkim.DKIM(raw)
+            prep = d.verify_headerprep(idx)
+            if not prep:
+                continue
+            sig, include_headers, _ = prep
+            if not domain_matches(sig.get(b"d", b"").decode("ascii", "replace"), base):
+                continue
+            ok = d.verify(idx=idx, dnsfunc=DKIM_DNSFUNC) if DKIM_DNSFUNC else d.verify(idx=idx)
+        except Exception as exc:  # malformed signature, DNS failure, ...
+            logger.info("DKIM verification error (sig %d): %s", idx, exc)
             continue
-        if not any(b.group(1).startswith(px) for px in prefixes):
-            continue  # not the signature Gmail verified
-        if "to" in [x.lower() for x in h.group(1).split(":")]:
-            return True
-    return False
+        if ok:
+            return {h.decode("ascii", "replace").lower() for h in include_headers}
+    return None
 
 
 def domain_matches(domain: str, base: str) -> bool:
@@ -251,22 +247,75 @@ def html_to_text(raw: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", html.unescape(raw))
 
 
+def _strip_comments(value: str) -> str:
+    """Remove (possibly nested) comments. Quoted strings and backslash escapes are
+    honoured at every depth, so a ")" inside a quoted address can't end a comment early."""
+    out, depth, quoted, escaped = [], 0, False, False
+    for ch in value:
+        keep = depth == 0
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif quoted:
+            quoted = ch != '"'
+        elif ch == '"':
+            quoted = True
+        elif ch == "(":
+            depth += 1
+            keep = False
+        elif ch == ")" and depth:
+            depth -= 1
+            keep = False
+        if keep:
+            out.append(ch)
+    return "".join(out)
+
+
+def parse_auth_results(header: str) -> tuple[str, list[tuple[str, str, dict[str, str]]]]:
+    """Parse an Authentication-Results header into (authserv_id, [(method, result, props)]).
+
+    Comments are dropped first, so text inside them (e.g. an attacker-chosen
+    envelope sender echoed in an SPF comment) can never look like a result.
+    """
+    parts = [p.strip() for p in _strip_comments(header).split(";")]
+    authserv = parts[0].split()[0].lower() if parts and parts[0].split() else ""
+    results = []
+    for part in parts[1:]:
+        tokens = part.split()
+        if not tokens or "=" not in tokens[0]:
+            continue
+        method, result = tokens[0].split("=", 1)
+        props = {}
+        for tok in tokens[1:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                props[k.lower()] = v.strip('"')
+        results.append((method.lower(), result.lower(), props))
+    return authserv, results
+
+
 def is_authenticated(auth_results: list[str], from_domain: str) -> bool:
     """Check the top-most Gmail Authentication-Results header for this sender."""
     if not auth_results or not from_domain:
         return False
-    top = auth_results[0]
-    if not top.strip().lower().startswith("mx.google.com"):
+    authserv, results = parse_auth_results(auth_results[0])
+    if authserv != "mx.google.com":
         return False
     base = next((b for b in ALL_DOMAINS if domain_matches(from_domain, b)), None)
     if base is None:
         return False
-    for m in re.finditer(r"dmarc=pass[^;]*?header\.from=([A-Za-z0-9.-]+)", top, re.IGNORECASE):
-        if domain_matches(m.group(1), base) and m.group(1).lower() == from_domain.lower():
-            return True
-    for m in re.finditer(r"dkim=pass[^;]*?header\.[id]=@?([A-Za-z0-9.-]+)", top, re.IGNORECASE):
-        if domain_matches(m.group(1), base):
-            return True
+    for method, result, props in results:
+        if result != "pass":
+            continue
+        if method == "dmarc":
+            hf = props.get("header.from", "").lower()
+            if hf == from_domain.lower() and domain_matches(hf, base):
+                return True
+        elif method == "dkim":
+            signer = props.get("header.d") or props.get("header.i", "").rsplit("@", 1)[-1]
+            if signer and re.fullmatch(r"[A-Za-z0-9.-]+", signer) and domain_matches(signer, base):
+                return True
     return False
 
 
@@ -289,6 +338,7 @@ class PaymentEmail:
     verified_amount_cents: int | None = None
     to_addrs: list[str] = field(default_factory=list)  # normalized addresses of the single To: header
     to_signed: bool = False  # exactly one To: header, covered by the verified provider DKIM signature
+    dkim_verified: bool = False  # a provider-domain DKIM signature verified locally
 
     def addressed_to(self, recipients) -> bool:
         """True if this email was (provably) sent only to ``recipients``."""
@@ -350,7 +400,7 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
     amounts = extract_amounts(subject + "\n" + text)
     to_headers = [str(x) for x in (msg.get_all("To") or [])]
     to_addrs = [normalize_address(a) for _, a in getaddresses(to_headers) if a]
-    dkim = [str(h) for h in (msg.get_all("DKIM-Signature") or [])]
+    signed = verify_provider_dkim(raw, from_domain) if method else None
     return PaymentEmail(
         uid=uid,
         message_id=message_id,
@@ -367,9 +417,10 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         incoming=is_incoming(method, subject, text),
         verified_amount_cents=strict_amount(method, from_addr, subject, text, amounts),
         to_addrs=to_addrs,
+        dkim_verified=signed is not None,
         # DKIM signs only the bottom-most To: header, so an extra (unsigned) To:
-        # could be added above it. Require exactly one.
-        to_signed=len(to_headers) == 1 and to_header_signed(dkim, auth, from_domain),
+        # could be added above it. Require exactly one, covered by a verified signature.
+        to_signed=len(to_headers) == 1 and signed is not None and "to" in signed,
     )
 
 
