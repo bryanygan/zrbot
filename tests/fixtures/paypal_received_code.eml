@@ -1,6 +1,6 @@
-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=paypal.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TEST
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=paypal.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TESTSIGNATURE
 Authentication-Results: mx.google.com;       dkim=pass header.i=@paypal.com
- header.s=pp-dkim1 header.b=TEST;       spf=pass (google.com: domain of
+ header.s=pp-dkim1 header.b=TESTSIGN;       spf=pass (google.com: domain of
  service@paypal.com designates 192.0.2.2 as permitted sender)
  smtp.mailfrom=service@paypal.com;       dmarc=pass (p=REJECT sp=REJECT
  dis=NONE) header.from=paypal.com
