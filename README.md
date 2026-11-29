@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, and payment management.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons via oh-my-otp), and payment management.
 
 ## Features
 
@@ -80,6 +80,33 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 |---------|-------------|------------|
 | `Convert Address to CSV` (context menu) | Parse a message's address into a shipping CSV | Authorized users |
 
+### Shop (wallet top-ups + CVS coupons)
+
+- Permanent dashboard message in `SHOP_CHANNEL_ID` with live prices and stock, plus **Shop**, **Top Up** and **Wallet** buttons
+- Customers top up a wallet with Cash App, Venmo, Zelle, PayPal F&F, or card (Stripe Checkout, fee added on top)
+- Each top up gets a unique code (e.g. `ZR-K7Q3PM`) for the payment note. The bot watches Gmail every 30s and credits the wallet automatically when an authenticated payment email with that code and the exact amount arrives
+- Gmail sender authentication (DKIM/DMARC as verified by Gmail) blocks forged "you got paid" emails; each email can only credit once
+- If a payment can't be verified within the timeout, the amount is wrong, or it arrives late, the owner gets a DM with **Approve**, **Credit different amount** and **Deny** buttons
+- If a customer didn't have enough funds for an order, the top-up confirmation DM has a **Complete my order** button
+- Purchases check stock and your oh-my-otp balance before charging; failed or partial supplier orders are refunded to the wallet automatically. Coupons (barcode, expiry, ExtraCare #) are delivered by DM
+- `/shopadmin` dashboard: prices and costs (with a "markup × cost" tool), enable/disable services and offers, edit payment handles, top-up limits, card fee, timeouts, open/close the shop, pending payments, stats and profit
+
+**Commands:**
+
+| Command | Description | Permission |
+|---------|-------------|------------|
+| `/wallet` | Show your balance, activity, and resend past orders | Everyone |
+| `/shopadmin` | Shop admin dashboard | Shop admins |
+| `/balance <user>` | Customer balance, ledger and recent top ups | Shop admins |
+| `/setbalance <user> <amount> [note] [notify]` | Set a wallet balance | Shop admins |
+| `/addbalance <user> <amount> [note] [notify]` | Add to / subtract from a wallet (`-2.50` subtracts) | Shop admins |
+| `/refund <order_id> [amount] [note]` | Refund an order to the customer's wallet | Shop admins |
+| `/orders <user> [order_id]` | List orders, or show one order's coupons with a resend button | Shop admins |
+| `/stock` | Live oh-my-otp stock, prices, margins and balance | Shop admins |
+| `/payment <code>` | Look up a top up by code and approve / deny it | Shop admins |
+
+Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and settings are stored in `shop.db` (SQLite) inside `DATA_PATH`.
+
 ### Payment Methods
 
 - Displays available payment options with interactive buttons
@@ -125,6 +152,23 @@ TRACKINGMORE_API_KEY=your_trackingmore_api_key
 # Optional: persistent data directory (e.g., Railway Volume mount)
 DATA_PATH=/path/to/persistent/data
 
+# Shop: oh-my-otp API key (required for purchases)
+OTP_API_KEY=your_oh_my_otp_key
+
+# Shop: channel for the permanent shop message, and an optional log channel
+SHOP_CHANNEL_ID=123456789012345678
+SHOP_LOG_CHANNEL_ID=123456789012345678
+
+# Shop: Gmail that receives Cash App / Venmo / PayPal / Wells Fargo Zelle emails
+GMAIL_ADDRESS=you@gmail.com
+GMAIL_APP_PASSWORD=abcdabcdabcdabcd
+
+# Shop: Stripe secret key for card top ups (card is hidden if unset)
+STRIPE_SECRET_KEY=sk_live_...
+
+# Shop: optional extra admins (comma-separated Discord user IDs)
+SHOP_ADMIN_IDS=
+
 ```
 
 ### Installation
@@ -150,13 +194,21 @@ zrbot/
 ├── Procfile                  # Deployment process file
 ├── commands/
 │   ├── address.py            # Address-to-CSV context menu command
+│   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
+│   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/
 │   ├── address_parser.py     # Address parsing and USPS validation
+│   ├── otp_client.py         # oh-my-otp API client
+│   ├── payment_verifier.py   # Gmail IMAP payment email matching
+│   ├── shop_db.py            # SQLite wallets, ledger, payments, orders, settings
+│   ├── shop_utils.py         # Money formatting, card fees, payment links
+│   ├── stripe_client.py      # Stripe Checkout client
 │   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/
+│   ├── test_shop.py          # Shop wallet, email matching and purchase tests
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums
 ├── assets/                   # Static assets (USPS logos)

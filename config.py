@@ -35,3 +35,32 @@ SHIP_FROM_STREET2 = ''
 SHIP_FROM_CITY = 'Philadelphia'
 SHIP_FROM_STATE = 'PA'
 SHIP_FROM_ZIP = '19104'
+
+# ---------------------------------------------------------------------------
+# Shop (wallet top-ups + oh-my-otp CVS coupons)
+# ---------------------------------------------------------------------------
+
+# oh-my-otp API (https://dev.oh-my-otp.com). Required for purchases.
+OTP_API_KEY = os.getenv('OTP_API_KEY', '')
+OTP_API_BASE = os.getenv('OTP_API_BASE', 'https://dev.oh-my-otp.com')
+
+# Gmail account that receives Cash App / Venmo / PayPal / Zelle notifications.
+# GMAIL_APP_PASSWORD is a Google "App password" (requires 2-Step Verification).
+GMAIL_ADDRESS = os.getenv('GMAIL_ADDRESS', '')
+GMAIL_APP_PASSWORD = os.getenv('GMAIL_APP_PASSWORD', '')
+GMAIL_FOLDER = os.getenv('GMAIL_FOLDER', '[Gmail]/All Mail')
+
+# Stripe secret key (sk_live_... or a restricted rk_live_... key). Card
+# top-ups are hidden when this is empty.
+STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
+
+# Channel that holds the permanent shop dashboard message.
+SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')
+# Optional channel for shop activity logs (top-ups, orders, reviews).
+SHOP_LOG_CHANNEL_ID = os.getenv('SHOP_LOG_CHANNEL_ID', '')
+
+# Who can use the shop admin commands/dashboard. The owner always can;
+# add more Discord user IDs as a comma-separated list.
+SHOP_ADMIN_IDS = {OWNER_ID} | {
+    int(x) for x in os.getenv('SHOP_ADMIN_IDS', '').replace(' ', '').split(',') if x.isdigit()
+}

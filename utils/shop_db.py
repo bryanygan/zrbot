@@ -1,0 +1,505 @@
+"""SQLite storage for the shop: wallets, ledger, payments, orders and settings.
+
+All money is stored as integer cents. Every balance change goes through a
+transaction that also writes a ledger row, so balances are always auditable.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import secrets
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+# Payment code alphabet: no 0/O/1/I to avoid customers mistyping codes.
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CODE_PREFIX = "ZR"
+
+# Payment statuses
+AWAITING = "awaiting"      # code issued, customer hasn't pressed "I paid"
+CHECKING = "checking"      # customer pressed "I paid", bot is looking for it
+REVIEW = "review"          # sent to the owner for a manual decision
+COMPLETED = "completed"
+DENIED = "denied"
+EXPIRED = "expired"
+CANCELLED = "cancelled"
+
+ACTIVE_PAYMENT_STATUSES = (AWAITING, CHECKING, REVIEW)
+
+# Order statuses
+ORDER_PROCESSING = "processing"
+ORDER_DELIVERED = "delivered"
+ORDER_PARTIAL = "partial"
+ORDER_FAILED = "failed"
+ORDER_REFUNDED = "refunded"
+
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "shop_open": True,
+    "services": {
+        "cvs": {
+            "name": "CVS",
+            "emoji": "\U0001f48a",
+            "api_service": "cvs",
+            "enabled": True,
+            "description": "CVS ExtraCare coupons, delivered as a scannable barcode.",
+            "offers": {
+                "4": {"label": "$4 off", "price_cents": 50, "cost_cents": 20, "enabled": True},
+                "5": {"label": "$5 off", "price_cents": 75, "cost_cents": 25, "enabled": True},
+                "7": {"label": "$7 off", "price_cents": 125, "cost_cents": 40, "enabled": True},
+                "8": {"label": "$8 off", "price_cents": 150, "cost_cents": 50, "enabled": True},
+                "11": {"label": "$11 off", "price_cents": 225, "cost_cents": 75, "enabled": True},
+                "12": {"label": "$12 off", "price_cents": 300, "cost_cents": 100, "enabled": True},
+            },
+        },
+    },
+    "payment_methods": {
+        "cashapp": {"label": "Cash App", "handle": "$bygan", "enabled": True},
+        "venmo": {"label": "Venmo", "handle": "@bghype", "enabled": True},
+        "zelle": {"label": "Zelle", "handle": "priinplup@gmail.com", "enabled": True},
+        "paypal": {"label": "PayPal F&F", "handle": "paypal.me/BGHype", "enabled": True},
+        "card": {"label": "Card", "handle": "Stripe", "enabled": True},
+    },
+    "topup_min_cents": 100,
+    "topup_max_cents": 10000,
+    "topup_presets_cents": [500, 1000, 2500, 5000],
+    "card_fee_percent": 2.9,
+    "card_fee_fixed_cents": 30,
+    "payment_window_minutes": 60,
+    "verify_timeout_minutes": 30,
+    "provider_low_balance_cents": 500,
+}
+
+PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def generate_code() -> str:
+    return CODE_PREFIX + "-" + "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+
+
+def _now() -> float:
+    return time.time()
+
+
+class ShopDB:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._migrate()
+
+    # ── plumbing ────────────────────────────────────────────────────────
+
+    @contextmanager
+    def _tx(self):
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def _query(self, sql: str, params: Iterable = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).fetchall()
+
+    def _query_one(self, sql: str, params: Iterable = ()) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).fetchone()
+
+    def _migrate(self) -> None:
+        # executescript manages its own transaction, so don't wrap it in _tx().
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS wallets (
+                    user_id INTEGER PRIMARY KEY,
+                    balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    delta_cents INTEGER NOT NULL,
+                    balance_after_cents INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    ref TEXT,
+                    note TEXT,
+                    actor_id INTEGER,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id, id);
+                CREATE TABLE IF NOT EXISTS payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    user_id INTEGER NOT NULL,
+                    method TEXT NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    charge_cents INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    claimed_at REAL,
+                    resolved_at REAL,
+                    credited_cents INTEGER,
+                    resolved_by INTEGER,
+                    resolution_note TEXT,
+                    review_reason TEXT,
+                    stripe_session_id TEXT,
+                    stripe_url TEXT,
+                    email_message_id TEXT,
+                    email_summary TEXT,
+                    owner_message_id INTEGER,
+                    owner_channel_id INTEGER,
+                    intent TEXT
+                );
+                CREATE INDEX IF NOT EXISTS payments_status ON payments(status);
+                CREATE INDEX IF NOT EXISTS payments_user ON payments(user_id, id);
+                CREATE TABLE IF NOT EXISTS orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    service TEXT NOT NULL,
+                    offer TEXT NOT NULL,
+                    qty INTEGER NOT NULL,
+                    unit_price_cents INTEGER NOT NULL,
+                    total_cents INTEGER NOT NULL,
+                    cost_cents INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    delivered_qty INTEGER NOT NULL DEFAULT 0,
+                    refunded_cents INTEGER NOT NULL DEFAULT 0,
+                    items TEXT NOT NULL DEFAULT '[]',
+                    track_ids TEXT NOT NULL DEFAULT '[]',
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id, id);
+                CREATE TABLE IF NOT EXISTS processed_emails (
+                    message_id TEXT PRIMARY KEY,
+                    payment_id INTEGER,
+                    outcome TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+
+    # ── settings / key-value ────────────────────────────────────────────
+
+    def kv_get(self, key: str, default: Any = None) -> Any:
+        row = self._query_one("SELECT value FROM kv WHERE key = ?", (key,))
+        return json.loads(row["value"]) if row else default
+
+    def kv_set(self, key: str, value: Any) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json.dumps(value)),
+            )
+
+    def get_settings(self) -> dict:
+        return _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
+
+    def update_settings(self, mutate: Callable[[dict], None]) -> dict:
+        """Apply ``mutate`` to the current settings and persist the result."""
+        with self._lock:
+            settings = self.get_settings()
+            mutate(settings)
+            self.kv_set("settings", settings)
+            return settings
+
+    # ── wallets ─────────────────────────────────────────────────────────
+
+    def get_balance(self, user_id: int) -> int:
+        row = self._query_one("SELECT balance_cents FROM wallets WHERE user_id = ?", (user_id,))
+        return row["balance_cents"] if row else 0
+
+    def _apply_delta(self, c: sqlite3.Connection, user_id: int, delta: int, kind: str,
+                     ref: str | None, note: str | None, actor_id: int | None,
+                     allow_negative: bool = False) -> int | None:
+        row = c.execute("SELECT balance_cents FROM wallets WHERE user_id = ?", (user_id,)).fetchone()
+        current = row["balance_cents"] if row else 0
+        new = current + delta
+        if new < 0:
+            if not allow_negative:
+                return None
+            delta, new = -current, 0
+        now = _now()
+        c.execute(
+            "INSERT INTO wallets(user_id, balance_cents, updated_at) VALUES(?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET balance_cents = excluded.balance_cents, updated_at = excluded.updated_at",
+            (user_id, new, now),
+        )
+        c.execute(
+            "INSERT INTO ledger(user_id, delta_cents, balance_after_cents, kind, ref, note, actor_id, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, delta, new, kind, ref, note, actor_id, now),
+        )
+        return new
+
+    def adjust_balance(self, user_id: int, delta: int, kind: str, *, ref: str | None = None,
+                       note: str | None = None, actor_id: int | None = None,
+                       clamp: bool = False) -> int | None:
+        """Add ``delta`` cents. Returns the new balance, or None if it would go negative.
+
+        With ``clamp=True`` a negative result is clamped to zero instead.
+        """
+        with self._tx() as c:
+            return self._apply_delta(c, user_id, delta, kind, ref, note, actor_id, allow_negative=clamp)
+
+    def set_balance(self, user_id: int, new_balance: int, *, actor_id: int | None, note: str | None = None) -> int:
+        if new_balance < 0:
+            raise ValueError("balance cannot be negative")
+        with self._tx() as c:
+            current = self.get_balance(user_id)
+            self._apply_delta(c, user_id, new_balance - current, "admin_set", None, note, actor_id)
+            return new_balance
+
+    def ledger_for(self, user_id: int, limit: int = 10) -> list[dict]:
+        rows = self._query("SELECT * FROM ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
+        return [dict(r) for r in rows]
+
+    def total_wallet_liability(self) -> int:
+        row = self._query_one("SELECT COALESCE(SUM(balance_cents), 0) AS s FROM wallets")
+        return row["s"]
+
+    # ── payments ────────────────────────────────────────────────────────
+
+    def create_payment(self, user_id: int, method: str, amount_cents: int, charge_cents: int,
+                       expires_at: float, intent: dict | None = None) -> dict:
+        now = _now()
+        with self._tx() as c:
+            for _ in range(20):
+                code = generate_code()
+                if not c.execute("SELECT 1 FROM payments WHERE code = ?", (code,)).fetchone():
+                    break
+            else:  # pragma: no cover - astronomically unlikely
+                raise RuntimeError("could not generate a unique payment code")
+            cur = c.execute(
+                "INSERT INTO payments(code, user_id, method, amount_cents, charge_cents, status, created_at, expires_at, intent) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (code, user_id, method, amount_cents, charge_cents, AWAITING, now, expires_at,
+                 json.dumps(intent) if intent else None),
+            )
+            pid = cur.lastrowid
+        return self.get_payment(pid)
+
+    @staticmethod
+    def _payment_row(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["intent"] = json.loads(d["intent"]) if d.get("intent") else None
+        return d
+
+    def get_payment(self, payment_id: int) -> dict | None:
+        return self._payment_row(self._query_one("SELECT * FROM payments WHERE id = ?", (payment_id,)))
+
+    def get_payment_by_code(self, code: str) -> dict | None:
+        return self._payment_row(self._query_one("SELECT * FROM payments WHERE code = ?", (code.upper(),)))
+
+    def update_payment(self, payment_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        if "intent" in fields and fields["intent"] is not None:
+            fields["intent"] = json.dumps(fields["intent"])
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._tx() as c:
+            c.execute(f"UPDATE payments SET {cols} WHERE id = ?", (*fields.values(), payment_id))
+
+    def transition_payment(self, payment_id: int, from_statuses: Iterable[str], to_status: str, **fields: Any) -> bool:
+        """Atomically move a payment between statuses. Returns False if it wasn't in ``from_statuses``."""
+        from_statuses = tuple(from_statuses)
+        fields["status"] = to_status
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        placeholders = ", ".join("?" for _ in from_statuses)
+        with self._tx() as c:
+            cur = c.execute(
+                f"UPDATE payments SET {cols} WHERE id = ? AND status IN ({placeholders})",
+                (*fields.values(), payment_id, *from_statuses),
+            )
+            return cur.rowcount == 1
+
+    def payments_with_status(self, statuses: Iterable[str], since: float | None = None) -> list[dict]:
+        statuses = tuple(statuses)
+        placeholders = ", ".join("?" for _ in statuses)
+        sql = f"SELECT * FROM payments WHERE status IN ({placeholders})"
+        params: list[Any] = list(statuses)
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since)
+        sql += " ORDER BY id"
+        return [self._payment_row(r) for r in self._query(sql, params)]
+
+    def active_payment_for_user(self, user_id: int) -> dict | None:
+        placeholders = ", ".join("?" for _ in ACTIVE_PAYMENT_STATUSES)
+        return self._payment_row(self._query_one(
+            f"SELECT * FROM payments WHERE user_id = ? AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+            (user_id, *ACTIVE_PAYMENT_STATUSES),
+        ))
+
+    def payments_for_user(self, user_id: int, limit: int = 10) -> list[dict]:
+        rows = self._query("SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
+        return [self._payment_row(r) for r in rows]
+
+    def complete_payment(self, payment_id: int, credited_cents: int, *, resolved_by: int | None,
+                         note: str | None = None, email_message_id: str | None = None,
+                         email_summary: str | None = None) -> int | None:
+        """Mark a payment completed and credit the wallet, exactly once.
+
+        Returns the new wallet balance, or None if the payment was already completed.
+        """
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+            if row is None or row["status"] == COMPLETED:
+                return None
+            c.execute(
+                "UPDATE payments SET status = ?, resolved_at = ?, credited_cents = ?, resolved_by = ?, "
+                "resolution_note = ?, email_message_id = COALESCE(?, email_message_id), "
+                "email_summary = COALESCE(?, email_summary) WHERE id = ?",
+                (COMPLETED, _now(), credited_cents, resolved_by, note, email_message_id, email_summary, payment_id),
+            )
+            if credited_cents <= 0:
+                row2 = c.execute("SELECT balance_cents FROM wallets WHERE user_id = ?", (row["user_id"],)).fetchone()
+                return row2["balance_cents"] if row2 else 0
+            return self._apply_delta(
+                c, row["user_id"], credited_cents, "topup", f"payment:{payment_id}",
+                f"{row['method']} {row['code']}" + (f" ({note})" if note else ""), resolved_by,
+            )
+
+    # ── orders ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _order_row(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["items"] = json.loads(d["items"] or "[]")
+        d["track_ids"] = json.loads(d["track_ids"] or "[]")
+        return d
+
+    def create_order_and_charge(self, user_id: int, service: str, offer: str, qty: int,
+                                unit_price_cents: int) -> dict | None:
+        """Create an order and debit the wallet atomically. None if funds are insufficient."""
+        total = unit_price_cents * qty
+        now = _now()
+        try:
+            with self._tx() as c:
+                cur = c.execute(
+                    "INSERT INTO orders(user_id, service, offer, qty, unit_price_cents, total_cents, status, created_at, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, service, str(offer), qty, unit_price_cents, total, ORDER_PROCESSING, now, now),
+                )
+                oid = cur.lastrowid
+                if self._apply_delta(c, user_id, -total, "purchase", f"order:{oid}",
+                                     f"{qty}x {service} {offer}", None) is None:
+                    raise _Insufficient()  # rolls back the order row too
+        except _Insufficient:
+            return None
+        return self.get_order(oid)
+
+    def finish_order(self, order_id: int, *, status: str, delivered_qty: int, items: list,
+                     track_ids: list, cost_cents: int, refund_cents: int, error: str | None) -> int | None:
+        """Record the order outcome and refund the undelivered part. Returns the new balance if refunded."""
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            c.execute(
+                "UPDATE orders SET status = ?, delivered_qty = ?, items = ?, track_ids = ?, cost_cents = ?, "
+                "refunded_cents = refunded_cents + ?, error = ?, updated_at = ? WHERE id = ?",
+                (status, delivered_qty, json.dumps(items), json.dumps(track_ids), cost_cents,
+                 refund_cents, error, _now(), order_id),
+            )
+            if refund_cents > 0:
+                return self._apply_delta(c, row["user_id"], refund_cents, "refund", f"order:{order_id}",
+                                         "automatic refund for undelivered items", None)
+        return None
+
+    def refund_order(self, order_id: int, amount_cents: int | None, *, actor_id: int, note: str | None) -> tuple[int, int] | None:
+        """Refund (part of) an order to the wallet. Returns (refunded, new_balance) or None."""
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if row is None:
+                return None
+            refundable = row["total_cents"] - row["refunded_cents"]
+            amount = refundable if amount_cents is None else min(amount_cents, refundable)
+            if amount <= 0:
+                return (0, self.get_balance(row["user_id"]))
+            fully = amount == refundable
+            c.execute(
+                "UPDATE orders SET refunded_cents = refunded_cents + ?, status = ?, updated_at = ? WHERE id = ?",
+                (amount, ORDER_REFUNDED if fully else row["status"], _now(), order_id),
+            )
+            new = self._apply_delta(c, row["user_id"], amount, "refund", f"order:{order_id}", note, actor_id)
+            return (amount, new)
+
+    def get_order(self, order_id: int) -> dict | None:
+        return self._order_row(self._query_one("SELECT * FROM orders WHERE id = ?", (order_id,)))
+
+    def orders_for_user(self, user_id: int, limit: int = 10) -> list[dict]:
+        rows = self._query("SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
+        return [self._order_row(r) for r in rows]
+
+    # ── processed emails ────────────────────────────────────────────────
+
+    def mark_email(self, message_id: str, payment_id: int | None, outcome: str) -> bool:
+        """Record an email as handled. Returns False if it was already recorded."""
+        with self._tx() as c:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO processed_emails(message_id, payment_id, outcome, created_at) VALUES(?, ?, ?, ?)",
+                (message_id, payment_id, outcome, _now()),
+            )
+            return cur.rowcount == 1
+
+    def email_processed(self, message_id: str) -> bool:
+        return self._query_one("SELECT 1 FROM processed_emails WHERE message_id = ?", (message_id,)) is not None
+
+    # ── stats ───────────────────────────────────────────────────────────
+
+    def stats_since(self, since: float) -> dict:
+        topups = self._query(
+            "SELECT method, COUNT(*) AS n, COALESCE(SUM(credited_cents), 0) AS credited, "
+            "COALESCE(SUM(CASE WHEN credited_cents IS NOT NULL THEN charge_cents ELSE 0 END), 0) AS charged "
+            "FROM payments WHERE status = ? AND resolved_at >= ? GROUP BY method",
+            (COMPLETED, since),
+        )
+        orders = self._query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(delivered_qty), 0) AS items, "
+            "COALESCE(SUM(total_cents - refunded_cents), 0) AS revenue, COALESCE(SUM(cost_cents), 0) AS cost "
+            "FROM orders WHERE created_at >= ? AND status != ?",
+            (since, ORDER_PROCESSING),
+        )
+        return {
+            "topups": {r["method"]: {"count": r["n"], "credited": r["credited"], "charged": r["charged"]} for r in topups},
+            "orders": dict(orders),
+        }
+
+
+class _Insufficient(Exception):
+    pass
+
+
+InsufficientFunds = _Insufficient
