@@ -160,6 +160,8 @@ def normalize_address(addr: str) -> str:
 
 # Override in tests to serve DKIM public keys without real DNS.
 DKIM_DNSFUNC = None
+MAX_DKIM_SIGNATURES = 3   # provider-domain signatures checked per email (each costs a DNS lookup + RSA)
+DKIM_DNS_TIMEOUT = 5      # seconds per key lookup
 
 
 def verify_provider_dkim(raw: bytes, from_domain: str) -> set[str] | None:
@@ -179,16 +181,24 @@ def verify_provider_dkim(raw: bytes, from_domain: str) -> set[str] | None:
     except ImportError:  # pragma: no cover - dependency missing: never auto-credit
         logger.error("dkimpy is not installed; payment emails can't be auto-verified")
         return None
-    msg = email.message_from_bytes(raw)
-    for idx in range(len(msg.get_all("DKIM-Signature") or [])):
+    try:
+        d = dkim.DKIM(raw, timeout=DKIM_DNS_TIMEOUT)  # parse once
+        count = len(email.message_from_bytes(raw).get_all("DKIM-Signature") or [])
+    except Exception as exc:
+        logger.info("DKIM parse error: %s", exc)
+        return None
+    checked = 0
+    for idx in range(min(count, 20)):
+        if checked >= MAX_DKIM_SIGNATURES:
+            break
         try:
-            d = dkim.DKIM(raw)
             prep = d.verify_headerprep(idx)
             if not prep:
                 continue
             sig, include_headers, _ = prep
             if not domain_matches(sig.get(b"d", b"").decode("ascii", "replace"), base):
-                continue
+                continue  # cheap skip: not the provider's own signature
+            checked += 1
             ok = d.verify(idx=idx, dnsfunc=DKIM_DNSFUNC) if DKIM_DNSFUNC else d.verify(idx=idx)
         except Exception as exc:  # malformed signature, DNS failure, ...
             logger.info("DKIM verification error (sig %d): %s", idx, exc)
@@ -272,17 +282,43 @@ def _strip_comments(value: str) -> str:
     return "".join(out)
 
 
+def _split_unquoted(value: str, sep: str | None) -> list[str]:
+    """Split on ``sep`` (or runs of whitespace when None) only outside quoted strings."""
+    out, cur, quoted, escaped = [], [], False, False
+    for ch in value:
+        if escaped:
+            escaped = False
+            cur.append(ch)
+            continue
+        if ch == "\\":
+            escaped = True
+            cur.append(ch)
+            continue
+        if ch == '"':
+            quoted = not quoted
+        if not quoted and ((sep is None and ch.isspace()) or ch == sep):
+            if cur or sep is not None:
+                out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur or (sep is not None and out):
+        out.append("".join(cur))
+    return [t for t in out if t.strip()] if sep is None else out
+
+
 def parse_auth_results(header: str) -> tuple[str, list[tuple[str, str, dict[str, str]]]]:
     """Parse an Authentication-Results header into (authserv_id, [(method, result, props)]).
 
     Comments are dropped first, so text inside them (e.g. an attacker-chosen
     envelope sender echoed in an SPF comment) can never look like a result.
     """
-    parts = [p.strip() for p in _strip_comments(header).split(";")]
-    authserv = parts[0].split()[0].lower() if parts and parts[0].split() else ""
+    parts = [p.strip() for p in _split_unquoted(_strip_comments(header), ";")]
+    first = _split_unquoted(parts[0], None) if parts else []
+    authserv = first[0].lower() if first else ""
     results = []
     for part in parts[1:]:
-        tokens = part.split()
+        tokens = _split_unquoted(part, None)
         if not tokens or "=" not in tokens[0]:
             continue
         method, result = tokens[0].split("=", 1)
@@ -310,7 +346,7 @@ def is_authenticated(auth_results: list[str], from_domain: str) -> bool:
             continue
         if method == "dmarc":
             hf = props.get("header.from", "").lower()
-            if hf == from_domain.lower() and domain_matches(hf, base):
+            if re.fullmatch(r"[a-z0-9.-]+", hf) and hf == from_domain.lower() and domain_matches(hf, base):
                 return True
         elif method == "dkim":
             signer = props.get("header.d") or props.get("header.i", "").rsplit("@", 1)[-1]
@@ -400,7 +436,9 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
     amounts = extract_amounts(subject + "\n" + text)
     to_headers = [str(x) for x in (msg.get_all("To") or [])]
     to_addrs = [normalize_address(a) for _, a in getaddresses(to_headers) if a]
-    signed = verify_provider_dkim(raw, from_domain) if method else None
+    authentic = is_authenticated(auth, from_domain)
+    # Cheap check first: only spend DNS/RSA on provider emails Gmail already authenticated.
+    signed = verify_provider_dkim(raw, from_domain) if method and authentic else None
     return PaymentEmail(
         uid=uid,
         message_id=message_id,
@@ -410,7 +448,7 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         subject=subject,
         text=text,
         received_at=received_at,
-        authentic=is_authenticated(auth, from_domain),
+        authentic=authentic,
         method=method,
         amount_cents=primary_amount(subject, text),
         amounts=amounts,

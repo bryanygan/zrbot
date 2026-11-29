@@ -985,3 +985,35 @@ class TestLocalDkim(TestWalletExploits):
         self.assertFalse(is_authenticated([hdr3], "venmo.com"))
         hdr4 = 'mx.google.com; spf=pass (domain of a\\); dmarc=pass header.from=venmo.com; \\(@evil.com) smtp.mailfrom=evil.com'
         self.assertFalse(is_authenticated([hdr4], "venmo.com"))
+
+
+class TestAuthParserLimits(unittest.TestCase):
+    def test_semicolon_inside_quotes_does_not_split(self):
+        hdr = ('mx.google.com; spf=pass smtp.mailfrom="x;dmarc=pass header.from=venmo.com"@evil.com; '
+               'dmarc=fail header.from=venmo.com')
+        self.assertFalse(is_authenticated([hdr], "venmo.com"))
+        from utils.payment_verifier import _split_unquoted
+        self.assertEqual(_split_unquoted('a; b="c;d"; e', ";"), ["a", ' b="c;d"', " e"])
+        self.assertEqual(_split_unquoted('dkim=pass  header.d=x "a b"', None), ["dkim=pass", "header.d=x", '"a b"'])
+
+    def test_many_signatures_are_capped(self):
+        from unittest.mock import patch
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $5.00", body="x",
+                         auth=gmail_auth("venmo.com"), signed_headers=None)
+        fake = b"".join(b"DKIM-Signature: v=1; a=rsa-sha256; d=venmo.com; s=test; h=from:to; bh=x; b=AAAA%d\n" % i
+                        for i in range(50))
+        calls = []
+
+        def counting(name, timeout=5):
+            calls.append(name)
+            return _fake_dns(name)
+        with patch.object(payment_verifier, "DKIM_DNSFUNC", counting):
+            self.assertIsNone(payment_verifier.verify_provider_dkim(fake + raw, "venmo.com"))
+        self.assertLessEqual(len(calls), payment_verifier.MAX_DKIM_SIGNATURES)
+
+    def test_unauthenticated_email_skips_dkim_work(self):
+        from unittest.mock import patch
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $5.00", body="x")  # no auth header
+        with patch.object(payment_verifier, "verify_provider_dkim") as v:
+            parse_email(raw)
+        v.assert_not_called()
