@@ -626,3 +626,15 @@ class TestWalletExploits(TestShopFlows):
         self.shop.stripe.create_checkout.assert_not_awaited()
         self.assertIn("$5.00", inter.response.send_message.call_args.args[0])
         self.assertIsNone(self.db.active_payment_for_user(42))
+
+    async def test_dashboard_hides_sold_out_offers(self):
+        embed = await self.shop.dashboard_embed()
+        cvs = next(f.value for f in embed.fields if "CVS" in f.name)
+        self.assertIn("$4 off", cvs)
+        self.assertIn("$8 off", cvs)
+        for gone in ("$7 off", "$11 off", "$12 off", "sold out"):
+            self.assertNotIn(gone, cvs)
+        self.shop.otp.stock = AsyncMock(return_value={k: 0 for k in ("4", "5", "7", "8", "11", "12")})
+        self.shop._stock.clear()
+        embed = await self.shop.dashboard_embed()
+        self.assertIn("Sold out right now", next(f.value for f in embed.fields if "CVS" in f.name))

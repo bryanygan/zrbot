@@ -269,12 +269,14 @@ class Shop:
 
     # ── embeds ──────────────────────────────────────────────────────────
 
-    def catalog_text(self, svc: dict, stock: dict[str, int] | None) -> str:
+    def catalog_text(self, svc: dict, stock: dict[str, int] | None, *, hide_sold_out: bool = False) -> str:
         lines = []
         for key, off in sorted_offers(svc):
             if not off.get("enabled"):
                 continue
             n = stock.get(key) if stock is not None else None
+            if hide_sold_out and n is not None and n <= 0:
+                continue
             if n is None:
                 avail = ""
             elif n <= 0:
@@ -282,7 +284,7 @@ class Shop:
             else:
                 avail = f" · {n} in stock"
             lines.append(f"`{off['label']:>7}` **{fmt(off['price_cents'])}** each{avail}")
-        return "\n".join(lines) or "*Nothing available right now.*"
+        return "\n".join(lines) or ("*Sold out right now. Check back soon!*" if hide_sold_out else "*Nothing available right now.*")
 
     async def dashboard_embed(self) -> discord.Embed:
         s = self.settings()
@@ -298,7 +300,7 @@ class Shop:
             )
         for key, svc in self.enabled_services(s):
             stock = await self.get_stock(key, max_age=120)
-            value = (svc.get("description", "") + "\n" + self.catalog_text(svc, stock)).strip()
+            value = (svc.get("description", "") + "\n" + self.catalog_text(svc, stock, hide_sold_out=True)).strip()
             embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(), value=value[:1024], inline=False)
         methods = " · ".join(method_with_emoji(k, m["label"]) for k, m in self.enabled_methods(s))
         embed.add_field(name="\U0001f4b3 Payment methods", value=methods or "None available", inline=False)
