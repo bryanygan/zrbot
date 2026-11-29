@@ -542,6 +542,8 @@ class Shop:
             logger.warning("Ignoring unauthenticated email claiming to be %s: from=%s subject=%r",
                            em.method, em.from_addr, em.subject)
             return
+        if not em.incoming:
+            return  # an outgoing receipt (e.g. a refund you sent), never a top up
         if self.db.email_processed(em.message_id):
             return
         code = em.find_code(list(by_code))

@@ -40,10 +40,28 @@ _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 
 AMOUNT_RE = re.compile(r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)")
 KEYWORD_AMOUNT_RE = re.compile(
-    r"(?:amount|received|paid you|sent you|you've got|you got)[^$]{0,80}"
+    r"(?:amount|received|paid you|sent you|were sent|you've got|you got)[^$]{0,80}"
     r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
+
+
+# Wording that only appears on money *received* notices. Outgoing receipts
+# ("You paid ...", "You sent money with Zelle") never match, so a refund you
+# send with a customer's code in the note can't credit their wallet.
+INCOMING_PATTERNS: dict[str, re.Pattern] = {
+    "cashapp": re.compile(r"you were sent|paid you|payment received", re.IGNORECASE),
+    "venmo": re.compile(r"paid you", re.IGNORECASE),
+    "zelle": re.compile(r"you received money|sent you", re.IGNORECASE),
+    "paypal": re.compile(r"you've got money|you received|sent you", re.IGNORECASE),
+}
+
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def is_incoming(method: str | None, subject: str, text: str) -> bool:
+    pattern = INCOMING_PATTERNS.get(method or "")
+    return bool(pattern and pattern.search(subject + "\n" + text))
 
 
 def domain_matches(domain: str, base: str) -> bool:
@@ -128,10 +146,12 @@ class PaymentEmail:
     method: str | None
     amount_cents: int | None
     amounts: list[int] = field(default_factory=list)
+    incoming: bool = False
 
     @property
     def normalized(self) -> str:
-        return normalize(self.subject + " " + self.text)
+        # Drop links first: receipt/tracking URLs are long random strings.
+        return normalize(URL_RE.sub(" ", self.subject + " " + self.text))
 
     def find_code(self, codes: list[str]) -> str | None:
         norm = self.normalized
@@ -192,6 +212,7 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         method=method_for_domain(from_domain),
         amount_cents=primary_amount(subject, text),
         amounts=extract_amounts(subject + "\n" + text),
+        incoming=is_incoming(method_for_domain(from_domain), subject, text),
     )
 
 

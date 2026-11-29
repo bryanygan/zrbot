@@ -181,6 +181,49 @@ class TestEmailParsing(unittest.TestCase):
                                           "paypal.com"))
 
 
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name), "rb") as f:
+        return parse_email(f.read(), name)
+
+
+class TestRealProviderEmails(unittest.TestCase):
+    """Sanitized copies of real Cash App / Venmo / Wells Fargo Zelle notifications."""
+
+    CASES = [
+        # file, method, amount, code that should be found (None = no code in the note)
+        ("cashapp_received_code.eml", "cashapp", 8748, "ZR-K7Q3PM"),
+        ("cashapp_received_no_code.eml", "cashapp", 1000, None),
+        ("venmo_received_code.eml", "venmo", 700, "ZR-ABCD23"),
+        ("zelle_wells_fargo_received_code.eml", "zelle", 1800, "ZR-QWER23"),
+    ]
+
+    def test_real_emails(self):
+        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-ZZZZZZ"]
+        for name, method, amount, code in self.CASES:
+            with self.subTest(name):
+                em = fixture(name)
+                self.assertTrue(em.authentic, "Gmail authentication should pass")
+                self.assertTrue(em.incoming)
+                self.assertEqual(em.method, method)
+                self.assertEqual(em.amount_cents, amount)
+                self.assertEqual(em.find_code(codes), code)
+
+    def test_outgoing_receipts_are_not_incoming(self):
+        from utils.payment_verifier import is_incoming
+        self.assertFalse(is_incoming("venmo", "You paid Sam Payer $7.00", "You paid Sam Payer $7.00 ZR-ABCD23"))
+        self.assertFalse(is_incoming("zelle", "You sent money with Zelle", "You sent $18.00 to PAT PAYER"))
+        self.assertFalse(is_incoming("cashapp", "Payment sent", "You sent $10 to Alex"))
+        self.assertFalse(is_incoming("paypal", "You sent a payment", "You sent $5.00 USD to Alex"))
+
+    def test_code_inside_a_url_is_ignored(self):
+        raw = make_email(from_addr="venmo@venmo.com", subject="A paid you $3.00",
+                         body="A paid you $3.00 https://venmo.com/story/ZRK7Q3PM123", auth=gmail_auth("venmo.com"))
+        self.assertIsNone(parse_email(raw).find_code(["ZR-K7Q3PM"]))
+
+
 class FakeIMAP:
     def __init__(self, messages):
         self.messages = messages  # uid -> raw bytes
@@ -338,6 +381,21 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         await self.shop._handle_email(self._email(p["code"], "$10.00"), {p["code"]: self.db.get_payment(p["id"])})
         self.assertEqual(self.db.get_balance(42), 1000)
 
+    async def test_real_cashapp_email_credits_matching_payment(self):
+        p = self.db.create_payment(42, "cashapp", 8748, 8748, time.time() + 600)
+        self.db.update_payment(p["id"], code="ZR-K7Q3PM")
+        p = self.db.get_payment(p["id"])
+        await self.shop._handle_email(fixture("cashapp_received_code.eml"), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 8748)
+
+    async def test_outgoing_receipt_never_credits(self):
+        p = self.db.create_payment(42, "venmo", 700, 700, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="You paid Sam Payer $7.00",
+                         body=f"You paid Sam Payer $7.00 {p['code']}", auth=gmail_auth("venmo.com"))
+        await self.shop._handle_email(parse_email(raw), {p["code"]: p})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.AWAITING)
+        self.assertEqual(self.db.get_balance(42), 0)
+
     async def test_short_payment_goes_to_review(self):
         p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
         await self.shop._handle_email(self._email(p["code"], "$5.00"), {p["code"]: p})
@@ -385,9 +443,28 @@ class TestCommandSchemas(unittest.TestCase):
         for cmd in bot.bot.tree.get_commands():
             cmd.to_dict(bot.bot.tree)
             names.add(cmd.name)
-        for expected in ("wallet", "shopadmin", "balance", "setbalance", "addbalance", "refund", "orders", "stock", "payment"):
+        for expected in ("payments", "prinpayments", "wallet", "shopadmin", "balance", "setbalance", "addbalance", "refund", "orders", "stock", "payment"):
             self.assertIn(expected, names)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPrinPayments(unittest.IsolatedAsyncioTestCase):
+    async def test_buttons_and_copy(self):
+        from commands.prinpayments import CopyableView, PrinPaymentsView, method_embed
+        view = PrinPaymentsView()
+        view.to_components()
+        self.assertEqual([b.label for b in view.children], ["Zelle", "Venmo", "PayPal", "CashApp", "Crypto"])
+        self.assertTrue(all(b.custom_id.startswith("prinpay:") for b in view.children))
+        self.assertIn("@BGHype", method_embed("venmo").fields[0].value)
+        interaction = MagicMock()
+        interaction.response.send_message = AsyncMock()
+        await view.children[3].callback(interaction)
+        kwargs = interaction.response.send_message.await_args.kwargs
+        self.assertIn("$bygan", kwargs["embed"].fields[0].value)
+        self.assertTrue(kwargs["ephemeral"])
+        copy = CopyableView("cashapp")
+        await copy.children[0].callback(interaction)
+        self.assertEqual(interaction.response.send_message.await_args.args[0], "$bygan")

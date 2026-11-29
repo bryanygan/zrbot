@@ -118,6 +118,7 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 | Command | Description | Permission |
 |---------|-------------|------------|
 | `/payments` | Display payment method buttons | Everyone |
+| `/prinpayments` | Display Prin's payment buttons (Zelle, Venmo, PayPal, CashApp, Crypto) with copyable info | Everyone |
 
 ## Setup
 
@@ -194,6 +195,7 @@ zrbot/
 ├── Procfile                  # Deployment process file
 ├── commands/
 │   ├── address.py            # Address-to-CSV context menu command
+│   ├── prinpayments.py       # /prinpayments payment buttons
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
@@ -209,6 +211,7 @@ zrbot/
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/
 │   ├── test_shop.py          # Shop wallet, email matching and purchase tests
+│   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums
 ├── assets/                   # Static assets (USPS logos)
