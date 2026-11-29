@@ -171,7 +171,7 @@ expired / cancelled ── late matching email ──▶ review
   - **Venmo** (`venmo@venmo.com`): subject `<Name> paid you $7.00`. The plain text part is empty. The note is in HTML `<p class="transaction-note">`.
   - **Wells Fargo Zelle** (`alerts@notify.wellsfargo.com`; DMARC `header.from=wellsfargo.com`, DKIM `notify.wellsfargo.com`): subject `You received money with Zelle`. HTML only: `<NAME> sent you $18.00`, `Memo: <note>`.
   - **Capital One Zelle** (`capitalone@notification.capitalone.com`, DMARC `notification.capitalone.com`): see §9a+9b.
-  - **PayPal: no sample yet.** Generic rules apply ("You've got money" / "sent you" / "you received"). **Needs a real sample or a live $1 test.**
+  - **PayPal** (`service@paypal.com`, DMARC `paypal.com`, HTML only): subject `<Name> sent you $45.00 USD` (non-breaking space before USD); body `Hello, <owner> <Name> sent you $45.00 USD Amount $45.00 USD Transaction date … Transaction ID …`. The eCheck variant has subject `You've got money` and says "This was sent as an eCheck" (review only). **Where the note appears is still unconfirmed** (no sample with a note yet); the code is searched in the whole email. The owner will send a sample with a code.
 - All samples were delivered to the owner's Gmail, which is the inbox to use for `GMAIL_ADDRESS`. The Wells Fargo alerts land there too.
 
 ---
@@ -258,7 +258,7 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 ## 8b. Security hardening (Nov 29 2026)
 
 - **Critical fix: auto-credit now uses strict per-provider rules** (`payment_verifier.STRICT_RULES` / `strict_amount`). Before, the "incoming" wording and the amount could come from the payer's *note*, so a Venmo/Cash App/Zelle **payment request** or a **PayPal invoice** sent to the owner with the code in the note (e.g. "paid you ZR-XXXXXX") auto-credited the wallet with no money paid. Now auto-credit needs: an exact sender (`venmo@venmo.com`, `cash@square.com`/`*.notifications.cash.app`, `*.wellsfargo.com`), the provider's exact "money received" subject, the amount in a provider-written spot, and **every** `$` amount in the email agreeing. Anything else that has a code goes to owner review (`outcome = "unverified"`).
-- **PayPal never auto-credits** until a real sample email is added. Every PayPal top-up goes to review.
+- PayPal auto-credits only the `<Name> sent you $X USD` format from `service@paypal.com` (added Nov 29 2026 from 3 real samples). "You've got money" eCheck emails, and anything mentioning an eCheck, go to review.
 - Card: Cancel checks Stripe first (no more "paid, then cancelled, never credited"). Cancelled or expired card requests are re-checked with Stripe for 24h.
 - `finish_order` can't refund more than was paid (if staff ran `/refund` during processing).
 - Purchases are blocked if the price changed between the confirm screen and the click.
@@ -282,7 +282,7 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 - Per-method enable/disable toggles for `/prinpayments` (their old bot had them), e.g. in `/shopadmin`.
 - Possibly switch `/prinpayments` "Get Copyable Info" back to public if the owner prefers the old behaviour.
 - More services beyond CVS ("for now, just CVS").
-- A PayPal sample email, to replace the generic PayPal parsing with exact rules.
+- A PayPal sample **with a code in the note**, to confirm where the note appears (rules are in place; see §4).
 
 ---
 

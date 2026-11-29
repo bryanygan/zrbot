@@ -605,8 +605,8 @@ class Shop:
             if self.db.mark_email(em.message_id, p["id"], "unverified"):
                 await self.send_review(
                     p, "An email with this code arrived, but it couldn't be verified automatically "
-                       "(PayPal, an unrecognised format, a payment *request*/invoice, or a note containing "
-                       "another $ amount). **Check your account before approving.**",
+                       "(an unrecognised format, a PayPal eCheck, a payment *request*/invoice, a fee, or a note "
+                       "containing another $ amount). **Check your account before approving.**",
                     email=em,
                 )
             return
