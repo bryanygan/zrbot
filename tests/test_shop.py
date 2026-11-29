@@ -24,7 +24,7 @@ def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=Fal
         msg["Authentication-Results"] = extra_auth
     if signed_headers:
         domain = from_addr.rsplit("@", 1)[-1].rstrip(">")
-        msg["DKIM-Signature"] = f"v=1; a=rsa-sha256; d={domain}; s=s1; h={signed_headers}; bh=x; b=x"
+        msg["DKIM-Signature"] = f"v=1; a=rsa-sha256; d={domain}; s=s1; h={signed_headers}; bh=x; b=abc123SIGNATURE"
     msg["From"] = from_addr
     msg["To"] = to
     msg["Subject"] = subject
@@ -39,7 +39,7 @@ def make_email(*, from_addr, subject, body, auth=None, extra_auth=None, html=Fal
 
 
 def gmail_auth(domain):
-    return (f"mx.google.com; dkim=pass header.i=@{domain} header.s=s1 header.b=abc; "
+    return (f"mx.google.com; dkim=pass header.i=@{domain} header.s=s1 header.b=abc123SI; "
             f"spf=pass (google.com: domain of x@{domain} designates 1.2.3.4) smtp.mailfrom=x@{domain}; "
             f"dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from={domain}")
 
@@ -891,3 +891,26 @@ class TestReplayProtection(TestWalletExploits):
                          auth=gmail_auth("paypal.com"))
         await self.shop._handle_email(parse_email(raw), {q["code"]: q})
         self.assertEqual(self.db.get_balance(43), 0)
+
+
+class TestDkimToBinding(TestWalletExploits):
+    async def test_extra_unverified_dkim_signature_is_ignored(self):
+        # Real signature doesn't cover To; attacker adds a fake signature that claims it does.
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), signed_headers="from:subject:date")
+        raw = (b"DKIM-Signature: v=1; a=rsa-sha256; d=venmo.com; s=x; h=from:to:subject; bh=x; b=FORGEDFORGED\n" + raw)
+        await self._assert_not_credited(raw, p)
+
+    async def test_duplicate_to_header_is_rejected(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), to="customer-alt@gmail.com")
+        raw = b"To: owner@gmail.com\n" + raw  # unsigned extra To: above the signed one
+        await self._assert_not_credited(raw, p)
+
+    async def test_to_with_an_extra_recipient_is_rejected(self):
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Sam Payer paid you $50.00", body=p["code"],
+                         auth=gmail_auth("venmo.com"), to="owner@gmail.com, customer-alt@gmail.com")
+        await self._assert_not_credited(raw, p)

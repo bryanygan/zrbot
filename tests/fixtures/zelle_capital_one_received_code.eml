@@ -1,6 +1,6 @@
-DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=notification.capitalone.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TEST
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=notification.capitalone.com; s=test; h=from:to:subject:date:message-id; bh=TEST; b=TESTSIGNATURE
 Authentication-Results: mx.google.com;       dkim=pass
- header.i=@notification.capitalone.com header.s=sp1024sep2015 header.b=TEST;
+ header.i=@notification.capitalone.com header.s=sp1024sep2015 header.b=TESTSIGN;
        spf=pass (google.com: domain of bounce-1@notification.capitalone.com
  designates 192.0.2.1 as permitted sender)
  smtp.mailfrom=bounce-1@notification.capitalone.com;       dmarc=pass
