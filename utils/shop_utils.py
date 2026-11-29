@@ -17,12 +17,21 @@ PAYMENT_EMOJIS: dict[str, str] = {
 }
 
 
+# Extra notes shown on /prinpayments amount requests (the payment goes to these accounts).
+DIRECT_METHOD_NOTES: dict[str, str] = {
+    "zelle": "Name is **Bryan Gan**.",
+    "venmo": "Friends & Family. Last 4 digits: **0054** (if asked).",
+    "paypal": "Friends & Family only.",
+    "cashapp": "Must be sent from your Cash App balance.",
+}
+
+
 def method_with_emoji(method: str, label: str) -> str:
     emoji = PAYMENT_EMOJIS.get(method)
     return f"{emoji} {label}" if emoji else label
 
 
-_MONEY_RE = re.compile(r"^\$?\s*(\d{1,6})(?:\.(\d{1,2}))?$")
+_MONEY_RE = re.compile(r"^\$?\s*(\d{1,12})(?:\.(\d{1,2}))?$")
 
 
 def fmt(cents: int | None) -> str:

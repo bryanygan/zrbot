@@ -31,6 +31,15 @@ CANCELLED = "cancelled"
 
 ACTIVE_PAYMENT_STATUSES = (AWAITING, CHECKING, REVIEW)
 
+# Payment kinds
+KIND_WALLET = "wallet"   # shop top up: credits the customer's wallet
+KIND_DIRECT = "direct"   # /prinpayments amount request: paid to the owner, no wallet credit
+
+# Payment request statuses (/prinpayments amount:...)
+REQ_OPEN = "open"
+REQ_PAID = "paid"
+REQ_CANCELLED = "cancelled"
+
 # Order statuses
 ORDER_PROCESSING = "processing"
 ORDER_DELIVERED = "delivered"
@@ -201,6 +210,19 @@ class ShopDB:
                     updated_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS orders_user ON orders(user_id, id);
+                CREATE TABLE IF NOT EXISTS pay_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    customer_id INTEGER NOT NULL,
+                    amount_cents INTEGER NOT NULL,
+                    note TEXT,
+                    created_by INTEGER NOT NULL,
+                    channel_id INTEGER,
+                    message_id INTEGER,
+                    status TEXT NOT NULL,
+                    paid_payment_id INTEGER,
+                    created_at REAL NOT NULL,
+                    resolved_at REAL
+                );
                 CREATE TABLE IF NOT EXISTS processed_emails (
                     message_id TEXT PRIMARY KEY,
                     payment_id INTEGER,
@@ -209,6 +231,11 @@ class ShopDB:
                 );
                 """
             )
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(payments)")}
+            for name, decl in (("kind", f"TEXT NOT NULL DEFAULT '{KIND_WALLET}'"), ("handle", "TEXT"),
+                               ("request_id", "INTEGER")):
+                if name not in cols:
+                    self._conn.execute(f"ALTER TABLE payments ADD COLUMN {name} {decl}")
 
     # ── settings / key-value ────────────────────────────────────────────
 
@@ -292,7 +319,8 @@ class ShopDB:
     # ── payments ────────────────────────────────────────────────────────
 
     def create_payment(self, user_id: int, method: str, amount_cents: int, charge_cents: int,
-                       expires_at: float, intent: dict | None = None) -> dict:
+                       expires_at: float, intent: dict | None = None, *, kind: str = KIND_WALLET,
+                       handle: str | None = None, request_id: int | None = None) -> dict:
         now = _now()
         with self._tx() as c:
             for _ in range(20):
@@ -302,10 +330,10 @@ class ShopDB:
             else:  # pragma: no cover - astronomically unlikely
                 raise RuntimeError("could not generate a unique payment code")
             cur = c.execute(
-                "INSERT INTO payments(code, user_id, method, amount_cents, charge_cents, status, created_at, expires_at, intent) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO payments(code, user_id, method, amount_cents, charge_cents, status, created_at, expires_at, "
+                "intent, kind, handle, request_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (code, user_id, method, amount_cents, charge_cents, AWAITING, now, expires_at,
-                 json.dumps(intent) if intent else None),
+                 json.dumps(intent) if intent else None, kind, handle, request_id),
             )
             pid = cur.lastrowid
         return self.get_payment(pid)
@@ -357,16 +385,51 @@ class ShopDB:
         sql += " ORDER BY id"
         return [self._payment_row(r) for r in self._query(sql, params)]
 
-    def active_payment_for_user(self, user_id: int) -> dict | None:
+    def active_payment_for_user(self, user_id: int, kind: str = KIND_WALLET) -> dict | None:
         placeholders = ", ".join("?" for _ in ACTIVE_PAYMENT_STATUSES)
         return self._payment_row(self._query_one(
-            f"SELECT * FROM payments WHERE user_id = ? AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-            (user_id, *ACTIVE_PAYMENT_STATUSES),
+            f"SELECT * FROM payments WHERE user_id = ? AND kind = ? AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+            (user_id, kind, *ACTIVE_PAYMENT_STATUSES),
         ))
 
-    def count_payments_since(self, user_id: int, since: float) -> int:
-        row = self._query_one("SELECT COUNT(*) AS n FROM payments WHERE user_id = ? AND created_at >= ?", (user_id, since))
+    def count_payments_since(self, user_id: int, since: float, kind: str = KIND_WALLET) -> int:
+        row = self._query_one("SELECT COUNT(*) AS n FROM payments WHERE user_id = ? AND kind = ? AND created_at >= ?",
+                              (user_id, kind, since))
         return row["n"]
+
+    def payments_for_request(self, request_id: int) -> list[dict]:
+        rows = self._query("SELECT * FROM payments WHERE request_id = ? ORDER BY id", (request_id,))
+        return [self._payment_row(r) for r in rows]
+
+    # ── payment requests (/prinpayments amount:...) ─────────────────────
+
+    def create_request(self, customer_id: int, amount_cents: int, created_by: int, note: str | None = None) -> dict:
+        with self._tx() as c:
+            cur = c.execute(
+                "INSERT INTO pay_requests(customer_id, amount_cents, note, created_by, status, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (customer_id, amount_cents, note, created_by, REQ_OPEN, _now()),
+            )
+            rid = cur.lastrowid
+        return self.get_request(rid)
+
+    def get_request(self, request_id: int) -> dict | None:
+        row = self._query_one("SELECT * FROM pay_requests WHERE id = ?", (request_id,))
+        return dict(row) if row else None
+
+    def set_request_message(self, request_id: int, channel_id: int, message_id: int) -> None:
+        with self._tx() as c:
+            c.execute("UPDATE pay_requests SET channel_id = ?, message_id = ? WHERE id = ?",
+                      (channel_id, message_id, request_id))
+
+    def resolve_request(self, request_id: int, status: str, payment_id: int | None = None) -> bool:
+        """Close an open request. Returns False if it was already closed."""
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE pay_requests SET status = ?, paid_payment_id = ?, resolved_at = ? WHERE id = ? AND status = ?",
+                (status, payment_id, _now(), request_id, REQ_OPEN),
+            )
+            return cur.rowcount == 1
 
     def payments_for_user(self, user_id: int, limit: int = 10) -> list[dict]:
         rows = self._query("SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
@@ -389,7 +452,7 @@ class ShopDB:
                 "email_summary = COALESCE(?, email_summary) WHERE id = ?",
                 (COMPLETED, _now(), credited_cents, resolved_by, note, email_message_id, email_summary, payment_id),
             )
-            if credited_cents <= 0:
+            if credited_cents <= 0 or row["kind"] == KIND_DIRECT:
                 row2 = c.execute("SELECT balance_cents FROM wallets WHERE user_id = ?", (row["user_id"],)).fetchone()
                 return row2["balance_cents"] if row2 else 0
             return self._apply_delta(
@@ -491,8 +554,8 @@ class ShopDB:
         topups = self._query(
             "SELECT method, COUNT(*) AS n, COALESCE(SUM(credited_cents), 0) AS credited, "
             "COALESCE(SUM(CASE WHEN credited_cents IS NOT NULL THEN charge_cents ELSE 0 END), 0) AS charged "
-            "FROM payments WHERE status = ? AND resolved_at >= ? GROUP BY method",
-            (COMPLETED, since),
+            "FROM payments WHERE status = ? AND resolved_at >= ? AND kind = ? GROUP BY method",
+            (COMPLETED, since, KIND_WALLET),
         )
         orders = self._query_one(
             "SELECT COUNT(*) AS n, COALESCE(SUM(delivered_qty), 0) AS items, "
@@ -500,7 +563,13 @@ class ShopDB:
             "FROM orders WHERE created_at >= ? AND status != ?",
             (since, ORDER_PROCESSING),
         )
+        direct = self._query_one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(credited_cents), 0) AS received FROM payments "
+            "WHERE status = ? AND resolved_at >= ? AND kind = ?",
+            (COMPLETED, since, KIND_DIRECT),
+        )
         return {
+            "direct": dict(direct),
             "topups": {r["method"]: {"count": r["n"], "credited": r["credited"], "charged": r["charged"]} for r in topups},
             "orders": dict(orders),
         }

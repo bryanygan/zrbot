@@ -42,7 +42,8 @@ from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_mon
 from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
 from utils.shop_utils import (
-    PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money, payment_link,
+    DIRECT_METHOD_NOTES, PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money,
+    payment_link,
 )
 from utils.stripe_client import StripeClient, StripeError
 
@@ -324,13 +325,17 @@ class Shop:
         label = self.method_label(p["method"], s)
         status = p["status"]
         card = p["method"] == "card"
+        direct = p.get("kind") == sdb.KIND_DIRECT
         amount, charge, code = p["amount_cents"], p["charge_cents"], p["code"]
 
         if status == sdb.AWAITING:
-            embed = discord.Embed(title=f"\U0001f4b0 Top up {fmt(amount)} with {method_with_emoji(p['method'], label)}",
+            verb = "Pay" if direct else "Top up"
+            embed = discord.Embed(title=f"\U0001f4b0 {verb} {fmt(amount)} with {method_with_emoji(p['method'], label)}",
                                   color=COLOR_INFO)
-            handle = s["payment_methods"].get(p["method"], {}).get("handle", "")
+            handle = p.get("handle") or s["payment_methods"].get(p["method"], {}).get("handle", "")
             steps = method_instructions(p["method"], handle, charge, code)
+            if direct and card:
+                steps[-1] = "Your payment is confirmed automatically once Stripe confirms it."
             steps.append("Press **I've paid** after checkout." if card else "Press **I've paid** once you've sent it.")
             embed.description = "\n".join(f"**{i}.** {t}" for i, t in enumerate(steps, 1))
             if card:
@@ -339,6 +344,8 @@ class Shop:
                 embed.add_field(name="Your code", value=f"```{code}```", inline=True)
                 embed.add_field(name="Exact amount", value=f"```{fmt(charge)}```", inline=True)
             embed.add_field(name="Expires", value=ts(p["expires_at"]), inline=True)
+            if direct and DIRECT_METHOD_NOTES.get(p["method"]):
+                embed.add_field(name="\U0001f4dd Note", value=DIRECT_METHOD_NOTES[p["method"]], inline=False)
             if not card:
                 embed.add_field(
                     name="⚠️ Important",
@@ -365,20 +372,22 @@ class Shop:
             )
         elif status == sdb.COMPLETED:
             embed = discord.Embed(
-                title="✅ Top up complete",
-                description=f"**{fmt(p['credited_cents'])}** was added to your wallet.",
+                title="✅ Payment received" if direct else "✅ Top up complete",
+                description=(f"**{fmt(p['credited_cents'])}** received. Thank you!" if direct
+                             else f"**{fmt(p['credited_cents'])}** was added to your wallet."),
                 color=COLOR_OK,
             )
         elif status == sdb.DENIED:
             embed = discord.Embed(
-                title="❌ Top up not approved",
+                title="❌ Payment not confirmed" if direct else "❌ Top up not approved",
                 description=(p.get("resolution_note") or "Contact staff if you think this is a mistake."),
                 color=COLOR_ERR,
             )
         elif status == sdb.EXPIRED:
             embed = discord.Embed(
-                title="⌛ Top up request expired",
-                description="If you already paid, contact staff with your code and we'll sort it out.",
+                title="⌛ Payment code expired" if direct else "⌛ Top up request expired",
+                description=("If you already paid, contact staff with your code and we'll sort it out."
+                             + ("\nTo pay now, pick a payment method on the request again for a new code." if direct else "")),
                 color=COLOR_ERR,
             )
         else:
@@ -398,7 +407,7 @@ class Shop:
         if card:
             link = p.get("stripe_url")
         else:
-            handle = s["payment_methods"].get(p["method"], {}).get("handle", "")
+            handle = p.get("handle") or s["payment_methods"].get(p["method"], {}).get("handle", "")
             link = payment_link(p["method"], handle, p["charge_cents"], p["code"])
         if link:
             view.add_item(discord.ui.Button(
@@ -648,12 +657,54 @@ class Shop:
         if new_balance is None:
             return False
         p = self.db.get_payment(p["id"])
-        await self.notify_topup_complete(p, new_balance)
         who = f"<@{resolved_by}>" if resolved_by else "auto-verified"
+        if p.get("kind") == sdb.KIND_DIRECT:
+            await self.notify_direct_complete(p, resolved_by)
+            await self.update_owner_message(p, f"✅ Marked paid: **{fmt(credited_cents)}** ({who})", COLOR_OK)
+            await self.log(f"\U0001f4b5 Payment `{p['code']}` (request #{p.get('request_id')}): <@{p['user_id']}> paid "
+                           f"{fmt(credited_cents)} via {self.method_label(p['method'])} ({who})")
+            return True
+        await self.notify_topup_complete(p, new_balance)
         await self.update_owner_message(p, f"✅ Credited **{fmt(credited_cents)}** ({who})", COLOR_OK)
         await self.log(f"\U0001f4b0 Top up `{p['code']}`: <@{p['user_id']}> +{fmt(credited_cents)} via "
                        f"{self.method_label(p['method'])} ({who}). Balance {fmt(new_balance)}")
         return True
+
+    async def notify_direct_complete(self, p: dict, resolved_by: int | None) -> None:
+        """A /prinpayments request was paid: tell the customer and owner, close the request."""
+        req = self.db.get_request(p["request_id"]) if p.get("request_id") else None
+        first = bool(req) and self.db.resolve_request(req["id"], sdb.REQ_PAID, p["id"])
+        await self.dm(p["user_id"], embed=self.payment_embed(p))
+        if req and not first:
+            await self.alert_owner(
+                f"extra-pay:{p['id']}",
+                f"ℹ️ **Payments:** another payment `{p['code']}` ({fmt(p['credited_cents'])} via "
+                f"{self.method_label(p['method'])}) came in for request #{req['id']}, which was already "
+                f"**{req['status']}**. Refund or keep it as you see fit.", cooldown=0)
+        elif not resolved_by:
+            embed = discord.Embed(title="\U0001f4b5 Payment received", color=COLOR_OK,
+                                  description=f"<@{p['user_id']}> paid **{fmt(p['credited_cents'])}** via "
+                                              f"{method_with_emoji(p['method'], self.method_label(p['method']))}.")
+            embed.add_field(name="Code", value=f"`{p['code']}`", inline=True)
+            if req:
+                embed.add_field(name="Request", value=f"#{req['id']}" + (f" · {req['note']}" if req.get("note") else ""),
+                                inline=True)
+            if p.get("email_summary"):
+                embed.add_field(name="Evidence", value=p["email_summary"][:1024], inline=False)
+            await self.dm(OWNER_ID, embed=embed)
+        if req and first:
+            await self.update_request_message(self.db.get_request(req["id"]), p)
+
+    async def update_request_message(self, req: dict, p: dict | None = None) -> None:
+        if not req.get("channel_id") or not req.get("message_id"):
+            return
+        try:
+            from commands import prinpayments
+            channel = self.bot.get_channel(req["channel_id"]) or await self.bot.fetch_channel(req["channel_id"])
+            msg = await channel.fetch_message(req["message_id"])
+            await msg.edit(embed=prinpayments.request_embed(req, p), view=None)
+        except Exception as exc:
+            logger.info("Could not update payment request message %s: %s", req.get("id"), exc)
 
     async def notify_topup_complete(self, p: dict, balance: int) -> None:
         embed = discord.Embed(
@@ -707,6 +758,8 @@ class Shop:
         embed.add_field(name="Payment code", value=f"`{p['code']}`", inline=True)
         embed.add_field(name="Requested at", value=ts(p["created_at"], "f"), inline=True)
         embed.add_field(name="\"I've paid\" pressed", value=ts(p["claimed_at"], "f") if p.get("claimed_at") else "No", inline=True)
+        if p.get("kind") == sdb.KIND_DIRECT:
+            embed.add_field(name="Type", value=f"/prinpayments request #{p.get('request_id')} (no wallet credit)", inline=False)
         embed.add_field(name="Reason", value=reason[:1024], inline=False)
         if email is not None:
             embed.add_field(name="Matched email", value=f"{email.summary()}\n> {email.snippet(250)}"[:1024], inline=False)
@@ -721,7 +774,7 @@ class Shop:
                 embed.add_field(name="Emails", value="No payment email with this amount was found.", inline=False)
         if previous in (sdb.EXPIRED, sdb.CANCELLED, sdb.DENIED):
             embed.set_footer(text=f"Request was {previous} before this review.")
-        msg = await self.dm(OWNER_ID, embed=embed, view=review_view(p["id"], p["amount_cents"]))
+        msg = await self.dm(OWNER_ID, embed=embed, view=review_view(p["id"], p["amount_cents"], p.get("kind") == sdb.KIND_DIRECT))
         if msg:
             self.db.update_payment(p["id"], owner_message_id=msg.id, owner_channel_id=msg.channel.id)
         await self.dm(p["user_id"], embed=self.payment_embed(p))
@@ -1551,10 +1604,10 @@ class ResumeOrderButton(discord.ui.DynamicItem[discord.ui.Button], template=r"sh
         await run_safely(interaction, get_shop().on_resume(interaction, self.pid))
 
 
-def review_view(pid: int, amount_cents: int) -> discord.ui.View:
+def review_view(pid: int, amount_cents: int, direct: bool = False) -> discord.ui.View:
     view = discord.ui.View(timeout=600)
-    view.add_item(ReviewButton("ok", pid, f"Approve {fmt(amount_cents)}"))
-    view.add_item(ReviewButton("amt", pid))
+    view.add_item(ReviewButton("ok", pid, f"{'Mark paid' if direct else 'Approve'} {fmt(amount_cents)}"))
+    view.add_item(ReviewButton("amt", pid, "Received a different amount" if direct else None))
     view.add_item(ReviewButton("no", pid))
     return view
 
@@ -1588,8 +1641,9 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:rv
         if self.action == "ok":
             await interaction.response.defer(ephemeral=True, thinking=True)
             ok = await shop.complete_payment(p, p["amount_cents"], resolved_by=interaction.user.id, note="approved by staff")
-            await interaction.followup.send(f"✅ Credited {fmt(p['amount_cents'])} to <@{p['user_id']}>." if ok
-                                            else "Already handled.", ephemeral=True)
+            done = (f"✅ Marked {fmt(p['amount_cents'])} from <@{p['user_id']}> as paid."
+                    if p.get("kind") == sdb.KIND_DIRECT else f"✅ Credited {fmt(p['amount_cents'])} to <@{p['user_id']}>.")
+            await interaction.followup.send(done if ok else "Already handled.", ephemeral=True)
         elif self.action == "amt":
             await interaction.response.send_modal(CreditModal(p))
         else:
@@ -1598,9 +1652,10 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:rv
 
 class CreditModal(discord.ui.Modal, title="Credit a different amount"):
     def __init__(self, p: dict):
-        super().__init__()
+        direct = p.get("kind") == sdb.KIND_DIRECT
+        super().__init__(title="Amount received" if direct else "Credit a different amount")
         self.pid = p["id"]
-        self.amount = discord.ui.TextInput(label="Amount to credit (USD)", default=f"{p['amount_cents'] / 100:.2f}", max_length=10)
+        self.amount = discord.ui.TextInput(label="Amount received (USD)" if direct else "Amount to credit (USD)", default=f"{p['amount_cents'] / 100:.2f}", max_length=10)
         self.note = discord.ui.TextInput(label="Note for the customer (optional)", required=False, max_length=200,
                                          placeholder="e.g. Payment was $5 short")
         self.add_item(self.amount)

@@ -1,0 +1,58 @@
+Authentication-Results: mx.google.com;       dkim=pass
+ header.i=@notification.capitalone.com header.s=sp1024sep2015 header.b=TEST;
+       spf=pass (google.com: domain of bounce-1@notification.capitalone.com
+ designates 192.0.2.1 as permitted sender)
+ smtp.mailfrom=bounce-1@notification.capitalone.com;       dmarc=pass
+ (p=REJECT sp=REJECT dis=NONE) header.from=notification.capitalone.com
+From: Capital One <capitalone@notification.capitalone.com>
+To: owner@example.com
+Subject: Good news: Someone sent you money with Zelle
+Message-ID: <capitalone-zelle-test-1@example.com>
+Date: Sun, 29 Nov 2026 14:00:00 +0000
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============5115796933675497631=="
+
+--===============5115796933675497631==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Good news: Someone sent you money with Zelle.
+--
+Capital One
+--
+
+Good news: Someone sent you money with Zelle.
+
+PAT PAYER has just sent you money with Zelle in the amount of $20.00.
+
+Here's the message from PAT PAYER: ZR-CAP123
+
+
+The money has already been deposited in your account, so you don't need to do=
+ anything--just sit back and enjoy that money-in-the-bank feeling.
+
+Thanks for using Zelle, and enjoy the money well sent.
+
+----------------------------------------
+
+About This Message
+
+Zelle and the Zelle related marks are wholly owned by Early Warning Services,=
+ LLC and are used herein under license.
+
+Visit Capital One or
+Sign in to your account
+https://example.com/x
+
+--===============5115796933675497631==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body><p>Good news: Someone sent you money with Zelle.</p><p>PAT PAYER =
+has just sent you money with Zelle in the amount of $20.00.</p><p>Here's the =
+message from PAT PAYER: ZR-CAP123</p><p><a href=3D'https://example.com/x'>Sig=
+n in</a></p></body></html>
+
+--===============5115796933675497631==--
