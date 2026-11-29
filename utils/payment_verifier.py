@@ -31,7 +31,7 @@ PROVIDER_DOMAINS: dict[str, tuple[str, ...]] = {
     "cashapp": ("square.com", "cash.app", "squareup.com"),
     "venmo": ("venmo.com",),
     "paypal": ("paypal.com",),
-    "zelle": ("wellsfargo.com",),
+    "zelle": ("wellsfargo.com", "capitalone.com"),
 }
 
 ALL_DOMAINS: tuple[str, ...] = tuple(d for ds in PROVIDER_DOMAINS.values() for d in ds)
@@ -65,28 +65,34 @@ _AMT = r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
 # payer's note. A payer controls the note, so a note like "paid you $50" or a
 # payment *request* / invoice with the code in it must never auto-credit.
 # Emails that don't match these rules still reach the owner as a review.
-STRICT_RULES: dict[str, dict] = {
-    "cashapp": {
+STRICT_RULES: dict[str, list[dict]] = {
+    "cashapp": [{
         "senders": ("cash@square.com",),
         "sender_domains": ("notifications.cash.app",),
         "subject": re.compile(r"^\s*payment received\s*$", re.IGNORECASE),
         "amount_in": "text",
         "amount": re.compile(r"^\s*You were sent " + _AMT + r" by ", re.IGNORECASE),
-    },
-    "venmo": {
+    }],
+    "venmo": [{
         "senders": ("venmo@venmo.com",),
         "sender_domains": (),
         "subject": re.compile(r"^[^$\n]{1,100} paid you " + _AMT + r"\s*$", re.IGNORECASE),
         "amount_in": "subject",
         "amount": re.compile(r" paid you " + _AMT + r"\s*$", re.IGNORECASE),
-    },
-    "zelle": {
+    }],
+    "zelle": [{  # Wells Fargo
         "senders": (),
         "sender_domains": ("wellsfargo.com",),
         "subject": re.compile(r"^\s*you received money with zelle\s*$", re.IGNORECASE),
         "amount_in": "text",
         "amount": re.compile(r"sent you " + _AMT, re.IGNORECASE),
-    },
+    }, {  # Capital One
+        "senders": ("capitalone@notification.capitalone.com",),
+        "sender_domains": (),
+        "subject": re.compile(r"^\s*good news: someone sent you money with zelle\s*$", re.IGNORECASE),
+        "amount_in": "text",
+        "amount": re.compile(r"has just sent you money with Zelle in the amount of " + _AMT, re.IGNORECASE),
+    }],
     # PayPal: no real sample yet, so PayPal payments are never auto-credited;
     # they always go to the owner for review.
 }
@@ -105,22 +111,21 @@ def strict_amount(method: str | None, from_addr: str, subject: str, text: str,
     amount in a provider-written position, and every dollar amount in the email
     to agree (a note containing a different "$" amount sends it to review).
     """
-    rule = STRICT_RULES.get(method or "")
-    if not rule:
-        return None
     addr = from_addr.lower().strip()
     domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
-    if addr not in rule["senders"] and not any(domain_matches(domain, d) for d in rule["sender_domains"]):
-        return None
-    if not rule["subject"].search(subject):
-        return None
-    m = rule["amount"].search(subject if rule["amount_in"] == "subject" else text)
-    if not m:
-        return None
-    amount = _to_cents(m.group(1))
-    if any(a != amount for a in all_amounts):
-        return None
-    return amount
+    for rule in STRICT_RULES.get(method or "", []):
+        if addr not in rule["senders"] and not any(domain_matches(domain, d) for d in rule["sender_domains"]):
+            continue
+        if not rule["subject"].search(subject):
+            continue
+        m = rule["amount"].search(subject if rule["amount_in"] == "subject" else text)
+        if not m:
+            continue
+        amount = _to_cents(m.group(1))
+        if any(a != amount for a in all_amounts):
+            return None
+        return amount
+    return None
 
 
 def domain_matches(domain: str, base: str) -> bool:

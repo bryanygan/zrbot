@@ -241,10 +241,11 @@ class TestRealProviderEmails(unittest.TestCase):
         ("cashapp_received_no_code.eml", "cashapp", 1000, None),
         ("venmo_received_code.eml", "venmo", 700, "ZR-ABCD23"),
         ("zelle_wells_fargo_received_code.eml", "zelle", 1800, "ZR-QWER23"),
+        ("zelle_capital_one_received_code.eml", "zelle", 2000, "ZR-CAP123"),
     ]
 
     def test_real_emails(self):
-        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-ZZZZZZ"]
+        codes = ["ZR-K7Q3PM", "ZR-ABCD23", "ZR-QWER23", "ZR-CAP123", "ZR-ZZZZZZ"]
         for name, method, amount, code in self.CASES:
             with self.subTest(name):
                 em = fixture(name)
@@ -565,7 +566,8 @@ class TestWalletExploits(TestShopFlows):
 
     async def test_real_fixtures_still_auto_verify(self):
         for name, amount in [("cashapp_received_code.eml", 8748), ("venmo_received_code.eml", 700),
-                             ("zelle_wells_fargo_received_code.eml", 1800)]:
+                             ("zelle_wells_fargo_received_code.eml", 1800),
+                             ("zelle_capital_one_received_code.eml", 2000)]:
             with self.subTest(name):
                 self.assertEqual(fixture(name).verified_amount_cents, amount)
 
@@ -638,3 +640,162 @@ class TestWalletExploits(TestShopFlows):
         self.shop._stock.clear()
         embed = await self.shop.dashboard_embed()
         self.assertIn("Sold out right now", next(f.value for f in embed.fields if "CVS" in f.name))
+
+
+def fake_interaction(user_id):
+    inter = MagicMock()
+    inter.user.id = user_id
+    inter.guild_id = 1
+    inter.channel_id = 2
+    inter.response.is_done = MagicMock(return_value=False)
+    inter.response.defer = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    inter.followup.send = AsyncMock()
+    return inter
+
+
+class TestPrinPaymentRequests(TestShopFlows):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        import commands.shop as shop_mod
+        self._old_shop = shop_mod._shop
+        shop_mod._shop = self.shop
+        self.shop.update_request_message = AsyncMock()
+        self.req = self.db.create_request(42, 2500, 1, "hoodie")
+
+    async def asyncTearDown(self):
+        import commands.shop as shop_mod
+        shop_mod._shop = self._old_shop
+        await super().asyncTearDown()
+
+    async def _start(self, method, user_id=42):
+        from commands.prinpayments import start_payment
+        inter = fake_interaction(user_id)
+        await start_payment(inter, self.req["id"], method)
+        return inter
+
+    def _active(self):
+        return [p for p in self.db.payments_for_request(self.req["id"]) if p["status"] in sdb.ACTIVE_PAYMENT_STATUSES]
+
+    async def test_email_payment_marks_request_paid_without_wallet_credit(self):
+        await self._start("venmo")
+        p = self._active()[0]
+        self.assertEqual((p["kind"], p["handle"], p["charge_cents"]), (sdb.KIND_DIRECT, "@BGHype", 2500))
+        await self.shop._handle_email(self._email(p["code"], "$25.00"), {p["code"]: p})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        self.assertEqual(self.db.get_balance(42), 0)
+        req = self.db.get_request(self.req["id"])
+        self.assertEqual((req["status"], req["paid_payment_id"]), (sdb.REQ_PAID, p["id"]))
+        self.shop.update_request_message.assert_awaited()
+        self.assertEqual(self.db.stats_since(0)["topups"], {})
+        self.assertEqual(self.db.stats_since(0)["direct"]["received"], 2500)
+
+    async def test_only_the_customer_can_pay(self):
+        inter = await self._start("venmo", user_id=99)
+        self.assertEqual(self._active(), [])
+        self.assertIn("Only", inter.response.send_message.call_args.args[0])
+
+    async def test_switching_method_retires_old_code_but_checking_is_kept(self):
+        await self._start("venmo")
+        first = self._active()[0]
+        await self._start("cashapp")
+        self.assertEqual(self.db.get_payment(first["id"])["status"], sdb.CANCELLED)
+        second = self._active()[0]
+        self.assertEqual(second["method"], "cashapp")
+        self.db.transition_payment(second["id"], [sdb.AWAITING], sdb.CHECKING, claimed_at=time.time())
+        await self._start("venmo")  # already said they paid: no new code
+        self.assertEqual([p["id"] for p in self._active()], [second["id"]])
+
+    async def test_direct_payment_does_not_block_shop_top_up(self):
+        await self._start("zelle")
+        self.assertIsNone(self.db.active_payment_for_user(42))
+        self.assertIsNotNone(self.db.active_payment_for_user(42, sdb.KIND_DIRECT))
+
+    async def test_closed_request_rejects_payment(self):
+        self.db.resolve_request(self.req["id"], sdb.REQ_CANCELLED)
+        await self._start("venmo")
+        self.assertEqual(self._active(), [])
+
+    async def test_staff_approval_after_request_paid_alerts_owner(self):
+        await self._start("venmo")
+        p = self._active()[0]
+        self.assertTrue(await self.shop.complete_payment(p, 2500, resolved_by=1))
+        self.db.update_payment(p["id"], status=sdb.CANCELLED)  # pretend a second code
+        q = self.db.create_payment(42, "cashapp", 2500, 2500, time.time() + 600, kind=sdb.KIND_DIRECT,
+                                   request_id=self.req["id"])
+        self.shop.alert_owner.reset_mock()
+        self.assertTrue(await self.shop.complete_payment(q, 2500, resolved_by=1))
+        self.shop.alert_owner.assert_awaited()
+        self.assertEqual(self.db.get_balance(42), 0)
+
+    async def test_card_needs_minimum(self):
+        small = self.db.create_request(42, 300, 1)
+        from commands.prinpayments import start_payment
+        self.shop.stripe = MagicMock()
+        self.shop.stripe.configured = True
+        self.shop.stripe.create_checkout = AsyncMock()
+        await start_payment(fake_interaction(42), small["id"], "card")
+        self.shop.stripe.create_checkout.assert_not_awaited()
+
+    async def test_embeds_and_views_render(self):
+        from commands.prinpayments import request_embed, request_view
+        self.assertIn("$25.00", request_embed(self.req).title)
+        self.assertGreaterEqual(len(request_view(self.req).children), 6)
+        await self._start("paypal")
+        p = self._active()[0]
+        e = self.shop.payment_embed(p)
+        self.assertTrue(e.title.startswith("\U0001f4b0 Pay $25.00"))
+        self.assertIn("Friends & Family", " ".join(f.value for f in e.fields))
+
+
+class TestMigration(unittest.TestCase):
+    def test_old_payments_table_gets_new_columns(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "shop.db")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE payments (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE, "
+                        "user_id INTEGER NOT NULL, method TEXT NOT NULL, amount_cents INTEGER NOT NULL, "
+                        "charge_cents INTEGER NOT NULL, status TEXT NOT NULL, created_at REAL NOT NULL, "
+                        "expires_at REAL NOT NULL, claimed_at REAL, resolved_at REAL, credited_cents INTEGER, "
+                        "resolved_by INTEGER, resolution_note TEXT, review_reason TEXT, stripe_session_id TEXT, "
+                        "stripe_url TEXT, email_message_id TEXT, email_summary TEXT, owner_message_id INTEGER, "
+                        "owner_channel_id INTEGER, intent TEXT)")
+            con.execute("INSERT INTO payments(code, user_id, method, amount_cents, charge_cents, status, created_at, expires_at) "
+                        "VALUES('ZR-AAAAAA', 1, 'venmo', 500, 500, 'awaiting', 0, 0)")
+            con.commit(); con.close()
+            db = ShopDB(path)
+            self.assertEqual(db.get_payment_by_code("ZR-AAAAAA")["kind"], sdb.KIND_WALLET)
+            self.assertIsNotNone(db.active_payment_for_user(1))
+
+
+class TestCapitalOneZelle(TestPrinPaymentRequests):
+    async def test_capital_one_zelle_pays_request(self):
+        await self._start("zelle")
+        p = self._active()[0]
+        self.db.update_payment(p["id"], code="ZR-CAP123", amount_cents=2000, charge_cents=2000)
+        p = self.db.get_payment(p["id"])
+        await self.shop._handle_email(fixture("zelle_capital_one_received_code.eml"), {p["code"]: p})
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        self.assertEqual(self.db.get_request(self.req["id"])["status"], sdb.REQ_PAID)
+
+    async def test_capital_one_request_or_note_amount_needs_review(self):
+        p = self.db.create_payment(42, "zelle", 5000, 5000, time.time() + 600)
+        auth = ("mx.google.com; dkim=pass header.i=@notification.capitalone.com header.s=s header.b=x; "
+                "dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=notification.capitalone.com")
+        raw = make_email(from_addr="capitalone@notification.capitalone.com", subject="MALLORY requested money with Zelle",
+                         body=f"MALLORY has just sent you money with Zelle in the amount of $50.00. {p['code']}", auth=auth)
+        await self._assert_not_credited(raw, p)
+        raw = make_email(from_addr="capitalone@notification.capitalone.com",
+                         subject="Good news: Someone sent you money with Zelle",
+                         body=f"M has just sent you money with Zelle in the amount of $1.00.\n"
+                              f"Here's the message from M: $50.00 {p['code']}", auth=auth)
+        await self._assert_not_credited(raw, p)
+
+    async def _assert_not_credited(self, raw, p):
+        await self.shop._handle_email(parse_email(raw), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 0)
+        self.assertNotEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+
+    async def test_no_max_on_request_amount(self):
+        self.assertEqual(parse_money("25000"), 2500000)

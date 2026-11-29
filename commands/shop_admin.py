@@ -73,7 +73,10 @@ def payment_detail_embed(shop: "Shop", p: dict) -> discord.Embed:
     e.add_field(name="Customer", value=f"<@{p['user_id']}> `{p['user_id']}`", inline=True)
     e.add_field(name="Method", value=shop.method_label(p["method"]), inline=True)
     e.add_field(name="Requested", value=fmt(p["charge_cents"]), inline=True)
-    e.add_field(name="Wallet credit", value=fmt(p["amount_cents"]), inline=True)
+    if p.get("kind") == sdb.KIND_DIRECT:
+        e.add_field(name="Type", value=f"/prinpayments request #{p.get('request_id')}", inline=True)
+    else:
+        e.add_field(name="Wallet credit", value=fmt(p["amount_cents"]), inline=True)
     e.add_field(name="Created", value=f"<t:{int(p['created_at'])}:f>", inline=True)
     e.add_field(name="\"I've paid\"", value=f"<t:{int(p['claimed_at'])}:f>" if p.get("claimed_at") else "No", inline=True)
     if p.get("credited_cents") is not None:
@@ -580,7 +583,7 @@ class PendingSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         p = self.shop.db.get_payment(int(self.values[0]))
         await interaction.response.send_message(embed=payment_detail_embed(self.shop, p),
-                                                view=_shop_mod().review_view(p["id"], p["amount_cents"]), ephemeral=True)
+                                                view=_shop_mod().review_view(p["id"], p["amount_cents"], p.get("kind") == sdb.KIND_DIRECT), ephemeral=True)
 
 
 # ── stats ───────────────────────────────────────────────────────────────────
@@ -597,7 +600,8 @@ async def stats_screen(shop: "Shop", interaction: discord.Interaction) -> None:
         embed.add_field(
             name=label,
             value=(f"Top ups: {topups}\nOrders: {o['n']} ({o['items']} items) · revenue {fmt(o['revenue'])} "
-                   f"· cost {fmt(o['cost'])} · **profit {fmt(o['revenue'] - o['cost'])}**")[:1024],
+                   f"· cost {fmt(o['cost'])} · **profit {fmt(o['revenue'] - o['cost'])}**\n"
+                   f"/prinpayments: {fmt(st['direct']['received'])} ({st['direct']['n']})")[:1024],
             inline=False,
         )
     embed.add_field(name="Customer wallets (owed)", value=fmt(shop.db.total_wallet_liability()), inline=False)
@@ -808,5 +812,5 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
         p = shop.db.get_payment_by_code(code)
         if not p:
             return await interaction.response.send_message("No payment with that code.", ephemeral=True)
-        view = _shop_mod().review_view(p["id"], p["amount_cents"]) if p["status"] != sdb.COMPLETED else discord.utils.MISSING
+        view = _shop_mod().review_view(p["id"], p["amount_cents"], p.get("kind") == sdb.KIND_DIRECT) if p["status"] != sdb.COMPLETED else discord.utils.MISSING
         await interaction.response.send_message(embed=payment_detail_embed(shop, p), view=view, ephemeral=True)

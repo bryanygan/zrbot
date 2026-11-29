@@ -170,6 +170,7 @@ expired / cancelled ── late matching email ──▶ review
   - **Cash App** (`cash@square.com`, moving to `noreply@notifications.cash.app`): subject `Payment received`. Plain text: `You were sent $87.48 by <name>`. The HTML has `For <note>` and `+$87.48`.
   - **Venmo** (`venmo@venmo.com`): subject `<Name> paid you $7.00`. The plain text part is empty. The note is in HTML `<p class="transaction-note">`.
   - **Wells Fargo Zelle** (`alerts@notify.wellsfargo.com`; DMARC `header.from=wellsfargo.com`, DKIM `notify.wellsfargo.com`): subject `You received money with Zelle`. HTML only: `<NAME> sent you $18.00`, `Memo: <note>`.
+  - **Capital One Zelle** (`capitalone@notification.capitalone.com`, DMARC `notification.capitalone.com`): see §9a+9b.
   - **PayPal: no sample yet.** Generic rules apply ("You've got money" / "sent you" / "you received"). **Needs a real sample or a live $1 test.**
 - All samples were delivered to the owner's Gmail, which is the inbox to use for `GMAIL_ADDRESS`. The Wells Fargo alerts land there too.
 
@@ -268,24 +269,14 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 
 ## 9. Backburner (requested, NOT implemented)
 
-### 9a. Stripe on `/prinpayments`
-> "When stripe is implemented, I want to also implement stripe into /prinpayments, adding an additional flag in the command for the specific amount of the purchase and having the customer pay with the specific stripe link, and notifying me when the payment is complete."
-
-Suggested design:
-- Add an optional `amount` option to `/prinpayments` (e.g. `/prinpayments amount:25`).
-- When provided and Stripe is configured, add a **Card** button with the `card` emoji. It creates a Checkout Session for that amount (fee on top using the shop's card fee settings, or ask the owner) and shows the customer the Stripe link.
-- Reuse `utils/stripe_client.py::StripeClient.create_checkout/get_checkout`, and the existing checker loop that already polls Stripe sessions.
-- On payment, **DM the owner** (amount, payer, Discord user, session id), and probably confirm to the customer.
-- Decide whether these payments are stored in `payments` (e.g. with a new method like `card_direct` and no wallet credit) or in a separate table. They must **not** credit a shop wallet unless the owner wants that.
-
-### 9b. Code + automatic email check on `/prinpayments`
-> "Make an optional flag in the /prinpayments command so it does the flow of giving customer a code and automatically checking email for payment."
-
-Suggested design:
-- Add an optional flag (e.g. `verify:true` together with `amount`). The customer picks a method, gets a `ZR-XXXXXX` code to put in the note, and presses "I've paid".
-- Reuse the shop's machinery: `ShopDB.create_payment`, `Shop._check_emails` / `_handle_email`, the review DMs and the dynamic buttons. Completion should **notify the owner** rather than credit a wallet; add a flag or method marker to tell the two apart.
-- ⚠️ **Conflict:** `/prinpayments` notes currently say Venmo and CashApp should use a "single emoji note only" and PayPal "no notes". The verify flow needs the code in the note, so those instructions must change in verify mode. Confirm with the owner.
-- ⚠️ `/prinpayments` sends to different handles than the shop (§5). Email matching is by sender domain and code, so it works with any handle, as long as the notification emails reach `GMAIL_ADDRESS`.
+### 9a + 9b. `/prinpayments amount:` (DONE, Nov 29 2026)
+- `/prinpayments amount:25 customer:@user note:...` (staff only; no maximum, $1 minimum) posts a public request message pinging the customer, with restart-safe buttons `prinreq:<rid>:<method|cancel>`.
+- Only the customer can pick a method. They get a `ZR-XXXXXX` code (note = code only) and press "I've paid"; Card gives a Stripe link (fee on top, $5 minimum). Crypto just shows the info (manual).
+- Stored as `payments.kind = 'direct'` (wallet top-ups are `'wallet'`), with `handle` (the /prinpayments account) and `request_id`. `pay_requests` table holds the request. Migration adds the columns to existing DBs.
+- Verified by the same email/Stripe checker. Completion **never credits a wallet**: it marks the request paid, edits the public message to "Paid", and DMs the customer and owner. Review buttons read "Mark paid" / "Received a different amount".
+- Switching method retires the unused code; a payment already in "checking"/"review" is shown instead of a new code; max 10 codes per request. Staff can "Cancel request".
+- Direct payments don't block shop top-ups and are excluded from top-up stats (shown separately as "/prinpayments").
+- **Zelle for /prinpayments goes to Capital One** (`ganbryanbts@gmail.com`); alerts come from `capitalone@notification.capitalone.com`, subject `Good news: Someone sent you money with Zelle`, body `<NAME> has just sent you money with Zelle in the amount of $X.` then `Here's the message from <NAME>: <memo>`. Strict rule added; sanitized fixture `tests/fixtures/zelle_capital_one_received_code.eml`.
 
 ### 9c. Other offered or open items (not requested yet)
 - Per-method enable/disable toggles for `/prinpayments` (their old bot had them), e.g. in `/shopadmin`.
