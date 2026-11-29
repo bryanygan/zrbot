@@ -13,7 +13,7 @@ Context for the next agent working on this repo: what the owner asked for, what 
 | PR #3 | **Merged.** Removed the Weekend Deal Hunter commands |
 | PR #4 | **Open, not merged.** Shop, `/prinpayments`, custom emojis, stock-format fix. <https://github.com/bryanygan/zrbot/pull/4> |
 | Tests | `python -m pytest -q tests/ --ignore=tests/test_yupoo_live.py`: **113 pass** on Python 3.11 and 3.13 |
-| Live verification | **None yet.** The dev sandbox couldn't reach Discord, Gmail, Stripe or oh-my-otp. Everything was tested with mocks and simulated interactions |
+| Live verification | Nov 29 2026, read-only via `railway run`: oh-my-otp `/stock` + `/balance` OK, Gmail IMAP login OK, Stripe live restricted key authenticates, `DATA_PATH=/data` is the volume. Live top-up/purchase tests still to do (§10) |
 
 Commits on the branch (oldest first):
 
@@ -210,7 +210,7 @@ expired / cancelled ── late matching email ──▶ review
 | Variable | Required | Notes |
 |---|---|---|
 | `DATA_PATH` | **Yes** | Must be the Railway Volume mount path, or wallets reset on every redeploy |
-| `OTP_API_KEY` | **Yes** | oh-my-otp key. **The owner pasted the old key in chat; it must be rotated.** Never commit it |
+| `OTP_API_KEY` | **Yes** | oh-my-otp key. Never commit it |
 | `OTP_API_BASE` | No | Default `https://dev.oh-my-otp.com` |
 | `SHOP_CHANNEL_ID` | **Yes** | Channel for the permanent dashboard message (bot needs View/Send/Embed Links/Read History) |
 | `GMAIL_ADDRESS` | **Yes** | Inbox receiving Cash App / Venmo / PayPal / Wells Fargo emails |
@@ -230,7 +230,7 @@ Full doc was provided by the owner. Relevant parts:
 
 - **Base URL and auth:** `https://dev.oh-my-otp.com`, header `x-api-key`.
 - **`POST /balance`** → `{"balance": float}`.
-- **`POST /stock` `{"service":"cvs"}`** → the documented shape is `{"stock": {"4": 12, ...}}`, but **the real response uses an object per offer** (that caused the crash).
+- **`POST /stock` `{"service":"cvs"}`** → the documented shape is `{"stock": {"4": 12, ...}}`, but **the real response nests the counts under the service name: `{"status":"success","stock":{"cvs":{"4":89,...}},"service":"cvs"}`** (that caused the crash; verified live Nov 29 2026).
 - **`POST /purchase` `{"service":"cvs","offer":N,"qty":Q}`:**
   - Q is at most 20.
   - Optional `Idempotency-Key` (8–128 characters); retrying with the same key returns the first result without charging again.
@@ -253,6 +253,18 @@ Full doc was provided by the owner. Relevant parts:
 Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, shown in `/shopadmin` and `/stock`. **Still unverified against the live API.** After deploying, run `/stock`; if it shows "Stock check failed", the raw response is in that message, so adjust the parser to match.
 
 ---
+
+## 8b. Security hardening (Nov 29 2026)
+
+- **Critical fix: auto-credit now uses strict per-provider rules** (`payment_verifier.STRICT_RULES` / `strict_amount`). Before, the "incoming" wording and the amount could come from the payer's *note*, so a Venmo/Cash App/Zelle **payment request** or a **PayPal invoice** sent to the owner with the code in the note (e.g. "paid you ZR-XXXXXX") auto-credited the wallet with no money paid. Now auto-credit needs: an exact sender (`venmo@venmo.com`, `cash@square.com`/`*.notifications.cash.app`, `*.wellsfargo.com`), the provider's exact "money received" subject, the amount in a provider-written spot, and **every** `$` amount in the email agreeing. Anything else that has a code goes to owner review (`outcome = "unverified"`).
+- **PayPal never auto-credits** until a real sample email is added. Every PayPal top-up goes to review.
+- Card: Cancel checks Stripe first (no more "paid, then cancelled, never credited"). Cancelled or expired card requests are re-checked with Stripe for 24h.
+- `finish_order` can't refund more than was paid (if staff ran `/refund` during processing).
+- Purchases are blocked if the price changed between the confirm screen and the click.
+- Card top-ups have a **$5 minimum** (`card_min_cents`, editable in `/shopadmin` → Limits).
+- Top-up requests are limited per user per hour (`topup_requests_per_hour`, default 5; admins exempt; edit through settings JSON).
+- `/shopadmin` and `/stock` catch any stock/balance parsing exception and show it, so they can't crash.
+- Regression tests: `tests/test_shop.py::TestWalletExploits`.
 
 ## 9. Backburner (requested, NOT implemented)
 
@@ -284,7 +296,7 @@ Suggested design:
 ---
 
 ## 10. Go-live checklist (owner actions)
-1. Rotate the oh-my-otp key, then set the Railway variables in §6 (especially `DATA_PATH` on the volume).
+1. Set the Railway variables in §6 (especially `DATA_PATH` on the volume).
 2. Create the Gmail app password; create the Stripe restricted key.
 3. Make sure the custom emojis are usable by this bot (§5).
 4. Merge PR #4 (assuming Railway deploys from `main`; otherwise point Railway at the branch).

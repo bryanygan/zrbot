@@ -58,10 +58,69 @@ INCOMING_PATTERNS: dict[str, re.Pattern] = {
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
+_AMT = r"\$\s?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+
+# Strict, provider-specific rules for AUTO-crediting. Everything here is text
+# the provider writes itself (sender, subject, the opening line), never the
+# payer's note. A payer controls the note, so a note like "paid you $50" or a
+# payment *request* / invoice with the code in it must never auto-credit.
+# Emails that don't match these rules still reach the owner as a review.
+STRICT_RULES: dict[str, dict] = {
+    "cashapp": {
+        "senders": ("cash@square.com",),
+        "sender_domains": ("notifications.cash.app",),
+        "subject": re.compile(r"^\s*payment received\s*$", re.IGNORECASE),
+        "amount_in": "text",
+        "amount": re.compile(r"^\s*You were sent " + _AMT + r" by ", re.IGNORECASE),
+    },
+    "venmo": {
+        "senders": ("venmo@venmo.com",),
+        "sender_domains": (),
+        "subject": re.compile(r"^[^$\n]{1,100} paid you " + _AMT + r"\s*$", re.IGNORECASE),
+        "amount_in": "subject",
+        "amount": re.compile(r" paid you " + _AMT + r"\s*$", re.IGNORECASE),
+    },
+    "zelle": {
+        "senders": (),
+        "sender_domains": ("wellsfargo.com",),
+        "subject": re.compile(r"^\s*you received money with zelle\s*$", re.IGNORECASE),
+        "amount_in": "text",
+        "amount": re.compile(r"sent you " + _AMT, re.IGNORECASE),
+    },
+    # PayPal: no real sample yet, so PayPal payments are never auto-credited;
+    # they always go to the owner for review.
+}
+
 
 def is_incoming(method: str | None, subject: str, text: str) -> bool:
     pattern = INCOMING_PATTERNS.get(method or "")
     return bool(pattern and pattern.search(subject + "\n" + text))
+
+
+def strict_amount(method: str | None, from_addr: str, subject: str, text: str,
+                  all_amounts: list[int]) -> int | None:
+    """The received amount, if this email can be trusted for auto-credit; else None.
+
+    Requires a known sender, the provider's exact "money received" subject, the
+    amount in a provider-written position, and every dollar amount in the email
+    to agree (a note containing a different "$" amount sends it to review).
+    """
+    rule = STRICT_RULES.get(method or "")
+    if not rule:
+        return None
+    addr = from_addr.lower().strip()
+    domain = addr.rsplit("@", 1)[-1] if "@" in addr else ""
+    if addr not in rule["senders"] and not any(domain_matches(domain, d) for d in rule["sender_domains"]):
+        return None
+    if not rule["subject"].search(subject):
+        return None
+    m = rule["amount"].search(subject if rule["amount_in"] == "subject" else text)
+    if not m:
+        return None
+    amount = _to_cents(m.group(1))
+    if any(a != amount for a in all_amounts):
+        return None
+    return amount
 
 
 def domain_matches(domain: str, base: str) -> bool:
@@ -147,6 +206,8 @@ class PaymentEmail:
     amount_cents: int | None
     amounts: list[int] = field(default_factory=list)
     incoming: bool = False
+    # Set only when the email passes STRICT_RULES; the only amount trusted for auto-credit.
+    verified_amount_cents: int | None = None
 
     @property
     def normalized(self) -> str:
@@ -199,6 +260,8 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
     text = "\n".join(plain_parts + [html_to_text(h) for h in html_parts])
 
     auth = [str(h) for h in (msg.get_all("Authentication-Results") or [])]
+    method = method_for_domain(from_domain)
+    amounts = extract_amounts(subject + "\n" + text)
     return PaymentEmail(
         uid=uid,
         message_id=message_id,
@@ -209,10 +272,11 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         text=text,
         received_at=received_at,
         authentic=is_authenticated(auth, from_domain),
-        method=method_for_domain(from_domain),
+        method=method,
         amount_cents=primary_amount(subject, text),
-        amounts=extract_amounts(subject + "\n" + text),
-        incoming=is_incoming(method_for_domain(from_domain), subject, text),
+        amounts=amounts,
+        incoming=is_incoming(method, subject, text),
+        verified_amount_cents=strict_amount(method, from_addr, subject, text, amounts),
     )
 
 

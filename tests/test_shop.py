@@ -513,3 +513,116 @@ class TestPrinPayments(unittest.IsolatedAsyncioTestCase):
         copy = CopyableView("cashapp")
         await copy.children[0].callback(interaction)
         self.assertEqual(interaction.response.send_message.await_args.args[0], "$bygan")
+
+
+class TestWalletExploits(TestShopFlows):
+    """Attacks a customer could try to get wallet credit without really paying."""
+
+    async def _assert_not_credited(self, raw, p):
+        await self.shop._handle_email(parse_email(raw), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 0)
+        self.assertNotEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+
+    async def test_venmo_payment_request_with_code_and_fake_wording(self):
+        # A Venmo *request* to the owner (no money moves) with "paid you" + code in the note.
+        p = self.db.create_payment(42, "venmo", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="venmo@venmo.com", subject="Mallory requests $50.00",
+                         body=f"Mallory requests $50.00\nNote: paid you {p['code']}", auth=gmail_auth("venmo.com"))
+        await self._assert_not_credited(raw, p)
+
+    async def test_paypal_invoice_with_code_never_auto_credits(self):
+        p = self.db.create_payment(42, "paypal", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="service@paypal.com", subject="Mallory sent you an invoice for $50.00 USD",
+                         body=f"You received an invoice. Note: {p['code']}", auth=gmail_auth("paypal.com"))
+        await self._assert_not_credited(raw, p)
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.REVIEW)
+
+    async def test_note_with_bigger_amount_does_not_auto_credit(self):
+        # Pays $1 but writes "received $50.00" in the note. Every $ amount must agree.
+        p = self.db.create_payment(42, "zelle", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="alerts@notify.wellsfargo.com", subject="You received money with Zelle",
+                         body=f"MALLORY sent you $1.00\nMemo: received $50.00 {p['code']}",
+                         auth=gmail_auth("notify.wellsfargo.com"))
+        await self._assert_not_credited(raw, p)
+
+    async def test_zelle_name_injection(self):
+        p = self.db.create_payment(42, "zelle", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="alerts@notify.wellsfargo.com", subject="You received money with Zelle",
+                         body=f"X sent you $50.00 sent you $1.00\nMemo: {p['code']}",
+                         auth=gmail_auth("notify.wellsfargo.com"))
+        await self._assert_not_credited(raw, p)
+
+    async def test_cashapp_request_or_other_square_mail(self):
+        p = self.db.create_payment(42, "cashapp", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="cash@square.com", subject="Mallory requested $50.00",
+                         body=f"You were sent $50.00 by Mallory. For {p['code']}", auth=gmail_auth("square.com"))
+        await self._assert_not_credited(raw, p)
+        q = self.db.create_payment(43, "cashapp", 5000, 5000, time.time() + 600)
+        raw = make_email(from_addr="invoicing@messaging.squareup.com", subject="Payment received",
+                         body=f"You were sent $50.00 by Mallory. {q['code']}", auth=gmail_auth("messaging.squareup.com"))
+        await self.shop._handle_email(parse_email(raw), {q["code"]: q})
+        self.assertEqual(self.db.get_balance(43), 0)
+
+    async def test_real_fixtures_still_auto_verify(self):
+        for name, amount in [("cashapp_received_code.eml", 8748), ("venmo_received_code.eml", 700),
+                             ("zelle_wells_fargo_received_code.eml", 1800)]:
+            with self.subTest(name):
+                self.assertEqual(fixture(name).verified_amount_cents, amount)
+
+    async def test_admin_refund_then_supplier_failure_never_over_refunds(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        order = self.db.create_order_and_charge(42, "cvs", "8", 2, 150)
+        self.db.refund_order(order["id"], None, actor_id=1, note="staff")
+        self.db.finish_order(order["id"], status=sdb.ORDER_FAILED, delivered_qty=0, items=[], track_ids=[],
+                             cost_cents=0, refund_cents=300, error="x")
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_price_change_between_confirm_and_buy(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.purchase(self.user, "cvs", "8", 1, expected_unit_cents=100)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.assertEqual(self.purchase_calls, [])
+
+    async def test_card_cancel_after_paying_still_credits(self):
+        self.shop.stripe = MagicMock()
+        self.shop.stripe.configured = True
+        self.shop.stripe.get_checkout = AsyncMock(return_value={"id": "cs_1", "payment_status": "paid"})
+        self.shop.stripe.expire_checkout = AsyncMock()
+        p = self.db.create_payment(42, "card", 1000, 1060, time.time() + 600)
+        self.db.update_payment(p["id"], stripe_session_id="cs_1")
+        inter = MagicMock()
+        inter.user.id = 42
+        inter.response.defer = AsyncMock()
+        inter.edit_original_response = AsyncMock()
+        await self.shop.on_cancel(inter, p["id"])
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.shop.stripe.expire_checkout.assert_not_awaited()
+
+    async def test_late_stripe_payment_on_cancelled_request_is_credited(self):
+        self.shop.stripe = MagicMock()
+        self.shop.stripe.configured = True
+        self.shop.stripe.get_checkout = AsyncMock(return_value={"id": "cs_2", "payment_status": "paid"})
+        p = self.db.create_payment(42, "card", 1000, 1060, time.time() + 600)
+        self.db.update_payment(p["id"], stripe_session_id="cs_2")
+        self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time())
+        await self.shop._check_stripe()
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    def test_top_level_service_stock_shape(self):
+        from utils.otp_client import parse_stock
+        self.assertEqual(parse_stock({"cvs": {"4": {"price": 0.2, "stock": 3}}}, "cvs"), {"4": 3})
+
+    async def test_card_minimum_enforced(self):
+        self.shop.stripe = MagicMock()
+        self.shop.stripe.configured = True
+        self.shop.stripe.create_checkout = AsyncMock()
+        inter = MagicMock()
+        inter.user.id = 42
+        inter.response.is_done = MagicMock(return_value=False)
+        inter.response.send_message = AsyncMock()
+        await self.shop.create_topup(inter, 400, "card", None)
+        self.shop.stripe.create_checkout.assert_not_awaited()
+        self.assertIn("$5.00", inter.response.send_message.call_args.args[0])
+        self.assertIsNone(self.db.active_payment_for_user(42))

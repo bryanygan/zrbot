@@ -85,6 +85,8 @@ def _offer_key(key) -> str:
 
 def parse_stock(data: dict, service: str) -> dict[str, int]:
     stock = data.get("stock", data.get("data"))
+    if stock is None and isinstance(data.get(service), (dict, list)):
+        stock = data[service]  # {"cvs": {...}} with no "stock" wrapper
     if isinstance(stock, dict) and isinstance(stock.get(service), (dict, list)):
         stock = stock[service]  # response nested under the service name
     if isinstance(stock, list):  # [{"offer": 4, "stock": 86}, ...]
