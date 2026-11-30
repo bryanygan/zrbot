@@ -278,6 +278,7 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 - Stored as `payments.kind = 'direct'` (wallet top-ups are `'wallet'`), with `handle` (the /prinpayments account) and `request_id`. `pay_requests` table holds the request. Migration adds the columns to existing DBs.
 - Verified by the same email/Stripe checker. Completion **never credits a wallet**: it marks the request paid, edits the public message to "Paid", and DMs the customer and owner. Review buttons read "Mark paid" / "Received a different amount".
 - Switching method retires the unused code; a payment already in "checking"/"review" is shown instead of a new code; max 10 codes per request. Staff can "Cancel request".
+- `/prinpayments` works in servers, the bot's DMs, and (as a user-installed app) any DM or group DM. In user-to-user DMs the bot can't edit the request message later, so it doesn't flip to "Paid" automatically: the customer and owner still get bot DMs, and the next click on any of its buttons refreshes it to its final state.
 - Direct payments don't block shop top-ups and are excluded from top-up stats (shown separately as "/prinpayments").
 - **Zelle for /prinpayments goes to Capital One** (`ganbryanbts@gmail.com`); alerts come from `capitalone@notification.capitalone.com`, subject `Good news: Someone sent you money with Zelle`, body `<NAME> has just sent you money with Zelle in the amount of $X.` then `Here's the message from <NAME>: <memo>`. Strict rule added; sanitized fixture `tests/fixtures/zelle_capital_one_received_code.eml`.
 

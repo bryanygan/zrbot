@@ -1017,3 +1017,26 @@ class TestAuthParserLimits(unittest.TestCase):
         with patch.object(payment_verifier, "verify_provider_dkim") as v:
             parse_email(raw)
         v.assert_not_called()
+
+
+class TestPrinPaymentsInDMs(TestPrinPaymentRequests):
+    def test_command_allowed_in_dms_and_user_installs(self):
+        import discord
+        from discord.ext import commands as dcommands
+        from commands import prinpayments
+        bot = dcommands.Bot(command_prefix="!", intents=discord.Intents.none())
+        prinpayments.setup(bot)
+        payload = bot.tree.get_command("prinpayments").to_dict(bot.tree)
+        self.assertEqual(sorted(payload["contexts"]), [0, 1, 2])            # guild, bot DM, private channel
+        self.assertEqual(sorted(payload["integration_types"]), [0, 1])      # guild + user install
+
+    async def test_clicking_a_closed_request_refreshes_the_message(self):
+        from commands.prinpayments import RequestButton
+        self.db.resolve_request(self.req["id"], sdb.REQ_CANCELLED)
+        inter = fake_interaction(42)
+        inter.response.edit_message = AsyncMock()
+        await RequestButton(self.req["id"], "venmo").callback(inter)
+        inter.response.edit_message.assert_awaited()
+        self.assertIsNone(inter.response.edit_message.call_args.kwargs["view"])
+        self.assertIn("cancelled", inter.response.edit_message.call_args.kwargs["embed"].title.lower())
+        self.assertEqual(self._active(), [])

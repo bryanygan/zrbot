@@ -187,8 +187,18 @@ class RequestButton(discord.ui.DynamicItem[discord.ui.Button],
 
     async def callback(self, interaction: discord.Interaction):
         shop_mod = _shop()
+        req = shop_mod.get_shop().db.get_request(self.rid)
+        if req and req["status"] != sdb.REQ_OPEN:
+            # In DMs/group DMs the bot can't edit this message on its own when the request
+            # closes, so bring it up to date now that someone has clicked it.
+            return await shop_mod.run_safely(interaction, _show_closed(interaction, req))
         coro = cancel_request(interaction, self.rid) if self.action == "cancel" else start_payment(interaction, self.rid, self.action)
         await shop_mod.run_safely(interaction, coro)
+
+
+async def _show_closed(interaction: discord.Interaction, req: dict) -> None:
+    await interaction.response.edit_message(embed=request_embed(req), view=None)
+    await interaction.followup.send(f"This request is already **{req['status']}**.", ephemeral=True)
 
 
 async def cancel_request(interaction: discord.Interaction, rid: int) -> None:
@@ -291,6 +301,8 @@ def setup(bot: commands.Bot) -> None:
     bot.add_dynamic_items(RequestButton)
 
     @bot.tree.command(name="prinpayments", description="Display Prin's payment methods, or request a specific amount")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(
         amount="Optional (staff): amount to request in USD, e.g. 25. The payment is then checked automatically",
         customer="Who is paying (required with amount)",
