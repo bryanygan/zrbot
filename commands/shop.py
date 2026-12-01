@@ -1748,5 +1748,6 @@ def setup(bot: commands.Bot) -> Shop:
     from commands import shop_admin, woolix_shop
     shop_admin.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)
+    woolix_shop.setup_cardpool(bot, _shop)
     logger.info("Shop registered (wallet + admin commands)")
     return _shop

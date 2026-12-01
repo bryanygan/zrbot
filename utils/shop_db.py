@@ -245,6 +245,18 @@ class ShopDB:
                     created_at REAL NOT NULL,
                     resolved_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS card_pool (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    data TEXT NOT NULL,
+                    last4 TEXT NOT NULL,
+                    expiry TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    order_id INTEGER,
+                    created_at REAL NOT NULL,
+                    used_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS card_pool_status ON card_pool(status, id);
                 CREATE TABLE IF NOT EXISTS processed_emails (
                     message_id TEXT PRIMARY KEY,
                     payment_id INTEGER,

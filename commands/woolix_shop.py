@@ -30,7 +30,10 @@ from config import (
     WOOLIX_API_BASE, WOOLIX_API_KEY, WOOLIX_CARD_CVV, WOOLIX_CARD_MONTH, WOOLIX_CARD_NUMBER, WOOLIX_CARD_YEAR,
     WOOLIX_CARD_ZIP, WOOLIX_OWNER_ID,
 )
+from config import CARD_POOL_KEY
+from utils import card_pool as cp
 from utils import shop_db as sdb
+from utils.card_pool import CardPool, CardPoolError
 from utils.shop_utils import fmt
 from utils.woolix_client import (
     FINAL_STATUSES, SERVICES, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError, offer_key, receipt_fields,
@@ -45,6 +48,9 @@ OFFER_KEY = "1"                 # the default (and, except for Burger King, only
 LIVE_WAIT_SECONDS = 240         # how long the customer's screen waits before "we'll DM you"
 RESUME_WAIT_SECONDS = 1200      # how long the background resume keeps polling
 STUCK_AFTER_SECONDS = 300       # a processing order with no job id this old is considered lost
+LOW_POOL = 3                    # warn the owner when this few cards remain
+# The supplier refused the request outright, so the card was never charged and can be reused.
+CARD_UNTOUCHED_STATUSES = (401, 402, 403, 429)
 
 NOT_CHARGED = " You have **not** been charged."
 GENERIC_UNAVAILABLE = ("This item is temporarily unavailable. Please let staff know so we can fix it." + NOT_CHARGED)
@@ -101,8 +107,9 @@ class Session:
 
 
 class WoolixShop:
-    def __init__(self, shop: "Shop", client: WoolixClient | None = None):
+    def __init__(self, shop: "Shop", client: WoolixClient | None = None, cards: CardPool | None = None):
         self.shop = shop
+        self.cards = cards or CardPool(shop.db, CARD_POOL_KEY)
         self.client = client or WoolixClient(
             WOOLIX_API_KEY, WOOLIX_API_BASE, WOOLIX_OWNER_ID,
             card={"number": WOOLIX_CARD_NUMBER, "month": WOOLIX_CARD_MONTH, "year": WOOLIX_CARD_YEAR,
@@ -117,9 +124,11 @@ class WoolixShop:
         return list(SERVICES)
 
     def service_ready(self, service_key: str) -> bool:
-        """Key set, and a payment card too for the services that need one."""
+        """Key set, and a payment card too (pool or fallback card) for the services that need one."""
         spec = SERVICES.get(service_key)
-        return bool(spec) and self.configured and (not spec.get("card") or getattr(self.client, "has_card", False))
+        if not spec or not self.configured:
+            return False
+        return not spec.get("card") or self.cards.available_count() > 0 or getattr(self.client, "has_card", False)
 
     # ═══════════════════════════════════════════════════════════════════
     # Customer screens
@@ -150,9 +159,9 @@ class WoolixShop:
         ok, why = self._available(service_key, offer)
         if not ok:
             if not self.service_ready(service_key):
-                what = "`WOOLIX_API_KEY` is" if not self.configured else "the `WOOLIX_CARD_*` variables are"
+                what = "`WOOLIX_API_KEY` is not set" if not self.configured else "the card pool is empty (`/cardpool add`)"
                 await self.shop.alert_owner(f"woolix-missing:{service_key}",
-                                            f"⚠️ **Shop:** a customer tried {spec['name']} but {what} not set.")
+                                            f"⚠️ **Shop:** a customer tried {spec['name']} but {what}.")
             return await interaction.response.send_message(why, ephemeral=True)
         await interaction.response.send_modal(ZipModal(Session(service_key, user_id=interaction.user.id)))
 
@@ -386,12 +395,35 @@ class WoolixShop:
             order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price)
             if order is None:
                 return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.", reconfirm=True)
+            card = None
+            if SERVICES[sess.service_key].get("card"):
+                card = self.cards.reserve(order["id"])   # one single-use card per order
+                if card is None and not getattr(self.client, "has_card", False):
+                    await self.shop.alert_owner("woolix-pool-empty", "\U0001f6a8 **Shop:** the card pool is empty, so "
+                                                f"{svc['name']} orders are being refunded. Upload more with `/cardpool add`.",
+                                                cooldown=900)
+                    return await self._fail_order(order, user, svc, WoolixError(403, "no payment card available"))
+                left = self.cards.available_count()
+                if card is not None and left <= LOW_POOL:
+                    await self.shop.alert_owner("woolix-pool-low", f"⚠️ **Shop:** only **{left}** card(s) left in the pool. "
+                                                "Upload more with `/cardpool add`.", cooldown=6 * 3600)
             try:
                 job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
-                                                       first_name=sess.first_name, last_name=sess.last_name)
+                                                       first_name=sess.first_name, last_name=sess.last_name, card=card)
             except WoolixError as exc:
+                if card is not None:
+                    # Rejected before it could touch the card: reuse it. Anything else (a 400 about the card, a
+                    # network error, a 5xx) is unclear, so the card is parked for the owner to inspect.
+                    if exc.status in CARD_UNTOUCHED_STATUSES:
+                        self.cards.release(card["id"])
+                    else:
+                        self.cards.mark(card["id"], cp.BURNED)
                 await self._api_problem(exc)
                 return await self._fail_order(order, user, svc, exc)
+            finally:
+                card = card and {"id": card["id"]}   # drop the card number from memory as soon as it's been sent
+            if card is not None:
+                self.cards.mark(card["id"], cp.USED)
             self.shop.db.set_order_tracking(order["id"], [job_id])
             meta = {"store": sess.store_label, "item": sess.item_name, "slot": sess.slot_label,
                     "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id}
@@ -471,6 +503,7 @@ class WoolixShop:
         error = str(snap.get("error") or ("The supplier didn't place this order." if snap.get("status") == "dry_run"
                                           else "The supplier couldn't place this order."))[:300]
         self._finish_failed(order_id, error)
+        self.cards.burn_for_order(order_id)   # the card may have been declined: don't reuse it blindly
         await self.shop.alert_owner(f"woolix-fail:{order_id}",
                                     f"⚠️ **Shop:** Woolix order #{order_id} ({svc['name'] if svc else order['service']}) for "
                                     f"<@{user_id}> failed: `{error}`. Refunded {fmt(order['total_cents'])}.", cooldown=0)
@@ -548,6 +581,11 @@ class WoolixShop:
 
     async def resume_pending(self) -> None:
         """On startup: pick up every Woolix order that was still running when the bot stopped."""
+        def has_job(order_id):
+            order = self.shop.db.get_order(order_id) if order_id else None
+            return bool(order and order["track_ids"])
+        if self.cards.settle_stale_reservations(has_job):
+            logger.warning("Settled card reservations left over from a restart")
         for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
             if order["track_ids"]:
                 self.shop.spawn(self.resume_order(order["id"], order["service"]))
@@ -858,3 +896,98 @@ def setup(bot, shop: "Shop") -> None:
             logger.exception("woolixcheck failed")
             report = f"❌ {type(exc).__name__}: {exc}"
         await interaction.followup.send(f"**{service.name} dry run ({zip})**\n{report}"[:1900], ephemeral=True)
+
+
+def setup_cardpool(bot, shop: "Shop") -> None:
+    group = app_commands.Group(
+        name="cardpool", description="Admin: single-use cards for Panda Express and Burger King orders",
+        default_permissions=discord.Permissions(administrator=True),
+        allowed_installs=app_commands.AppInstallationType(guild=True, user=True),
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True))
+
+    def pool() -> CardPool:
+        return shop.woolix.cards
+
+    async def deny(interaction: discord.Interaction) -> bool:
+        if _shop_mod().is_admin(interaction.user.id):
+            return False
+        await interaction.response.send_message("Not authorized.", ephemeral=True)
+        return True
+
+    @group.command(name="add", description="Upload a file of cards: one per line as number,MM/YY,CVV,ZIP")
+    @app_commands.describe(file="A .txt file, one card per line: 5187123456789324,11/31,123,19104")
+    async def add(interaction: discord.Interaction, file: discord.Attachment):
+        if await deny(interaction):
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not pool().enabled:
+            return await interaction.followup.send(
+                "❌ Cards are stored encrypted, so `CARD_POOL_KEY` must be set first (and `cryptography` installed). "
+                "Generate a key with:\n`python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\"`\n"
+                "then add it as a Railway variable and redeploy. **Keep a backup of that key**: without it the stored "
+                "cards can't be read.", ephemeral=True)
+        if file.size > cp.MAX_FILE_BYTES:
+            return await interaction.followup.send(f"❌ That file is too big (max {cp.MAX_FILE_BYTES // 1000} KB).", ephemeral=True)
+        try:
+            text = (await file.read()).decode("utf-8-sig", errors="replace")
+        except discord.HTTPException:
+            return await interaction.followup.send("❌ Couldn't download that file. Try uploading it again.", ephemeral=True)
+        if len(text.splitlines()) > cp.MAX_LINES:
+            return await interaction.followup.send(f"❌ Too many lines (max {cp.MAX_LINES}). Split the file.", ephemeral=True)
+        cards, errors = cp.parse_cards(text)
+        try:
+            added, dupes = pool().add_many(cards)
+        except CardPoolError as exc:
+            return await interaction.followup.send(f"❌ {exc}", ephemeral=True)
+        lines = [f"✅ Added **{added}** card(s)."]
+        if dupes:
+            lines.append(f"↩️ Skipped **{dupes}** already in the pool (used or not).")
+        if errors:
+            lines.append(f"⚠️ Rejected **{len(errors)}** line(s):")
+            lines += [f"• line {n}: {why}" for n, why in errors[:10]]
+            if len(errors) > 10:
+                lines.append(f"…and {len(errors) - 10} more")
+        lines.append(f"\n**{pool().available_count()}** card(s) ready. Delete the file from your device: Discord keeps "
+                     "uploaded attachments, so don't leave it anywhere shared.")
+        await shop.log(f"\U0001f4b3 {interaction.user.mention} added {added} card(s) to the pool")
+        await interaction.followup.send("\n".join(lines)[:1900], ephemeral=True)
+
+    @group.command(name="status", description="How many cards are left (last 4 digits only)")
+    async def status(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        counts = pool().counts()
+        e = discord.Embed(title="\U0001f4b3 Card pool", color=_shop_mod().COLOR_SHOP)
+        e.description = (f"✅ available **{counts[cp.AVAILABLE]}** · ⏳ in use **{counts[cp.RESERVED]}** · "
+                         f"☑️ used **{counts[cp.USED]}** · \U0001f525 burned **{counts[cp.BURNED]}**")
+        if not pool().enabled:
+            e.description += "\n⚠️ `CARD_POOL_KEY` is not set, so the pool can't be used."
+        rows = pool().listing(25)
+        if rows:
+            icon = {cp.AVAILABLE: "✅", cp.RESERVED: "⏳", cp.USED: "☑️", cp.BURNED: "\U0001f525"}
+            e.add_field(name="Newest cards", value="\n".join(
+                f"{icon.get(r['status'], '•')} …{r['last4']} · {r['expiry']}" + (f" · order #{r['order_id']}" if r["order_id"] else "")
+                for r in rows)[:1024], inline=False)
+        e.set_footer(text="Burned = the job failed or the outcome was unclear. Check it, then /cardpool restore.")
+        await interaction.response.send_message(embed=e, ephemeral=True)
+
+    @group.command(name="restore", description="Put a burned card (by its last 4 digits) back in the pool")
+    @app_commands.describe(last4="Last 4 digits of the card")
+    async def restore(interaction: discord.Interaction, last4: str):
+        if await deny(interaction):
+            return
+        last4 = last4.strip()[-4:]
+        n = pool().restore(last4) if last4.isdigit() and len(last4) == 4 else 0
+        await interaction.response.send_message(
+            f"✅ Restored {n} card(s) ending {last4}." if n else f"No burned card ends in `{last4}`.", ephemeral=True)
+
+    @group.command(name="clear", description="Delete every unused card from the pool")
+    async def clear(interaction: discord.Interaction):
+        if await deny(interaction):
+            return
+        n = pool().clear_available()
+        await shop.log(f"\U0001f5d1️ {interaction.user.mention} cleared {n} unused card(s) from the pool")
+        await interaction.response.send_message(f"\U0001f5d1️ Deleted {n} unused card(s). Used and burned cards are kept for your records.",
+                                                ephemeral=True)
+
+    bot.tree.add_command(group)

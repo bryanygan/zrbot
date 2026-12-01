@@ -7,6 +7,8 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from commands.woolix_shop import STUCK_AFTER_SECONDS, Session, WoolixShop
+from utils import card_pool as cp
+from utils.card_pool import CardPool, make_key, parse_cards
 from utils import shop_db as sdb
 from utils.shop_db import ShopDB
 from utils.woolix_client import (
@@ -133,11 +135,14 @@ class FakeWoolix:
 
     def __init__(self):
         self.placed = []
+        self.cards_sent = []
+        self.has_card = False
         self.place_error = None
         self.snap = {"status": "confirmed", "receipt": {"pickup_number": "947279", "ready_at": "10:56 AM", "total": "$0.00",
                                                        "credit_remaining": 18}}
 
-    async def place_order(self, service, sel, *, submit, first_name="", last_name=""):
+    async def place_order(self, service, sel, *, submit, first_name="", last_name="", card=None):
+        self.cards_sent.append(card)
         if self.place_error:
             raise self.place_error
         self.placed.append((service, sel, submit))
@@ -373,6 +378,11 @@ class TestDryRun(WoolixFlowCase):
         self.assertEqual((await flow.dry_run("boj", "abc")), "❌ ZIP must be 5 digits.")
 
 
+POOL_FILE = "\n".join([
+    "5187123456789324,11/31,123,19104",
+    "5443123456789560,11/31,123,19104",
+    "5187123456789999,12/2031,4567,07026",
+])
 CARD = {"number": "4111111111111111", "month": "07", "year": "31", "cvv": "123", "zip": "92126"}
 
 
@@ -436,7 +446,10 @@ class TestCardServices(unittest.TestCase):
 class TestCardFlows(WoolixFlowCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.fake.has_card = True
+        self.key = make_key()
+        self.pool = CardPool(self.db, self.key)
+        self.shop.woolix = WoolixShop(self.shop, client=self.fake, cards=self.pool)
+        self.pool.add_many(parse_cards(POOL_FILE)[0])
 
         def enable(st):
             st["services"]["bk"]["enabled"] = True
@@ -471,7 +484,7 @@ class TestCardFlows(WoolixFlowCase):
         self.assertEqual(out.order["items"][0]["extra"], "Veggie Spring Roll")
 
     async def test_hidden_and_blocked_without_a_card(self):
-        self.fake.has_card = False
+        self.pool.clear_available()
         keys = [k for k, _ in self.shop.enabled_services(self.shop.settings())]
         self.assertNotIn("bk", keys)
         self.assertNotIn("panda", keys)
@@ -507,6 +520,164 @@ class TestCardFlows(WoolixFlowCase):
         self.assertFalse(client.place_order.await_args.kwargs["submit"])
 
 
+class TestParseCards(unittest.TestCase):
+    def test_the_documented_format(self):
+        cards, errors = parse_cards("5187123456789324,11/31,123,19104\n5443123456789560,11/31,123,19104\n")
+        self.assertEqual(errors, [])
+        self.assertEqual(cards[0], {"number": "5187123456789324", "month": "11", "year": "31", "cvv": "123", "zip": "19104"})
+        self.assertEqual(len(cards), 2)
+
+    def test_formats_and_blank_lines_are_tolerated(self):
+        cards, errors = parse_cards("\ufeff# my cards\n\n5187 1234 5678 9324 , 1/2031 , 4567 , 19104\r\n")
+        self.assertEqual(errors, [])
+        card = cards[0]
+        self.assertEqual((card["number"], card["month"], card["year"], card["cvv"]), ("5187123456789324", "01", "31", "4567"))
+
+    def test_bad_lines_are_reported_without_leaking_card_data(self):
+        text = "\n".join(["5187123456789324,13/31,123,19104", "5187123456789324,11/31,12,19104", "5187123456789324,11/31,123,1910",
+                          "51871234,11/31,123,19104", "5187123456789324,11/31,123", "5187123456789324,11/20,123,19104",
+                          "5187123456789324,11/31,123,19104", "5187123456789324,11/31,123,19104"])
+        cards, errors = parse_cards(text)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual([n for n, _ in errors], [1, 2, 3, 4, 5, 6, 8])
+        self.assertIn("duplicate", errors[-1][1])
+        self.assertIn("expired", errors[5][1])
+        self.assertFalse(any("5187" in why or "123" in why for _, why in errors))
+
+
+class TestCardPool(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = ShopDB(os.path.join(self.tmp, "shop.db"))
+        self.pool = CardPool(self.db, make_key())
+        self.pool.add_many(parse_cards(POOL_FILE)[0])
+
+    def tearDown(self):
+        self.db._conn.close()
+
+    def test_encrypted_at_rest(self):
+        raw = "\n".join(str(tuple(r)) for r in self.db._query("SELECT * FROM card_pool"))
+        for secret in ("5187123456789324", "5443123456789560", "4567"):
+            self.assertNotIn(secret, raw)
+        with open(os.path.join(self.tmp, "shop.db"), "rb") as f:
+            self.assertNotIn(b"5187123456789324", f.read())
+
+    def test_one_card_per_reservation_in_upload_order(self):
+        first, second = self.pool.reserve(1), self.pool.reserve(2)
+        self.assertEqual((first["number"], second["number"]), ("5187123456789324", "5443123456789560"))
+        self.assertEqual(self.pool.available_count(), 1)
+        self.pool.reserve(3)
+        self.assertIsNone(self.pool.reserve(4))
+
+    def test_duplicates_across_uploads_are_skipped_even_when_used(self):
+        card = self.pool.reserve(1)
+        self.pool.mark(card["id"], cp.USED)
+        self.assertEqual(self.pool.add_many(parse_cards(POOL_FILE)[0]), (0, 3))
+
+    def test_release_burn_restore_and_clear(self):
+        card = self.pool.reserve(1)
+        self.pool.release(card["id"])
+        self.assertEqual(self.pool.counts()[cp.AVAILABLE], 3)
+        card = self.pool.reserve(2)
+        self.pool.mark(card["id"], cp.BURNED)
+        self.assertEqual(self.pool.counts()[cp.BURNED], 1)
+        self.assertEqual(self.pool.restore("9324"), 1)
+        self.assertEqual(self.pool.restore("9324"), 0)
+        self.assertEqual(self.pool.clear_available(), 3)
+
+    def test_settle_stale_reservations(self):
+        self.pool.reserve(10)
+        self.pool.reserve(11)
+        self.assertEqual(self.pool.settle_stale_reservations(lambda oid: oid == 10), 2)
+        counts = self.pool.counts()
+        self.assertEqual((counts[cp.USED], counts[cp.BURNED], counts[cp.RESERVED]), (1, 1, 0))
+
+    def test_wrong_key_cannot_read_and_disabled_pool_refuses(self):
+        other = CardPool(self.db, make_key())
+        self.assertIsNone(other.reserve(1))                       # unreadable cards are parked, not served
+        self.assertEqual(self.pool.counts()[cp.BURNED], 3)
+        self.assertFalse(CardPool(self.db, "").enabled)
+        self.assertFalse(CardPool(self.db, "not-a-key").enabled)
+        with self.assertRaises(cp.CardPoolError):
+            CardPool(self.db, "").add_many([{"number": "1"}])
+
+    def test_listing_is_masked(self):
+        text = repr(self.pool.listing()) + repr(self.pool)
+        self.assertNotIn("5187123456789324", text)
+        self.assertIn("9324", text)
+
+
+class TestPooledOrders(TestCardFlows):
+    def bk_sess(self, **kw):
+        base = dict(service_key="bk", user_id=42, zip="07601", store="524", store_label="Hackensack",
+                    item_id="wj", item_name="Whopper Jr.")
+        return Session(**{**base, **kw})
+
+    async def test_each_order_uses_the_next_card_and_marks_it_used(self):
+        self.db.adjust_balance(42, 2000, "topup")
+        await self.shop.woolix.place(self.user, self.bk_sess())
+        await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertEqual([c["number"] for c in self.fake.cards_sent], ["5187123456789324", "5443123456789560"])
+        counts = self.pool.counts()
+        self.assertEqual((counts[cp.USED], counts[cp.AVAILABLE]), (2, 1))
+
+    async def test_free_services_never_touch_the_pool(self):
+        self.db.adjust_balance(42, 500, "topup")
+        await self.place()
+        self.assertEqual(self.fake.cards_sent, [None])
+        self.assertEqual(self.pool.available_count(), 3)
+
+    async def test_supplier_rejection_releases_the_card(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.place_error = WoolixError(429, "slow down")
+        out = await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertFalse(out.ok)
+        self.assertEqual(self.pool.counts()[cp.AVAILABLE], 3)
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_unclear_outcomes_burn_the_card(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        for error in (WoolixError(0, "network error"), WoolixError(400, "bad card"), WoolixError(500, "boom")):
+            self.fake.place_error = error
+            await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertEqual(self.pool.counts()[cp.BURNED], 3)
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_failed_job_burns_the_card_but_success_keeps_it_used(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.snap = {"status": "failed", "error": "card declined"}
+        await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertEqual(self.pool.counts()[cp.BURNED], 1)
+        self.fake.snap = {"status": "confirmed", "receipt": {"order_id": "1"}}
+        await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertEqual(self.pool.counts()[cp.USED], 1)
+
+    async def test_empty_pool_refunds_alerts_and_falls_back_to_the_env_card(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.pool.clear_available()
+        out = await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.fake.has_card = True                       # a WOOLIX_CARD_* card is configured
+        out = await self.shop.woolix.place(self.user, self.bk_sess())
+        self.assertTrue(out.ok, out.message)
+        self.assertIsNone(self.fake.cards_sent[-1])     # the client supplies its own card
+
+    async def test_low_pool_warns_the_owner(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        await self.shop.woolix.place(self.user, self.bk_sess())
+        keys = [c.args[0] for c in self.shop.alert_owner.await_args_list]
+        self.assertIn("woolix-pool-low", keys)
+
+    async def test_card_number_never_lands_in_orders_or_logs(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.woolix.place(self.user, self.bk_sess())
+        dump = repr(out.order) + repr(self.db.get_order(out.order["id"])) + repr(self.db.kv_get("woolix_meta:%d" % out.order["id"]))
+        calls = self.shop.log.await_args_list + self.shop.alert_owner.await_args_list
+        dump += " ".join(repr(c.args) + repr(c.kwargs) for c in calls)
+        self.assertNotIn("5187123456789324", dump)
+
+
 class TestRegistration(unittest.TestCase):
     def test_commands_serialize(self):
         os.environ.setdefault("DATA_PATH", tempfile.mkdtemp())
@@ -516,6 +687,7 @@ class TestRegistration(unittest.TestCase):
             cmd.to_dict(bot.bot.tree)
             names.add(cmd.name)
         self.assertIn("woolixcheck", names)
+        self.assertIn("cardpool", names)
 
 
 class TestViews(WoolixFlowCase):

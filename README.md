@@ -115,7 +115,13 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
 - Orders that outlive the bot (restart, slow job) are resumed on startup and still delivered.
 - `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
-- **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Set `WOOLIX_CARD_NUMBER`, `WOOLIX_CARD_MONTH`, `WOOLIX_CARD_YEAR`, `WOOLIX_CARD_CVV` and `WOOLIX_CARD_ZIP` as Railway variables, preferably for a dedicated virtual card with a spend limit. Customers never enter card details, and the two services stay hidden until the card is set. The card is only sent with real orders (never dry runs) and never logged.
+- **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Customers never enter card details; you supply a **pool of single-use cards** and each order takes the next one.
+  - Set `CARD_POOL_KEY` in Railway (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and keep a backup: cards are stored encrypted and unreadable without it).
+  - `/cardpool add file:<cards.txt>` (admins) uploads cards, one per line as `number,MM/YY,CVV,ZIP`, e.g. `5187123456789324,11/31,123,19104`. Bad, expired and duplicate lines are reported by line number without echoing card data. Cards are skipped if already in the pool, even if used.
+  - `/cardpool status` shows counts and the last 4 digits only. `/cardpool restore <last4>` puts a burned card back. `/cardpool clear` deletes unused cards.
+  - A card is **used** once Woolix accepts the order, **released** if Woolix rejects the request outright (bad key, no credits, rate limit), and **burned** if the job later fails or the outcome is unclear (it may have been declined; check it, then restore it). You're warned when 3 or fewer remain; with none left the services hide and orders are refunded.
+  - Fallback: if the pool is empty, a single card in `WOOLIX_CARD_NUMBER`/`_MONTH`/`_YEAR`/`_CVV`/`_ZIP` is used for every order. Prefer a virtual card with a spend limit.
+  - The card is only sent with real orders (never dry runs), never logged, and the full number is only decrypted at the moment an order is placed. Discord keeps uploaded attachments, so delete the file from your device afterwards.
   - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
   - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
 - Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
@@ -221,6 +227,7 @@ zrbot/
 ├── utils/
 │   ├── address_parser.py     # Address parsing and USPS validation
 │   ├── otp_client.py         # oh-my-otp API client
+│   ├── card_pool.py          # Encrypted single-use card pool for Panda / Burger King
 │   ├── payment_verifier.py   # Gmail IMAP payment email matching
 │   ├── shop_db.py            # SQLite wallets, ledger, payments, orders, settings
 │   ├── shop_utils.py         # Money formatting, card fees, payment links

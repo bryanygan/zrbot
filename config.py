@@ -64,9 +64,13 @@ STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')
 WOOLIX_API_BASE = os.getenv('WOOLIX_API_BASE', 'https://woolix.net')
 WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
-# Panda Express and Burger King need a payment card on every real order. Use a dedicated
-# virtual card with a spend limit (e.g. Privacy.com), set as Railway variables only. Never
-# commit these. Customers never enter card details; the services stay hidden without them.
+# Panda Express and Burger King need a payment card on every real order. Customers never
+# enter card details. Preferred: upload a pool of single-use cards with /cardpool add
+# (needs CARD_POOL_KEY, a Fernet key that encrypts them at rest; generate one with
+# python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
+# Fallback: one card for every order via WOOLIX_CARD_*. Set these as Railway variables only
+# and never commit them. The services stay hidden when neither is available.
+CARD_POOL_KEY = os.getenv('CARD_POOL_KEY', '')
 WOOLIX_CARD_NUMBER = os.getenv('WOOLIX_CARD_NUMBER', '')
 WOOLIX_CARD_MONTH = os.getenv('WOOLIX_CARD_MONTH', '')
 WOOLIX_CARD_YEAR = os.getenv('WOOLIX_CARD_YEAR', '')

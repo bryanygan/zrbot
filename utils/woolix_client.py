@@ -308,14 +308,18 @@ class WoolixClient:
 
     # ── orders ──────────────────────────────────────────────────────────
 
-    async def place_order(self, service: str, sel: dict, *, submit: bool,
-                          first_name: str = "", last_name: str = "") -> str:
-        """Queue an order and return its job_id. Never retried (see module docstring)."""
+    async def place_order(self, service: str, sel: dict, *, submit: bool, first_name: str = "",
+                          last_name: str = "", card: dict | None = None) -> str:
+        """Queue an order and return its job_id. Never retried (see module docstring).
+
+        ``card`` (a single-use card from the pool) wins over the fallback card the client was built with.
+        """
         spec = service_spec(service)
-        if submit and spec.get("card") and not self._card:
-            raise WoolixError(0, "no payment card configured for this service")
+        card = card or self._card
+        if submit and spec.get("card") and not card:
+            raise WoolixError(400, "no payment card available for this service")
         body = build_order_body(service, sel, submit=submit, owner_id=self.owner_id,
-                                first_name=first_name, last_name=last_name, card=self._card)
+                                first_name=first_name, last_name=last_name, card=card)
         data = await self._request("POST", f"{spec['prefix']}/orders", body=body, retries=0)
         job_id = data.get("job_id")
         if not job_id:
