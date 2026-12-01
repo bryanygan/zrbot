@@ -1,0 +1,337 @@
+"""Client for the Woolix Order API (https://woolixdoc.com, served from https://woolix.net).
+
+Only the free "welcome reward" services are wrapped here: Taco, Dutch Bros,
+Insomnia Cookies, Bojangles and Ellianos. Each one has the same lifecycle:
+
+    find stores -> pick an item (and a pickup time) -> POST order (202 + job_id)
+    -> poll the job until it is ``confirmed`` / ``dry_run`` / ``failed``
+
+``submit: false`` is a free dry run; ``submit: true`` places a real order and
+spends Woolix credits. A real order is **never** retried automatically, because
+the API has no idempotency key and a retry could place (and bill) it twice.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from typing import Awaitable, Callable
+
+import aiohttp
+
+logger = logging.getLogger("zrbot.woolix")
+
+DEFAULT_BASE_URL = "https://woolix.net"
+
+FINAL_STATUSES = ("confirmed", "dry_run", "failed")
+
+# kind -> how the service's endpoints differ.
+#   taco   : zip -> store -> one of three fixed items, no pickup time
+#   dbros  : zip -> store -> drink category -> drink, no pickup time
+#   simple : zip -> store -> /options?store -> /slots?zip pickup time
+SERVICES: dict[str, dict] = {
+    "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco", "emoji": "\U0001f32e",
+             "description": "A free welcome-reward taco, ready for pickup."},
+    "dbros": {"prefix": "/dbros/api/v1", "kind": "dbros", "name": "Dutch Bros", "emoji": "☕",
+              "description": "A free welcome Medium drink, ready for pickup.",
+              "price_cents": 110},  # failed real attempts cost 1 credit here (0 elsewhere)
+    "insomnia": {"prefix": "/insomnia/api/v1", "kind": "simple", "name": "Insomnia Cookies", "emoji": "\U0001f36a",
+                 "description": "A free Classic Cookie, ready for pickup."},
+    "boj": {"prefix": "/boj/api/v1", "kind": "simple", "name": "Bojangles", "emoji": "\U0001f357",
+            "description": "A free Bo's Chicken Sandwich, ready for pickup."},
+    "ellianos": {"prefix": "/ellianos/api/v1", "kind": "simple", "name": "Ellianos", "emoji": "\U0001f964",
+                 "description": "A free welcome drink (up to $8), ready for pickup."},
+}
+
+# $185 / 800 credits = $0.23125 per credit, so a 2-credit order costs 46 cents.
+CREDIT_COST_CENTS_PER_ORDER = 46
+DEFAULT_PRICE_CENTS = 100
+
+# Taco welcome-reward items (fixed by the API docs; not every store carries all of them).
+TACO_ITEMS = [
+    {"id": "22167", "name": "Beefy 5-Layer Burrito"},
+    {"id": "22110", "name": "Seasoned Beef Soft Taco"},
+    {"id": "23471", "name": "Cantina Chicken Crispy Taco"},
+]
+
+ZIP_RE = re.compile(r"^\d{5}$")
+
+
+class WoolixError(Exception):
+    """An error response (or network failure) from the Woolix API."""
+
+    def __init__(self, status: int, message: str, code: str | None = None, payload: dict | None = None):
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = status
+        self.message = message
+        self.code = code
+        self.payload = payload or {}
+
+    @property
+    def is_network(self) -> bool:
+        return self.status == 0
+
+    @property
+    def is_auth(self) -> bool:
+        return self.status in (401, 403)
+
+    @property
+    def is_low_credits(self) -> bool:
+        return self.status == 402
+
+    @property
+    def is_rate_limited(self) -> bool:
+        return self.status == 429
+
+
+def service_spec(service: str) -> dict:
+    try:
+        return SERVICES[service]
+    except KeyError:
+        raise WoolixError(0, f"unknown Woolix service {service!r}") from None
+
+
+def _as_list(data: dict, key: str) -> list:
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, list) else []
+
+
+def _miles(row: dict) -> str:
+    miles = row.get("miles")
+    return f"{miles:g} mi" if isinstance(miles, (int, float)) else ""
+
+
+def normalize_stores(service: str, data: dict) -> list[dict]:
+    """-> [{"id", "label", "detail", "vendor_id"?}] nearest first."""
+    kind = service_spec(service)["kind"]
+    out = []
+    for row in _as_list(data, "stores"):
+        if not isinstance(row, dict):
+            continue
+        if kind == "taco":
+            sid = row.get("store_number")
+            label = row.get("address") or f"Store {sid}"
+            detail = _miles(row)
+        elif kind == "dbros":
+            if row.get("can_pickup") is False:   # drive-thru-only stores need vehicle fields
+                continue
+            sid = row.get("vendor_id")
+            label = row.get("name") or f"Store {sid}"
+            detail = " · ".join(x for x in (_miles(row), ", ".join(x for x in (row.get("city"), row.get("state")) if x)) if x)
+        else:
+            sid = row.get("id")
+            label = row.get("name") or f"Store {sid}"
+            detail = " · ".join(x for x in (_miles(row), row.get("address") or "") if x)
+        if sid in (None, ""):
+            continue
+        entry = {"id": str(sid), "label": str(label), "detail": detail}
+        out.append(entry)
+    return out
+
+
+def normalize_options(data: dict) -> list[dict]:
+    return [{"id": str(r["id"]), "name": str(r.get("name") or r["id"])}
+            for r in _as_list(data, "options") if isinstance(r, dict) and r.get("id") not in (None, "")]
+
+
+def normalize_slots(data: dict) -> list[dict]:
+    return [{"at": str(r["at"]), "label": str(r.get("label") or r["at"])}
+            for r in _as_list(data, "slots") if isinstance(r, dict) and r.get("at")]
+
+
+def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "",
+                     first_name: str = "", last_name: str = "") -> dict:
+    """Request body for POST {prefix}/orders from a customer's selections."""
+    kind = service_spec(service)["kind"]
+    if kind == "taco":
+        body = {"zip": sel["zip"], "store": sel["store"], "occasion": "pick up", "sku": sel["item_id"]}
+    elif kind == "dbros":
+        body = {"vendor_id": str(sel["store"]), "product_id": int(sel["product_id"]), "name": sel["item_name"]}
+        if sel.get("option_id"):
+            body["option_id"] = sel["option_id"]
+    else:
+        body = {"zip": sel["zip"], "store": sel["store"], "flavor": sel["item_id"]}
+        if sel.get("slot_at"):
+            body["pickup_time"] = sel["slot_at"]
+    body["submit"] = bool(submit)
+    if first_name and last_name:  # the API wants both or neither
+        body["first_name"] = first_name
+        body["last_name"] = last_name
+    if owner_id:
+        body["owner_id"] = str(owner_id)
+    return body
+
+
+class WoolixClient:
+    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, owner_id: str = "", timeout: float = 30.0):
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.owner_id = str(owner_id or "")
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._session: aiohttp.ClientSession | None = None
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=self._timeout)
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    async def _request(self, method: str, path: str, *, params: dict | None = None,
+                       body: dict | None = None, retries: int = 0) -> dict:
+        if not self.api_key:
+            raise WoolixError(0, "WOOLIX_API_KEY is not configured")
+        headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
+        url = f"{self.base_url}{path}"
+        attempt = 0
+        while True:
+            try:
+                session = await self._get_session()
+                async with session.request(method, url, params=params, json=body, headers=headers) as resp:
+                    try:
+                        payload = await resp.json(content_type=None)
+                    except Exception:
+                        payload = {"error": (await resp.text())[:300]}
+                    if resp.status >= 400:
+                        err = payload if isinstance(payload, dict) else {}
+                        raise WoolixError(resp.status, str(err.get("error") or err.get("message") or payload)[:300],
+                                          err.get("code"), err)
+                    return payload if isinstance(payload, dict) else {"data": payload}
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt >= retries:
+                    raise WoolixError(0, f"network error: {exc.__class__.__name__}") from exc
+                attempt += 1
+                await asyncio.sleep(1.5 * attempt)
+
+    # ── lookups (safe to retry) ─────────────────────────────────────────
+
+    async def stores(self, service: str, zip_code: str) -> list[dict]:
+        spec = service_spec(service)
+        data = await self._request("GET", f"{spec['prefix']}/stores", params={"zip": zip_code}, retries=1)
+        return normalize_stores(service, data)
+
+    async def categories(self, vendor_id: str) -> list[dict]:
+        """Dutch Bros only: reward-eligible drink categories for a store."""
+        data = await self._request("GET", f"{SERVICES['dbros']['prefix']}/categories",
+                                   params={"vendor_id": vendor_id}, retries=1)
+        return [{"id": str(r["id"]), "name": str(r.get("name") or r["id"]), "count": int(r.get("count") or 0)}
+                for r in _as_list(data, "categories") if isinstance(r, dict) and r.get("id") not in (None, "")]
+
+    async def products(self, vendor_id: str, category_id: str) -> list[dict]:
+        """Dutch Bros only: reward-size drinks in a category."""
+        data = await self._request("GET", f"{SERVICES['dbros']['prefix']}/products",
+                                   params={"vendor_id": vendor_id, "category_id": category_id}, retries=1)
+        return [{"id": str(r["id"]), "name": str(r.get("name") or r["id"]), "option_id": r.get("option_id") or ""}
+                for r in _as_list(data, "products") if isinstance(r, dict) and r.get("id") not in (None, "")]
+
+    async def options(self, service: str, store: str) -> list[dict]:
+        spec = service_spec(service)
+        if spec["kind"] != "simple":
+            raise WoolixError(0, f"{service} has no /options endpoint")
+        data = await self._request("GET", f"{spec['prefix']}/options", params={"store": store}, retries=1)
+        return normalize_options(data)
+
+    async def slots(self, service: str, zip_code: str) -> list[dict]:
+        spec = service_spec(service)
+        if spec["kind"] != "simple":
+            raise WoolixError(0, f"{service} has no /slots endpoint")
+        data = await self._request("GET", f"{spec['prefix']}/slots", params={"zip": zip_code}, retries=1)
+        return normalize_slots(data)
+
+    # ── orders ──────────────────────────────────────────────────────────
+
+    async def place_order(self, service: str, sel: dict, *, submit: bool,
+                          first_name: str = "", last_name: str = "") -> str:
+        """Queue an order and return its job_id. Never retried (see module docstring)."""
+        spec = service_spec(service)
+        body = build_order_body(service, sel, submit=submit, owner_id=self.owner_id,
+                                first_name=first_name, last_name=last_name)
+        data = await self._request("POST", f"{spec['prefix']}/orders", body=body, retries=0)
+        job_id = data.get("job_id")
+        if not job_id:
+            raise WoolixError(0, f"no job_id in response: {str(data)[:200]}", payload=data)
+        return str(job_id)
+
+    async def get_order(self, service: str, job_id: str) -> dict:
+        spec = service_spec(service)
+        return await self._request("GET", f"{spec['prefix']}/orders/{job_id}", retries=2)
+
+    async def wait_for_order(self, service: str, job_id: str, *, timeout: float = 240.0, interval: float = 4.0,
+                             on_step: Callable[[str], Awaitable[None]] | None = None) -> dict:
+        """Poll until the job is final or ``timeout`` passes. Transient errors are tolerated.
+
+        Returns the last snapshot; check ``snap["status"] in FINAL_STATUSES``. If the job
+        id is unknown (404) the error is raised: the order doesn't exist.
+        """
+        deadline = time.monotonic() + timeout
+        snap: dict = {"job_id": job_id, "status": "queued"}
+        last_step = None
+        while True:
+            try:
+                snap = await self.get_order(service, job_id)
+            except WoolixError as exc:
+                if exc.status == 404:
+                    raise
+                logger.warning("Woolix poll failed for %s/%s: %s", service, job_id, exc)
+            if snap.get("status") in FINAL_STATUSES:
+                return snap
+            step = snap.get("step")
+            if on_step and step and step != last_step:
+                last_step = step
+                try:
+                    await on_step(str(step))
+                except Exception:
+                    logger.debug("on_step callback failed", exc_info=True)
+            if time.monotonic() + interval > deadline:
+                return snap
+            await asyncio.sleep(interval)
+
+
+# ── receipts ────────────────────────────────────────────────────────────
+
+_RECEIPT_LABELS = [
+    ("pickup_number", "Pickup number"), ("order_id", "Order ID"), ("name", "Name"), ("customer_name", "Name"),
+    ("ready_at", "Ready"), ("ready_time", "Ready"), ("store_number", "Store"), ("vendor_name", "Store"),
+    ("address", "Address"), ("items", "Items"), ("total", "Total"), ("reward_label", "Reward"),
+]
+# Internal billing fields that customers don't need to see.
+_RECEIPT_HIDDEN = {"credit_remaining", "credit_used", "vendor_id", "occasion"}
+
+
+def receipt_fields(receipt: dict) -> list[tuple[str, str]]:
+    """Friendly (label, value) pairs for a receipt, tolerant of unknown shapes (some services don't document theirs)."""
+    if not isinstance(receipt, dict):
+        return []
+    fields: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    used: set[str] = set()
+
+    def add(label: str, value) -> None:
+        if value in (None, "", [], {}):
+            return
+        if isinstance(value, (list, tuple)):
+            value = "\n".join(str(v) for v in value)
+        elif isinstance(value, dict):
+            value = ", ".join(f"{k}: {v}" for k, v in value.items())
+        fields.append((label, str(value)))
+
+    for key, label in _RECEIPT_LABELS:
+        if key not in receipt:
+            continue
+        used.add(key)
+        if label not in seen_labels:
+            seen_labels.add(label)
+            add(label, receipt[key])
+    for key, value in receipt.items():
+        if key in used or key in _RECEIPT_HIDDEN:
+            continue
+        add(key.replace("_", " ").capitalize(), value)
+    return fields

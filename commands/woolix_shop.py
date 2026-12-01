@@ -1,0 +1,780 @@
+"""Woolix free-food services inside the shop (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos).
+
+Customer flow (all ephemeral, edited in place)::
+
+    pick the service -> ZIP code -> store -> item -> pickup time -> confirm
+    -> wallet is charged -> order placed -> receipt DMed (or wallet refunded)
+
+Safety rules
+------------
+* The wallet is charged *before* the order is placed and refunded on any failure.
+* A real order is never retried: the Woolix API has no idempotency key, so a
+  retry after an ambiguous network error could place (and bill) it twice.
+* The Woolix job id is saved on the order the moment it exists, so an order
+  that outlives the bot (restart, slow job) is resumed and still delivered.
+* ``finish`` only acts on orders that are still ``processing``, so the
+  interactive path and the resume path can never refund or deliver twice.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import discord
+from discord import app_commands
+
+from config import WOOLIX_API_BASE, WOOLIX_API_KEY, WOOLIX_OWNER_ID
+from utils import shop_db as sdb
+from utils.shop_utils import fmt
+from utils.woolix_client import (
+    FINAL_STATUSES, SERVICES, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError, receipt_fields,
+)
+
+if TYPE_CHECKING:
+    from commands.shop import Shop
+
+logger = logging.getLogger("zrbot.shop.woolix")
+
+OFFER_KEY = "1"                 # every Woolix service has exactly one offer
+LIVE_WAIT_SECONDS = 240         # how long the customer's screen waits before "we'll DM you"
+RESUME_WAIT_SECONDS = 1200      # how long the background resume keeps polling
+STUCK_AFTER_SECONDS = 300       # a processing order with no job id this old is considered lost
+
+NOT_CHARGED = " You have **not** been charged."
+GENERIC_UNAVAILABLE = ("This item is temporarily unavailable. Please let staff know so we can fix it." + NOT_CHARGED)
+
+
+def _shop_mod():
+    from commands import shop as shop_mod
+    return shop_mod
+
+
+def is_woolix(svc: dict | None) -> bool:
+    return bool(svc) and svc.get("provider") == "woolix"
+
+
+def _opt(label: str, value: str, description: str | None = None) -> discord.SelectOption:
+    return discord.SelectOption(label=(label or "?")[:100], value=str(value)[:100],
+                                description=(description or None) and description[:100])
+
+
+@dataclass
+class Session:
+    """What the customer has picked so far. Lives in the views, not the database."""
+    service_key: str
+    user_id: int = 0
+    zip: str = ""
+    store: str = ""
+    store_label: str = ""
+    category_id: str = ""
+    item_id: str = ""
+    item_name: str = ""
+    option_id: str = ""
+    slot_at: str = ""
+    slot_label: str = ""
+    first_name: str = ""
+    last_name: str = ""
+    stores: list = field(default_factory=list)
+
+    def selection(self) -> dict:
+        return {"zip": self.zip, "store": self.store, "item_id": self.item_id, "item_name": self.item_name,
+                "product_id": self.item_id, "option_id": self.option_id, "slot_at": self.slot_at}
+
+    @property
+    def pickup_name(self) -> str:
+        return f"{self.first_name} {self.last_name}".strip()
+
+
+class WoolixShop:
+    def __init__(self, shop: "Shop", client: WoolixClient | None = None):
+        self.shop = shop
+        self.client = client or WoolixClient(WOOLIX_API_KEY, WOOLIX_API_BASE, WOOLIX_OWNER_ID)
+
+    @property
+    def configured(self) -> bool:
+        return self.client.configured
+
+    @property
+    def service_keys(self) -> list[str]:
+        return list(SERVICES)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Customer screens
+    # ═══════════════════════════════════════════════════════════════════
+
+    def _service(self, service_key: str) -> tuple[dict | None, dict | None]:
+        s = self.shop.settings()
+        svc = s["services"].get(service_key)
+        off = svc["offers"].get(OFFER_KEY) if svc else None
+        return svc, off
+
+    def _available(self, service_key: str) -> tuple[bool, str]:
+        s = self.shop.settings()
+        svc, off = self._service(service_key)
+        if not s["shop_open"]:
+            return False, "The shop is temporarily closed. Please try again later."
+        if not is_woolix(svc) or not svc.get("enabled") or not off or not off.get("enabled"):
+            return False, "That item isn't available right now."
+        if not self.configured:
+            return False, GENERIC_UNAVAILABLE
+        return True, ""
+
+    async def start(self, interaction: discord.Interaction, service_key: str) -> None:
+        """Called from the service picker: ask for a ZIP code."""
+        ok, why = self._available(service_key)
+        if not ok:
+            if not self.configured:
+                await self.shop.alert_owner("woolix-missing", "⚠️ **Shop:** a customer tried a Woolix item but "
+                                            "`WOOLIX_API_KEY` is not set.")
+            return await interaction.response.send_message(why, ephemeral=True)
+        await interaction.response.send_modal(ZipModal(Session(service_key, user_id=interaction.user.id)))
+
+    async def _edit(self, interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View | None) -> None:
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    def _header(self, sess: Session, title_suffix: str = "") -> discord.Embed:
+        svc, off = self._service(sess.service_key)
+        e = discord.Embed(title=f"{svc.get('emoji', '')} {svc['name']}{title_suffix}".strip(), color=_shop_mod().COLOR_SHOP)
+        bal = self.shop.db.get_balance(sess.user_id)
+        e.set_footer(text=f"Price {fmt(off['price_cents'])} · Wallet {fmt(bal)}")
+        return e
+
+    def _error_screen(self, text: str, sess: Session | None, *, retry_zip: bool = False) -> tuple[discord.Embed, discord.ui.View]:
+        e = discord.Embed(title="❌ Couldn't continue", description=text, color=_shop_mod().COLOR_ERR)
+        view = _shop_mod().ShopView()
+        if retry_zip and sess is not None:
+            view.add_item(ChangeZipButton(sess))
+        view.add_item(_shop_mod().NavButton("Shop", "shop", emoji="\U0001f6d2"))
+        return e, view
+
+    async def show_stores(self, interaction: discord.Interaction, sess: Session) -> None:
+        try:
+            stores = await self.client.stores(sess.service_key, sess.zip)
+        except WoolixError as exc:
+            logger.warning("Woolix stores failed (%s): %s", sess.service_key, exc)
+            if exc.status == 400:
+                text = f"**{sess.zip}** isn't a ZIP code we can search, or no store there is open for pickup."
+                return await self._edit(interaction, *self._error_screen(text, sess, retry_zip=True))
+            await self._api_problem(exc)
+            return await self._edit(interaction, *self._error_screen(
+                "Couldn't look up stores right now. Please try again in a minute.", sess, retry_zip=True))
+        sess.stores = stores
+        if not stores:
+            return await self._edit(interaction, *self._error_screen(
+                f"No open stores found near **{sess.zip}** right now.", sess, retry_zip=True))
+        e = self._header(sess)
+        e.description = f"Nearest open stores to **{sess.zip}**. Pick where you'll pick it up."
+        for st in stores[:10]:
+            e.add_field(name=st["label"][:256], value=st["detail"] or "​", inline=False)
+        view = _shop_mod().ShopView()
+        view.add_item(StorePicker(sess))
+        view.add_item(ChangeZipButton(sess))
+        view.add_item(_shop_mod().NavButton("Back", "shop", emoji="⬅️"))
+        await self._edit(interaction, e, view)
+
+    async def after_store(self, interaction: discord.Interaction, sess: Session) -> None:
+        kind = SERVICES[sess.service_key]["kind"]
+        try:
+            if kind == "taco":
+                items = [dict(i) for i in TACO_ITEMS]
+                return await self._show_items(interaction, sess, items, "Pick your free item. Not every store carries every item.")
+            if kind == "dbros":
+                cats = await self.client.categories(sess.store)
+                if not cats:
+                    return await self._edit(interaction, *self._error_screen(
+                        "That store has no reward-eligible drinks right now. Try another store.", sess, retry_zip=True))
+                return await self._show_categories(interaction, sess, cats)
+            items = await self.client.options(sess.service_key, sess.store)
+            if not items:
+                return await self._edit(interaction, *self._error_screen(
+                    "That store has nothing available right now. Try another store.", sess, retry_zip=True))
+            await self._show_items(interaction, sess, items, "Pick your free item.")
+        except WoolixError as exc:
+            logger.warning("Woolix menu failed (%s): %s", sess.service_key, exc)
+            await self._api_problem(exc)
+            await self._edit(interaction, *self._error_screen("Couldn't load that store's menu. Please try again.", sess,
+                                                              retry_zip=True))
+
+    async def _show_categories(self, interaction: discord.Interaction, sess: Session, cats: list[dict]) -> None:
+        e = self._header(sess)
+        e.description = f"**{sess.store_label}**\nPick a drink category."
+        view = _shop_mod().ShopView()
+        view.add_item(CategoryPicker(sess, cats))
+        view.add_item(BackToStoresButton(sess))
+        await self._edit(interaction, e, view)
+
+    async def show_products(self, interaction: discord.Interaction, sess: Session) -> None:
+        try:
+            products = await self.client.products(sess.store, sess.category_id)
+        except WoolixError as exc:
+            logger.warning("Woolix products failed: %s", exc)
+            await self._api_problem(exc)
+            return await self._edit(interaction, *self._error_screen("Couldn't load drinks. Please try again.", sess, retry_zip=True))
+        if not products:
+            return await self._edit(interaction, *self._error_screen("No reward-size drinks in that category.", sess,
+                                                                     retry_zip=True))
+        await self._show_items(interaction, sess, products, "Pick your free drink (Medium).")
+
+    async def _show_items(self, interaction: discord.Interaction, sess: Session, items: list[dict], blurb: str) -> None:
+        e = self._header(sess)
+        shown = items[:25]
+        e.description = f"**{sess.store_label}**\n{blurb}"
+        if len(items) > len(shown):
+            e.description += f"\n*Showing the first {len(shown)} of {len(items)}.*"
+        view = _shop_mod().ShopView()
+        view.add_item(ItemPicker(sess, shown))
+        view.add_item(BackToStoresButton(sess))
+        await self._edit(interaction, e, view)
+
+    async def after_item(self, interaction: discord.Interaction, sess: Session) -> None:
+        if SERVICES[sess.service_key]["kind"] != "simple":
+            return await self.show_confirm(interaction, sess)
+        try:
+            slots = await self.client.slots(sess.service_key, sess.zip)
+        except WoolixError as exc:
+            logger.warning("Woolix slots failed: %s", exc)
+            await self._api_problem(exc)
+            return await self._edit(interaction, *self._error_screen("Couldn't load pickup times. Please try again.", sess,
+                                                                     retry_zip=True))
+        if not slots:
+            return await self._edit(interaction, *self._error_screen(
+                "No pickup times are available right now. Please try again later.", sess))
+        e = self._header(sess)
+        e.description = f"**{sess.store_label}**\n{sess.item_name}\nWhen do you want to pick it up?"
+        view = _shop_mod().ShopView()
+        view.add_item(SlotPicker(sess, slots[:25]))
+        view.add_item(BackToStoresButton(sess))
+        await self._edit(interaction, e, view)
+
+    def confirm_screen(self, user_id: int, sess: Session, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
+        shop_mod = _shop_mod()
+        svc, off = self._service(sess.service_key)
+        price = off["price_cents"]
+        balance = self.shop.db.get_balance(user_id)
+        e = discord.Embed(title="\U0001f9fe Confirm your order", color=shop_mod.COLOR_SHOP)
+        if note:
+            e.description = note
+        e.add_field(name="Service", value=f"{svc.get('emoji', '')} {svc['name']}".strip(), inline=True)
+        e.add_field(name="Item", value=sess.item_name or "—", inline=True)
+        e.add_field(name="Store", value=sess.store_label or "—", inline=False)
+        if sess.slot_label:
+            e.add_field(name="Pickup time", value=sess.slot_label, inline=True)
+        e.add_field(name="Name on order", value=sess.pickup_name or "Random", inline=True)
+        e.add_field(name="Price", value=f"**{fmt(price)}**", inline=True)
+        e.add_field(name="Wallet", value=fmt(balance), inline=True)
+        view = shop_mod.ShopView()
+        if balance >= price:
+            e.add_field(name="After purchase", value=fmt(balance - price), inline=True)
+            view.add_item(ConfirmOrderButton(sess, price))
+        else:
+            e.color = shop_mod.COLOR_WARN
+            e.add_field(name="You need", value=f"**{fmt(price - balance)}** more", inline=True)
+            view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕", style=discord.ButtonStyle.primary))
+            e.set_footer(text="After topping up, open the shop again to place this order.")
+        view.add_item(PickupNameButton(sess))
+        view.add_item(BackToStoresButton(sess))
+        return e, view
+
+    async def show_confirm(self, interaction: discord.Interaction, sess: Session, note: str | None = None) -> None:
+        embed, view = self.confirm_screen(interaction.user.id, sess, note)
+        await self._edit(interaction, embed, view)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Placing the order
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def _api_problem(self, exc: WoolixError) -> None:
+        """Tell the owner about problems only they can fix (bad key, no credits)."""
+        if exc.is_auth:
+            await self.shop.alert_owner("woolix-auth", f"\U0001f6a8 **Shop:** Woolix rejected the API key (`{exc.message}`). "
+                                        "Check `WOOLIX_API_KEY`.", cooldown=3600)
+        elif exc.is_low_credits:
+            await self.shop.alert_owner("woolix-credits", "\U0001f6a8 **Shop:** Woolix says you are out of credits. "
+                                        "Top up your Woolix account; orders are being refunded.", cooldown=900)
+
+    async def confirm_order(self, interaction: discord.Interaction, sess: Session, expected_price: int) -> None:
+        await interaction.response.defer()
+        await interaction.edit_original_response(
+            embed=discord.Embed(title="⏳ Placing your order…", color=_shop_mod().COLOR_INFO), view=None)
+
+        async def progress(step: str) -> None:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title="⏳ Placing your order…", description=step[:200], color=_shop_mod().COLOR_INFO))
+
+        outcome = await self.place(interaction.user, sess, expected_price, on_step=progress)
+        await self._show_outcome(interaction, sess, outcome)
+
+    async def place(self, user, sess: Session, expected_price: int | None = None, *, on_step=None) -> "WoolixOutcome":
+        shop_mod = _shop_mod()
+        Outcome = WoolixOutcome
+        ok, why = self._available(sess.service_key)
+        if not ok:
+            return Outcome(False, "Unavailable", why if "charged" in why else why + NOT_CHARGED)
+        svc, off = self._service(sess.service_key)
+        price = off["price_cents"]
+        if expected_price is not None and price != expected_price:
+            return Outcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please review your order again."
+                           + NOT_CHARGED, reconfirm=True)
+        lock = self.shop.user_locks[user.id]
+        if lock.locked():
+            return Outcome(False, "Please wait", "You already have a purchase in progress.")
+        async with lock:
+            balance = self.shop.db.get_balance(user.id)
+            if balance < price:
+                return Outcome(False, "Not enough funds", f"This costs **{fmt(price)}** but your wallet has **{fmt(balance)}**.",
+                               reconfirm=True)
+            order = self.shop.db.create_order_and_charge(user.id, sess.service_key, OFFER_KEY, 1, price)
+            if order is None:
+                return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.", reconfirm=True)
+            try:
+                job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
+                                                       first_name=sess.first_name, last_name=sess.last_name)
+            except WoolixError as exc:
+                await self._api_problem(exc)
+                return await self._fail_order(order, user, svc, exc)
+            self.shop.db.set_order_tracking(order["id"], [job_id])
+            meta = {"store": sess.store_label, "item": sess.item_name, "slot": sess.slot_label,
+                    "zip": sess.zip, "job_id": job_id}
+            try:
+                snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=on_step)
+            except WoolixError as exc:   # 404: the job doesn't exist, so nothing was placed
+                return await self._fail_order(order, user, svc, exc)
+            if snap.get("status") not in FINAL_STATUSES:
+                self._remember_meta(order["id"], meta)
+                self.shop.spawn(self.resume_order(order["id"], sess.service_key))
+                await self.shop.log(f"⏳ Woolix order #{order['id']}: <@{user.id}> {svc['name']} still running, will resume in the background")
+                return Outcome(True, "⏳ Still working on it",
+                               "Your order is taking longer than usual. **Nothing more to do:** you'll get a DM with your "
+                               "receipt as soon as it's confirmed, or your wallet will be refunded if it fails.",
+                               order=self.shop.db.get_order(order["id"]), pending=True,
+                               balance_cents=self.shop.db.get_balance(user.id))
+            return await self.finish(order["id"], snap, meta=meta, user=user)
+
+    # Context for the receipt (store, item, slot), kept so a resumed order can still build it.
+    def _remember_meta(self, order_id: int, meta: dict) -> None:
+        self.shop.db.kv_set(f"woolix_meta:{order_id}", meta)
+
+    def _load_meta(self, order_id: int) -> dict:
+        return self.shop.db.kv_get(f"woolix_meta:{order_id}") or {}
+
+    async def _fail_order(self, order: dict, user, svc: dict, exc: WoolixError) -> "WoolixOutcome":
+        """Refund an order that never got placed (or was rejected)."""
+        ambiguous = exc.is_network
+        if ambiguous:
+            # The POST may have reached Woolix before the connection dropped. Refund, but tell the owner to check.
+            msg = "We couldn't confirm your order with the supplier."
+            await self.shop.alert_owner(
+                f"woolix-ambiguous:{order['id']}",
+                f"⚠️ **Shop:** Woolix order #{order['id']} ({svc['name']}) for {user} `{user.id}` hit a network error while "
+                "placing. It was refunded, but it **may** exist on Woolix. Check your Woolix dashboard.", cooldown=0)
+        elif exc.is_rate_limited:
+            msg = "The supplier is busy right now. Please try again in a minute."
+        elif exc.is_low_credits or exc.is_auth:
+            msg = "This item is temporarily unavailable. Please let staff know so we can fix it."
+        else:
+            msg = exc.message or "The supplier couldn't place this order."
+        self._finish_failed(order["id"], f"{exc.status}: {exc.message}"[:300])
+        balance = self.shop.db.get_balance(user.id)
+        await self.shop.log(f"❌ Woolix order #{order['id']}: <@{user.id}> {svc['name']} failed ({exc.status} {exc.message[:100]}), refunded")
+        self.shop.spawn(self.shop.refresh_dashboard_soon())
+        return WoolixOutcome(False, "Order failed", f"{msg}\nYou were **not** charged (refunded {fmt(order['total_cents'])}).",
+                             order=self.shop.db.get_order(order["id"]), balance_cents=balance)
+
+    def _finish_failed(self, order_id: int, error: str) -> bool:
+        order = self.shop.db.get_order(order_id)
+        if not order or order["status"] != sdb.ORDER_PROCESSING:
+            return False
+        self.shop.db.finish_order(order_id, status=sdb.ORDER_FAILED, delivered_qty=0, items=[],
+                                  track_ids=order["track_ids"], cost_cents=0, refund_cents=order["total_cents"], error=error)
+        return True
+
+    async def finish(self, order_id: int, snap: dict, *, meta: dict | None = None, user=None) -> "WoolixOutcome":
+        """Settle an order from its final job snapshot. Safe to call twice: only the first call acts."""
+        order = self.shop.db.get_order(order_id)
+        if order is None or order["status"] != sdb.ORDER_PROCESSING:
+            return WoolixOutcome(False, "Already settled", "This order was already settled.", order=order, already=True)
+        meta = meta or self._load_meta(order_id)
+        s = self.shop.settings()
+        svc, off = self.shop.offer_info(s, order["service"], order["offer"])
+        user_id = order["user_id"]
+        if snap.get("status") == "confirmed":   # a real order that comes back as dry_run was NOT placed
+            item = {"receipt": snap.get("receipt") or {}, **meta}
+            cost = (off or {}).get("cost_cents", 0)
+            self.shop.db.finish_order(order_id, status=sdb.ORDER_DELIVERED, delivered_qty=1, items=[item],
+                                      track_ids=order["track_ids"], cost_cents=cost, refund_cents=0, error=None)
+            order = self.shop.db.get_order(order_id)
+            await self.shop.log(f"\U0001f32e Woolix order #{order_id}: <@{user_id}> {svc['name'] if svc else order['service']} "
+                                f"for {fmt(order['total_cents'])} (confirmed)")
+            self.shop.spawn(self.shop.refresh_dashboard_soon())
+            return WoolixOutcome(True, "✅ Order placed", f"Your **{svc['name'] if svc else order['service']}** order is in.",
+                                 order=order, balance_cents=self.shop.db.get_balance(user_id))
+        error = str(snap.get("error") or ("The supplier didn't place this order." if snap.get("status") == "dry_run"
+                                          else "The supplier couldn't place this order."))[:300]
+        self._finish_failed(order_id, error)
+        await self.shop.alert_owner(f"woolix-fail:{order_id}",
+                                    f"⚠️ **Shop:** Woolix order #{order_id} ({svc['name'] if svc else order['service']}) for "
+                                    f"<@{user_id}> failed: `{error}`. Refunded {fmt(order['total_cents'])}.", cooldown=0)
+        self.shop.spawn(self.shop.refresh_dashboard_soon())
+        return WoolixOutcome(False, "Order failed", f"{error}\nYou were **not** charged (refunded {fmt(order['total_cents'])}).",
+                             order=self.shop.db.get_order(order_id), balance_cents=self.shop.db.get_balance(user_id))
+
+    async def _show_outcome(self, interaction: discord.Interaction, sess: Session, outcome: "WoolixOutcome") -> None:
+        shop_mod = _shop_mod()
+        if outcome.reconfirm:
+            embed, view = self.confirm_screen(interaction.user.id, sess, note=f"⚠️ {outcome.message}")
+            return await interaction.edit_original_response(embed=embed, view=view)
+        view = shop_mod.ShopView()
+        view.add_item(shop_mod.NavButton("Shop", "shop", emoji="\U0001f6d2"))
+        view.add_item(shop_mod.NavButton("Wallet", "wallet", emoji="\U0001f45b"))
+        if not outcome.ok:
+            embed = discord.Embed(title=f"❌ {outcome.title}", description=outcome.message, color=shop_mod.COLOR_ERR)
+            return await interaction.edit_original_response(embed=embed, view=view)
+        if outcome.pending:
+            embed = discord.Embed(title=outcome.title, description=outcome.message, color=shop_mod.COLOR_WARN)
+            return await interaction.edit_original_response(embed=embed, view=view)
+        where = await self.shop.deliver(interaction.user, outcome.order, fallback=interaction.followup)
+        embed = discord.Embed(title=outcome.title, description=outcome.message, color=shop_mod.COLOR_OK)
+        if where == "dm":
+            embed.add_field(name="Receipt", value="\U0001f4ec Sent to your DMs.", inline=False)
+        elif where == "fallback":
+            embed.add_field(name="Receipt", value="Your DMs are closed, so your receipt is shown below. Save it now: "
+                            "this message disappears.", inline=False)
+        else:
+            embed.add_field(name="Receipt", value="Your DMs are closed. Open them, then use **Wallet → Resend**.", inline=False)
+        embed.add_field(name="\U0001f45b Wallet balance", value=fmt(outcome.balance_cents), inline=False)
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Receipts
+    # ═══════════════════════════════════════════════════════════════════
+
+    def receipt_embeds(self, order: dict) -> list[discord.Embed]:
+        s = self.shop.settings()
+        svc, _ = self.shop.offer_info(s, order["service"], order["offer"])
+        name = svc["name"] if svc else order["service"]
+        embeds = []
+        for item in order["items"]:
+            e = discord.Embed(title=f"{(svc or {}).get('emoji', '')} {name} receipt".strip(),
+                              color=_shop_mod().COLOR_OK)
+            fields = receipt_fields(item.get("receipt") or {})
+            have = {label for label, _ in fields}
+            if item.get("store") and "Store" not in have and "Address" not in have:
+                fields.append(("Store", item["store"]))
+            if item.get("item") and "Items" not in have:
+                fields.append(("Item", item["item"]))
+            if item.get("slot") and "Ready" not in have:
+                fields.append(("Pickup time", item["slot"]))
+            for label, value in fields[:20]:
+                e.add_field(name=label[:256], value=value[:1024], inline=label not in ("Address", "Items", "Store"))
+            if not fields:
+                e.description = "Your order was placed. Check your email or the app for details."
+            e.set_footer(text=f"Order #{order['id']}")
+            embeds.append(e)
+        return embeds
+
+    def receipt_header(self, order: dict) -> discord.Embed:
+        s = self.shop.settings()
+        svc, _ = self.shop.offer_info(s, order["service"], order["offer"])
+        name = svc["name"] if svc else order["service"]
+        return discord.Embed(
+            title=f"\U0001f389 Your {name} order #{order['id']}",
+            description="Your order has been placed. Bring the pickup number or name below when you collect it, "
+                        "and save this message.",
+            color=_shop_mod().COLOR_OK)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Recovery
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def resume_pending(self) -> None:
+        """On startup: pick up every Woolix order that was still running when the bot stopped."""
+        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
+            if order["track_ids"]:
+                self.shop.spawn(self.resume_order(order["id"], order["service"]))
+            elif time.time() - order["created_at"] > STUCK_AFTER_SECONDS:
+                if self._finish_failed(order["id"], "bot restarted before the order was placed"):
+                    await self.shop.alert_owner(
+                        f"woolix-lost:{order['id']}",
+                        f"⚠️ **Shop:** Woolix order #{order['id']} for <@{order['user_id']}> was interrupted by a restart "
+                        "before it was sent. It was refunded. (If you see it on Woolix anyway, adjust their wallet.)", cooldown=0)
+
+    async def resume_order(self, order_id: int, service_key: str) -> None:
+        try:
+            order = self.shop.db.get_order(order_id)
+            if not order or order["status"] != sdb.ORDER_PROCESSING or not order["track_ids"]:
+                return
+            job_id = order["track_ids"][0]
+            try:
+                snap = await self.client.wait_for_order(service_key, job_id, timeout=RESUME_WAIT_SECONDS, interval=10)
+            except WoolixError as exc:
+                if exc.status != 404:
+                    raise
+                snap = {"status": "failed", "error": "The supplier has no record of this order."}
+            if snap.get("status") not in FINAL_STATUSES:
+                await self.shop.alert_owner(
+                    f"woolix-stuck:{order_id}",
+                    f"⚠️ **Shop:** Woolix order #{order_id} (job `{job_id}`) is still `{snap.get('status')}` after "
+                    f"{RESUME_WAIT_SECONDS // 60} min. The customer is already charged; it will be retried after the next restart, "
+                    "or use `/refund`.", cooldown=0)
+                return
+            outcome = await self.finish(order_id, snap)
+            if outcome.order is None or outcome.already:
+                return
+            user = await self.shop.fetch_user(outcome.order["user_id"])
+            if user is None:
+                return
+            if outcome.ok and outcome.order["status"] == sdb.ORDER_DELIVERED:
+                await self.shop.deliver(user, outcome.order)
+            elif not outcome.ok and outcome.order["status"] == sdb.ORDER_FAILED:
+                await self.shop.dm(user.id, content=f"❌ Your order #{order_id} couldn't be completed ({outcome.message.splitlines()[0]}). "
+                                                    f"{fmt(outcome.order['total_cents'])} was refunded to your wallet.")
+        except Exception as exc:
+            logger.exception("Resuming Woolix order %s failed", order_id)
+            await self.shop.alert_owner(f"woolix-resume:{order_id}", f"⚠️ **Shop:** couldn't resume Woolix order #{order_id}: "
+                                        f"`{exc!r}`"[:1900], cooldown=0)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Free dry-run check (admin)
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def dry_run(self, service_key: str, zip_code: str) -> str:
+        """Walk the whole flow with ``submit: false``: no food, no credits. Returns a human-readable report."""
+        lines: list[str] = []
+        if not self.configured:
+            return "❌ `WOOLIX_API_KEY` is not set."
+        if not ZIP_RE.match(zip_code):
+            return "❌ ZIP must be 5 digits."
+        spec = SERVICES[service_key]
+        sel = {"zip": zip_code}
+        stores = await self.client.stores(service_key, zip_code)
+        lines.append(f"stores: {len(stores)} found")
+        if not stores:
+            return "\n".join(lines) + "\n❌ no stores, can't continue"
+        sel["store"] = stores[0]["id"]
+        lines.append(f"store: {stores[0]['label']} (`{stores[0]['id']}`)")
+        if spec["kind"] == "taco":
+            sel["item_id"], sel["item_name"] = TACO_ITEMS[0]["id"], TACO_ITEMS[0]["name"]
+        elif spec["kind"] == "dbros":
+            cats = await self.client.categories(sel["store"])
+            lines.append(f"categories: {len(cats)}")
+            products = []
+            for cat in cats:
+                products = await self.client.products(sel["store"], cat["id"])
+                if products:
+                    break
+            if not products:
+                return "\n".join(lines) + "\n❌ no reward drinks at this store"
+            p = products[0]
+            sel.update(item_id=p["id"], item_name=p["name"], option_id=p["option_id"])
+        else:
+            options = await self.client.options(service_key, sel["store"])
+            lines.append(f"options: {len(options)}")
+            if not options:
+                return "\n".join(lines) + "\n❌ no options at this store"
+            sel["item_id"], sel["item_name"] = options[0]["id"], options[0]["name"]
+            slots = await self.client.slots(service_key, zip_code)
+            lines.append(f"slots: {len(slots)}")
+            if not slots:
+                return "\n".join(lines) + "\n❌ no pickup slots"
+            sel["slot_at"] = slots[0]["at"]
+        lines.append(f"item: {sel['item_name']}")
+        job_id = await self.client.place_order(service_key, sel, submit=False)
+        lines.append(f"dry-run job: `{job_id}`")
+        snap = await self.client.wait_for_order(service_key, job_id, timeout=90)
+        lines.append(f"status: **{snap.get('status')}**" + (f" — {snap['error']}" if snap.get("error") else ""))
+        for label, value in receipt_fields(snap.get("receipt") or {}):
+            lines.append(f"{label}: {value[:100]}")
+        return "\n".join(lines)
+
+
+@dataclass
+class WoolixOutcome:
+    ok: bool
+    title: str
+    message: str
+    order: dict | None = None
+    balance_cents: int | None = None
+    pending: bool = False       # placed, but not confirmed yet: the receipt will arrive by DM
+    reconfirm: bool = False     # go back to the confirm screen (price/balance changed)
+    already: bool = False       # someone else already settled this order
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Views & components
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _flow() -> WoolixShop:
+    return _shop_mod().get_shop().woolix
+
+
+async def _run(interaction: discord.Interaction, coro) -> None:
+    await _shop_mod().run_safely(interaction, coro)
+
+
+class ZipModal(discord.ui.Modal, title="Where do you want to pick it up?"):
+    def __init__(self, sess: Session):
+        super().__init__()
+        self.sess = sess
+        self.zip_code = discord.ui.TextInput(label="US ZIP code", placeholder="e.g. 92126", default=sess.zip or None,
+                                             min_length=5, max_length=5)
+        self.add_item(self.zip_code)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        zip_code = self.zip_code.value.strip()
+        if not ZIP_RE.match(zip_code):
+            return await interaction.response.send_message("Please enter a 5-digit US ZIP code.", ephemeral=True)
+        self.sess.zip = zip_code
+        await interaction.response.defer()
+        await _run(interaction, _flow().show_stores(interaction, self.sess))
+
+
+class ChangeZipButton(discord.ui.Button):
+    def __init__(self, sess: Session):
+        super().__init__(label="Change ZIP", emoji="\U0001f4cd", style=discord.ButtonStyle.secondary)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ZipModal(self.sess))
+
+
+class BackToStoresButton(discord.ui.Button):
+    def __init__(self, sess: Session):
+        super().__init__(label="Back", emoji="⬅️", style=discord.ButtonStyle.secondary)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        if self.sess.stores:
+            self.sess.store = self.sess.item_id = self.sess.slot_at = self.sess.slot_label = ""
+            await _run(interaction, _flow().show_stores(interaction, self.sess))
+        else:
+            await _run(interaction, _shop_mod().get_shop().open_shop(interaction, edit=True))
+
+
+class StorePicker(discord.ui.Select):
+    def __init__(self, sess: Session):
+        options = [_opt(st["label"], st["id"], st["detail"]) for st in sess.stores[:25]]
+        super().__init__(placeholder="Choose a store…", options=options)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        chosen = next((s for s in self.sess.stores if s["id"] == self.values[0]), None)
+        if chosen is None:
+            return await interaction.response.send_message("That store is no longer listed. Please try again.", ephemeral=True)
+        self.sess.store, self.sess.store_label = chosen["id"], chosen["label"]
+        await interaction.response.defer()
+        await _run(interaction, _flow().after_store(interaction, self.sess))
+
+
+class CategoryPicker(discord.ui.Select):
+    def __init__(self, sess: Session, cats: list[dict]):
+        options = [_opt(c["name"], c["id"], f"{c['count']} drinks" if c.get("count") else None) for c in cats[:25]]
+        super().__init__(placeholder="Choose a category…", options=options)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        self.sess.category_id = self.values[0]
+        await interaction.response.defer()
+        await _run(interaction, _flow().show_products(interaction, self.sess))
+
+
+class ItemPicker(discord.ui.Select):
+    def __init__(self, sess: Session, items: list[dict]):
+        # Indexed (not by id): Dutch Bros secret-menu drinks can share a product id.
+        self.items = {str(n): i for n, i in enumerate(items)}
+        super().__init__(placeholder="Choose your item…", options=[_opt(i["name"], str(n)) for n, i in enumerate(items)])
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        item = self.items.get(self.values[0])
+        if item is None:
+            return await interaction.response.send_message("That item is no longer listed. Please try again.", ephemeral=True)
+        self.sess.item_id, self.sess.item_name = item["id"], item["name"]
+        self.sess.option_id = item.get("option_id", "")
+        await interaction.response.defer()
+        await _run(interaction, _flow().after_item(interaction, self.sess))
+
+
+class SlotPicker(discord.ui.Select):
+    def __init__(self, sess: Session, slots: list[dict]):
+        self.slots = {s["at"]: s for s in slots}
+        super().__init__(placeholder="Choose a pickup time…", options=[_opt(s["label"], s["at"]) for s in slots])
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        slot = self.slots.get(self.values[0])
+        if slot is None:
+            return await interaction.response.send_message("That time is no longer listed. Please try again.", ephemeral=True)
+        self.sess.slot_at, self.sess.slot_label = slot["at"], slot["label"]
+        await interaction.response.defer()
+        await _run(interaction, _flow().show_confirm(interaction, self.sess))
+
+
+class PickupNameModal(discord.ui.Modal, title="Name on the order"):
+    def __init__(self, sess: Session):
+        super().__init__()
+        self.sess = sess
+        self.first = discord.ui.TextInput(label="First name (blank = random)", required=False, max_length=30,
+                                          default=sess.first_name or None)
+        self.last = discord.ui.TextInput(label="Last name", required=False, max_length=30, default=sess.last_name or None)
+        self.add_item(self.first)
+        self.add_item(self.last)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        first, last = self.first.value.strip(), self.last.value.strip()
+        if bool(first) != bool(last):
+            return await interaction.response.send_message("Enter both a first and last name, or leave both blank.",
+                                                           ephemeral=True)
+        self.sess.first_name, self.sess.last_name = first, last
+        await interaction.response.defer()
+        await _run(interaction, _flow().show_confirm(interaction, self.sess))
+
+
+class PickupNameButton(discord.ui.Button):
+    def __init__(self, sess: Session):
+        super().__init__(label="Set name", emoji="✏️", style=discord.ButtonStyle.secondary)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(PickupNameModal(self.sess))
+
+
+class ConfirmOrderButton(discord.ui.Button):
+    def __init__(self, sess: Session, price_cents: int):
+        super().__init__(label="Confirm order", emoji="✅", style=discord.ButtonStyle.success)
+        self.sess, self.price_cents = sess, price_cents
+
+    async def callback(self, interaction: discord.Interaction):
+        await _run(interaction, _flow().confirm_order(interaction, self.sess, self.price_cents))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Admin: free dry-run check
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def setup(bot, shop: "Shop") -> None:
+    choices = [app_commands.Choice(name=spec["name"], value=key) for key, spec in SERVICES.items()]
+
+    @bot.tree.command(name="woolixcheck", description="Dry-run a Woolix service end to end (free: no food, no credits)")
+    @app_commands.describe(service="Which service", zip="A US ZIP code to search around")
+    @app_commands.choices(service=choices)
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def woolixcheck(interaction: discord.Interaction, service: app_commands.Choice[str], zip: str):
+        if not _shop_mod().is_admin(interaction.user.id):
+            return await interaction.response.send_message("Not authorized.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            report = await shop.woolix.dry_run(service.value, zip.strip())
+        except WoolixError as exc:
+            report = f"❌ {exc}"
+        except Exception as exc:
+            logger.exception("woolixcheck failed")
+            report = f"❌ {type(exc).__name__}: {exc}"
+        await interaction.followup.send(f"**{service.name} dry run ({zip})**\n{report}"[:1900], ephemeral=True)

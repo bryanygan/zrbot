@@ -57,6 +57,14 @@ PAYMENT_RECIPIENTS = {a.strip().lower() for a in os.getenv('PAYMENT_RECIPIENTS',
 # top-ups are hidden when this is empty.
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 
+# Woolix Order API (https://woolixdoc.com): free welcome-reward food orders
+# (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos). Those services stay hidden
+# from the shop until a key is set. WOOLIX_OWNER_ID is the "owner_id" the API
+# bills real orders to (your Woolix user id); leave empty to omit it.
+WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')
+WOOLIX_API_BASE = os.getenv('WOOLIX_API_BASE', 'https://woolix.net')
+WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
+
 # Channel that holds the permanent shop dashboard message.
 SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')
 # Optional channel for shop activity logs (top-ups, orders, reviews).

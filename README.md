@@ -107,6 +107,16 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 
 Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and settings are stored in `shop.db` (SQLite) inside `DATA_PATH`.
 
+#### Free food orders (Woolix)
+
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles and Ellianos**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+
+- All five start **disabled** at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
+- The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
+- Orders that outlive the bot (restart, slow job) are resumed on startup and still delivered.
+- `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
+- Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
+
 ### Payment Methods
 
 - Displays available payment options with interactive buttons
@@ -156,6 +166,10 @@ DATA_PATH=/path/to/persistent/data
 # Shop: oh-my-otp API key (required for purchases)
 OTP_API_KEY=your_oh_my_otp_key
 
+# Shop: Woolix API key for the free food services (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos)
+WOOLIX_API_KEY=your_woolix_key
+# WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
+
 # Shop: channel for the permanent shop message, and an optional log channel
 SHOP_CHANNEL_ID=123456789012345678
 SHOP_LOG_CHANNEL_ID=123456789012345678
@@ -198,6 +212,7 @@ zrbot/
 │   ├── prinpayments.py       # /prinpayments payment buttons
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
+│   ├── woolix_shop.py        # Woolix free-food flow (ZIP, store, item, pickup time) + /woolixcheck
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/
@@ -207,6 +222,7 @@ zrbot/
 │   ├── shop_db.py            # SQLite wallets, ledger, payments, orders, settings
 │   ├── shop_utils.py         # Money formatting, card fees, payment links
 │   ├── stripe_client.py      # Stripe Checkout client
+│   ├── woolix_client.py      # Woolix Order API client
 │   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/

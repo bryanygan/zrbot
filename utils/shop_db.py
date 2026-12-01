@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from utils.woolix_client import CREDIT_COST_CENTS_PER_ORDER, DEFAULT_PRICE_CENTS, SERVICES as WOOLIX_SERVICES
+
 # Payment code alphabet: no 0/O/1/I to avoid customers mistyping codes.
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_PREFIX = "ZR"
@@ -85,6 +87,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "provider_low_balance_cents": 500,
     "topup_requests_per_hour": 5,
 }
+
+# Woolix services: one service each with a single offer ("1"), so /shopadmin pricing
+# and enable toggles work unchanged. They start disabled with a placeholder price;
+# cost_cents is 2 credits at $185 per 800 credits; edit it in /shopadmin if your rate changes.
+for _key, _spec in WOOLIX_SERVICES.items():
+    DEFAULT_SETTINGS["services"][_key] = {
+        "name": _spec["name"],
+        "emoji": _spec["emoji"],
+        "api_service": _key,
+        "provider": "woolix",
+        "enabled": False,
+        "description": _spec["description"],
+        "offers": {"1": {"label": "Free order", "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
+                         "cost_cents": CREDIT_COST_CENTS_PER_ORDER, "enabled": True}},
+    }
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
 
@@ -526,6 +543,20 @@ class ShopDB:
             )
             new = self._apply_delta(c, row["user_id"], amount, "refund", f"order:{order_id}", note, actor_id)
             return (amount, new)
+
+    def set_order_tracking(self, order_id: int, track_ids: list) -> None:
+        """Record supplier job ids on an order as soon as they exist (so a restart can resume it)."""
+        with self._tx() as c:
+            c.execute("UPDATE orders SET track_ids = ?, updated_at = ? WHERE id = ?",
+                      (json.dumps(track_ids), _now(), order_id))
+
+    def orders_with_status(self, status: str, services: Iterable[str] | None = None) -> list[dict]:
+        rows = self._query("SELECT * FROM orders WHERE status = ? ORDER BY id", (status,))
+        out = [self._order_row(r) for r in rows]
+        if services is not None:
+            wanted = set(services)
+            out = [o for o in out if o["service"] in wanted]
+        return out
 
     def get_order(self, order_id: int) -> dict | None:
         return self._order_row(self._query_one("SELECT * FROM orders WHERE id = ?", (order_id,)))

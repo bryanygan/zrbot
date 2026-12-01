@@ -151,6 +151,8 @@ class Shop:
         self.bot = bot
         self.db = db or ShopDB(DATA_DIR / "shop.db")
         self.otp = OTPClient(OTP_API_KEY, OTP_API_BASE)
+        from commands.woolix_shop import WoolixShop  # deferred: that module imports this one
+        self.woolix = WoolixShop(self)
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
@@ -183,9 +185,10 @@ class Shop:
     def settings(self) -> dict:
         return self.db.get_settings()
 
-    @staticmethod
-    def enabled_services(s: dict) -> list[tuple[str, dict]]:
-        return [(k, v) for k, v in s["services"].items() if v.get("enabled")]
+    def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
+        # Woolix services stay hidden until WOOLIX_API_KEY is set.
+        return [(k, v) for k, v in s["services"].items()
+                if v.get("enabled") and (v.get("provider") != "woolix" or self.woolix.configured)]
 
     def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
         out = []
@@ -249,7 +252,7 @@ class Shop:
     async def get_stock(self, service_key: str, *, max_age: float = 60) -> dict[str, int] | None:
         s = self.settings()
         svc = s["services"].get(service_key)
-        if not svc:
+        if not svc or svc.get("provider") == "woolix":  # Woolix items have no stock count
             return None
         cached = self._stock.get(service_key)
         if cached and time.time() - cached[0] < max_age:
@@ -470,6 +473,11 @@ class Shop:
         self.dashboard_refresher.start()
         if not self.otp.configured:
             logger.warning("OTP_API_KEY not set: purchases are disabled")
+        if self.woolix.configured:
+            try:
+                await self.woolix.resume_pending()
+            except Exception:
+                logger.exception("Resuming Woolix orders failed")
         if self.gmail.configured:
             try:
                 await asyncio.to_thread(self.gmail.check_login)
@@ -834,7 +842,7 @@ class Shop:
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
             return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
-        if not svc or not off or not svc.get("enabled") or not off.get("enabled"):
+        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or svc.get("provider") == "woolix":
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
@@ -960,6 +968,8 @@ class Shop:
     def coupon_embeds(self, order: dict) -> list[discord.Embed]:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
+        if svc and svc.get("provider") == "woolix":
+            return self.woolix.receipt_embeds(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         items = order["items"]
@@ -986,6 +996,8 @@ class Shop:
     def order_header_embed(self, order: dict) -> discord.Embed:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
+        if svc and svc.get("provider") == "woolix":
+            return self.woolix.receipt_header(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         e = discord.Embed(
@@ -1415,7 +1427,11 @@ class ServicePicker(discord.ui.Select):
         super().__init__(placeholder="Choose a service…", options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        await run_safely(interaction, get_shop().show_offers(interaction, self.values[0]))
+        shop = get_shop()
+        svc = shop.settings()["services"].get(self.values[0])
+        if svc and svc.get("provider") == "woolix":
+            return await run_safely(interaction, shop.woolix.start(interaction, self.values[0]))
+        await run_safely(interaction, shop.show_offers(interaction, self.values[0]))
 
 
 class OfferPicker(discord.ui.Select):
@@ -1724,7 +1740,8 @@ def setup(bot: commands.Bot) -> Shop:
     async def wallet_cmd(interaction: discord.Interaction):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
-    from commands import shop_admin
+    from commands import shop_admin, woolix_shop
     shop_admin.setup(bot, _shop)
+    woolix_shop.setup(bot, _shop)
     logger.info("Shop registered (wallet + admin commands)")
     return _shop

@@ -1,0 +1,406 @@
+"""Tests for the Woolix free-food shop services."""
+
+import asyncio
+import os
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from commands.woolix_shop import STUCK_AFTER_SECONDS, Session, WoolixShop
+from utils import shop_db as sdb
+from utils.shop_db import ShopDB
+from utils.woolix_client import (
+    SERVICES, WoolixClient, WoolixError, build_order_body, normalize_options, normalize_slots, normalize_stores,
+    receipt_fields,
+)
+
+
+class TestClientParsing(unittest.TestCase):
+    def test_taco_and_simple_stores(self):
+        taco = normalize_stores("taco", {"stores": [{"store_number": "041595", "miles": 0.28, "address": "8389 Mira Mesa"}]})
+        self.assertEqual(taco, [{"id": "041595", "label": "8389 Mira Mesa", "detail": "0.28 mi"}])
+        boj = normalize_stores("boj", {"stores": [{"id": "1528", "name": "Brooklyn", "address": "1 Main", "miles": 0.4}]})
+        self.assertEqual(boj[0]["id"], "1528")
+        self.assertIn("0.4 mi", boj[0]["detail"])
+
+    def test_dbros_skips_drive_thru_only_stores(self):
+        stores = normalize_stores("dbros", {"stores": [
+            {"vendor_id": "1", "name": "A", "can_pickup": True},
+            {"vendor_id": "2", "name": "B", "can_pickup": False, "requires_car": True},
+        ]})
+        self.assertEqual([s["id"] for s in stores], ["1"])
+
+    def test_garbage_is_tolerated(self):
+        self.assertEqual(normalize_stores("boj", {}), [])
+        self.assertEqual(normalize_stores("boj", {"stores": ["x", {"name": "no id"}]}), [])
+        self.assertEqual(normalize_options({"options": [{"id": 4, "name": "Choc"}, {"name": "x"}]}), [{"id": "4", "name": "Choc"}])
+        self.assertEqual(normalize_slots({"slots": [{"at": "2026-10-01 17:00:00", "label": "5:00 PM"}, {}]}),
+                         [{"at": "2026-10-01 17:00:00", "label": "5:00 PM"}])
+
+    def test_order_bodies(self):
+        sel = {"zip": "92126", "store": "041595", "item_id": "22167", "item_name": "Beefy",
+               "product_id": "22167", "option_id": "", "slot_at": ""}
+        taco = build_order_body("taco", sel, submit=True, owner_id="99")
+        self.assertEqual(taco, {"zip": "92126", "store": "041595", "occasion": "pick up", "sku": "22167",
+                                "submit": True, "owner_id": "99"})
+        dbros = build_order_body("dbros", {"store": "227859", "item_id": "73517642", "product_id": "73517642",
+                                           "item_name": "Chai", "option_id": "1,2"}, submit=False)
+        self.assertEqual(dbros["vendor_id"], "227859")
+        self.assertEqual(dbros["product_id"], 73517642)
+        self.assertEqual(dbros["option_id"], "1,2")
+        self.assertIs(dbros["submit"], False)
+        self.assertNotIn("owner_id", dbros)
+        simple = build_order_body("insomnia", {"zip": "10003", "store": "1238", "item_id": "4", "slot_at": "2026-10-01 17:00:00"},
+                                  submit=True, first_name="A", last_name="B")
+        self.assertEqual(simple["flavor"], "4")
+        self.assertEqual(simple["pickup_time"], "2026-10-01 17:00:00")
+        self.assertEqual((simple["first_name"], simple["last_name"]), ("A", "B"))
+
+    def test_pickup_name_needs_both_parts(self):
+        body = build_order_body("boj", {"zip": "1", "store": "2", "item_id": "3"}, submit=True, first_name="Only")
+        self.assertNotIn("first_name", body)
+
+    def test_receipt_fields_hide_billing_and_dedupe(self):
+        fields = dict(receipt_fields({"pickup_number": "947279", "name": "James", "customer_name": "James",
+                                      "items": ["1x Taco"], "credit_remaining": 18, "total": "$0.00", "extra_thing": "x"}))
+        self.assertEqual(fields["Pickup number"], "947279")
+        self.assertEqual(fields["Items"], "1x Taco")
+        self.assertNotIn("Credit remaining", fields)
+        self.assertNotIn("Customer name", fields)
+        self.assertEqual(fields["Extra thing"], "x")
+        self.assertEqual(receipt_fields(None), [])
+
+
+class TestClientHttp(unittest.IsolatedAsyncioTestCase):
+    async def test_no_key_raises(self):
+        with self.assertRaises(WoolixError):
+            await WoolixClient("")._request("GET", "/x")
+
+    async def test_place_order_never_retries_and_reads_job_id(self):
+        client = WoolixClient("k", owner_id="7")
+        client._request = AsyncMock(return_value={"job_id": "abc", "status": "queued"})
+        job = await client.place_order("taco", {"zip": "92126", "store": "1", "item_id": "22167"}, submit=True)
+        self.assertEqual(job, "abc")
+        kwargs = client._request.await_args.kwargs
+        self.assertEqual(kwargs["retries"], 0)
+        self.assertEqual(kwargs["body"]["owner_id"], "7")
+        client._request = AsyncMock(return_value={})
+        with self.assertRaises(WoolixError):
+            await client.place_order("taco", {"zip": "92126", "store": "1", "item_id": "22167"}, submit=True)
+
+    async def test_wait_returns_final_and_tolerates_transient_errors(self):
+        client = WoolixClient("k")
+        replies = [WoolixError(0, "network"), {"status": "running", "step": "cart"}, {"status": "confirmed", "receipt": {"a": 1}}]
+
+        async def get_order(service, job):
+            r = replies.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+        client.get_order = get_order
+        steps = []
+
+        async def on_step(step):
+            steps.append(step)
+        snap = await client.wait_for_order("taco", "j", timeout=30, interval=0, on_step=on_step)
+        self.assertEqual(snap["status"], "confirmed")
+        self.assertEqual(steps, ["cart"])
+
+    async def test_wait_times_out_with_last_snapshot_and_raises_on_404(self):
+        client = WoolixClient("k")
+        client.get_order = AsyncMock(return_value={"status": "running"})
+        snap = await client.wait_for_order("taco", "j", timeout=0.01, interval=0.5)
+        self.assertEqual(snap["status"], "running")
+        client.get_order = AsyncMock(side_effect=WoolixError(404, "no such order"))
+        with self.assertRaises(WoolixError):
+            await client.wait_for_order("taco", "j", timeout=5, interval=0)
+
+
+class FakeUser:
+    def __init__(self, uid):
+        self.id = uid
+        self.sent = []
+
+    async def send(self, **kwargs):
+        self.sent.append(kwargs)
+
+    def __str__(self):
+        return f"user{self.id}"
+
+
+class FakeWoolix:
+    configured = True
+
+    def __init__(self):
+        self.placed = []
+        self.place_error = None
+        self.snap = {"status": "confirmed", "receipt": {"pickup_number": "947279", "ready_at": "10:56 AM", "total": "$0.00",
+                                                       "credit_remaining": 18}}
+
+    async def place_order(self, service, sel, *, submit, first_name="", last_name=""):
+        if self.place_error:
+            raise self.place_error
+        self.placed.append((service, sel, submit))
+        return "job1"
+
+    async def wait_for_order(self, service, job_id, *, timeout=0, interval=0, on_step=None):
+        return self.snap
+
+    async def get_order(self, service, job_id):
+        return self.snap
+
+
+class WoolixFlowCase(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from commands.shop import Shop
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ShopDB(os.path.join(self.tmp.name, "shop.db"))
+        self.shop = Shop(MagicMock(), db=self.db)
+        self.extra_dbs = []
+        self.fake = FakeWoolix()
+        self.shop.woolix = WoolixShop(self.shop, client=self.fake)
+        self.shop.dm = AsyncMock(return_value=None)
+        self.shop.alert_owner = AsyncMock()
+        self.shop.log = AsyncMock()
+        self.shop.refresh_dashboard_soon = AsyncMock()
+        self.shop.otp = MagicMock()
+        self.shop.otp.configured = True
+        self.user = FakeUser(42)
+        self.sess = Session("taco", user_id=42, zip="92126", store="041595", store_label="8389 Mira Mesa",
+                            item_id="22167", item_name="Beefy 5-Layer Burrito")
+
+        def enable(st):
+            st["services"]["taco"]["enabled"] = True
+        self.db.update_settings(enable)
+
+    async def asyncTearDown(self):
+        for db in [self.db, *self.extra_dbs]:
+            db._conn.close()
+        self.tmp.cleanup()
+
+    async def place(self, **kw):
+        return await self.shop.woolix.place(self.user, self.sess, **kw)
+
+
+class TestPlaceOrder(WoolixFlowCase):
+    async def test_success_charges_and_builds_receipt(self):
+        self.db.adjust_balance(42, 500, "topup")
+        out = await self.place(expected_price=100)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(self.db.get_balance(42), 400)
+        order = out.order
+        self.assertEqual((order["status"], order["delivered_qty"], order["track_ids"]), (sdb.ORDER_DELIVERED, 1, ["job1"]))
+        self.assertEqual(self.fake.placed[0][0], "taco")
+        self.assertTrue(self.fake.placed[0][2])   # a real order, not a dry run
+        self.assertEqual(await self.shop.deliver(self.user, order), "dm")
+        embeds = self.user.sent[0]["embeds"]
+        self.assertEqual(len(embeds), 2)           # header + receipt
+        names = {f.name: f.value for f in embeds[1].fields}
+        self.assertEqual(names["Pickup number"], "947279")
+        self.assertEqual(names["Store"], "8389 Mira Mesa")
+        self.assertNotIn("Credit remaining", names)
+
+    async def test_insufficient_funds_does_not_place(self):
+        self.db.adjust_balance(42, 50, "topup")
+        out = await self.place()
+        self.assertFalse(out.ok)
+        self.assertTrue(out.reconfirm)
+        self.assertEqual(self.fake.placed, [])
+        self.assertEqual(self.db.get_balance(42), 50)
+
+    async def test_price_change_blocks(self):
+        self.db.adjust_balance(42, 500, "topup")
+        out = await self.place(expected_price=50)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 500)
+        self.assertEqual(self.fake.placed, [])
+
+    async def test_out_of_credits_refunds_and_alerts_owner(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.fake.place_error = WoolixError(402, "Not enough credits")
+        out = await self.place()
+        self.assertFalse(out.ok)
+        self.assertIn("staff", out.message)
+        self.assertNotIn("credits", out.message.lower())      # supplier internals stay private
+        self.assertEqual(self.db.get_balance(42), 500)
+        self.assertEqual(out.order["status"], sdb.ORDER_FAILED)
+        self.shop.alert_owner.assert_awaited()
+
+    async def test_network_error_while_placing_refunds_and_flags_owner(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.fake.place_error = WoolixError(0, "network error: TimeoutError")
+        out = await self.place()
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 500)
+        text = self.shop.alert_owner.await_args.args[1]
+        self.assertIn("may", text)
+
+    async def test_failed_job_refunds_and_shows_supplier_reason(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.fake.snap = {"status": "failed", "error": "No store open for that handoff"}
+        out = await self.place()
+        self.assertFalse(out.ok)
+        self.assertIn("No store open", out.message)
+        self.assertEqual(self.db.get_balance(42), 500)
+        self.assertEqual(self.db.get_order(out.order["id"])["refunded_cents"], 100)
+
+    async def test_dry_run_snapshot_on_a_real_order_is_not_a_delivery(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.fake.snap = {"status": "dry_run", "receipt": {"total": "$0.00"}}
+        out = await self.place()
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 500)
+
+    async def test_slow_job_stays_charged_and_resumes_later(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.fake.snap = {"status": "running", "step": "placing"}
+        out = await self.place()
+        self.assertTrue(out.ok and out.pending)
+        self.assertEqual(self.db.get_balance(42), 400)
+        await asyncio.sleep(0)            # let the spawned resume task start
+        order_id = out.order["id"]
+        self.assertEqual(self.db.get_order(order_id)["status"], sdb.ORDER_PROCESSING)
+
+        self.fake.snap = {"status": "confirmed", "receipt": {"pickup_number": "123"}}
+        self.shop.fetch_user = AsyncMock(return_value=self.user)
+        await self.shop.woolix.resume_order(order_id, "taco")
+        done = self.db.get_order(order_id)
+        self.assertEqual(done["status"], sdb.ORDER_DELIVERED)
+        self.assertEqual(done["items"][0]["store"], "8389 Mira Mesa")       # context survived via kv
+        self.assertEqual(self.user.sent[-1]["embeds"][1].fields[0].value, "123")
+        self.assertEqual(self.db.get_balance(42), 400)
+
+    async def test_finish_is_idempotent(self):
+        self.db.adjust_balance(42, 500, "topup")
+        out = await self.place()
+        before = self.db.get_balance(42)
+        again = await self.shop.woolix.finish(out.order["id"], {"status": "failed", "error": "late failure"})
+        self.assertTrue(again.already)
+        self.assertEqual(self.db.get_balance(42), before)       # never refunds a delivered order
+
+    async def test_resume_does_not_double_notify(self):
+        self.db.adjust_balance(42, 500, "topup")
+        out = await self.place()
+        self.shop.fetch_user = AsyncMock(return_value=self.user)
+        sent = len(self.user.sent)
+        await self.shop.woolix.resume_order(out.order["id"], "taco")
+        self.assertEqual(len(self.user.sent), sent)
+
+    async def test_concurrent_orders_for_one_user_are_blocked(self):
+        self.db.adjust_balance(42, 500, "topup")
+        gate = asyncio.Event()
+        original = self.fake.wait_for_order
+
+        async def slow(*a, **k):
+            await gate.wait()
+            return await original(*a, **k)
+        self.fake.wait_for_order = slow
+        first = asyncio.create_task(self.place())
+        await asyncio.sleep(0.01)
+        second = await self.place()
+        self.assertFalse(second.ok)
+        self.assertIn("in progress", second.message)
+        gate.set()
+        self.assertTrue((await first).ok)
+        self.assertEqual(self.db.get_balance(42), 400)
+
+    async def test_disabled_service_and_closed_shop(self):
+        self.db.adjust_balance(42, 500, "topup")
+        self.db.update_settings(lambda st: st["services"]["taco"].update(enabled=False))
+        self.assertFalse((await self.place()).ok)
+        self.db.update_settings(lambda st: st["services"]["taco"].update(enabled=True))
+        self.db.update_settings(lambda st: st.update(shop_open=False))
+        self.assertFalse((await self.place()).ok)
+        self.assertEqual(self.db.get_balance(42), 500)
+
+    async def test_cvs_purchase_path_refuses_woolix_services(self):
+        self.db.adjust_balance(42, 500, "topup")
+        out = await self.shop.purchase(self.user, "taco", "1", 1)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 500)
+
+
+class TestRecoveryAndVisibility(WoolixFlowCase):
+    async def test_resume_pending_restarts_tracked_orders_and_refunds_lost_ones(self):
+        self.db.adjust_balance(42, 500, "topup")
+        tracked = self.db.create_order_and_charge(42, "taco", "1", 1, 100)
+        self.db.set_order_tracking(tracked["id"], ["jobA"])
+        lost = self.db.create_order_and_charge(42, "taco", "1", 1, 100)
+        with self.db._tx() as c:
+            c.execute("UPDATE orders SET created_at = created_at - ? WHERE id = ?", (STUCK_AFTER_SECONDS + 60, lost["id"]))
+        fresh = self.db.create_order_and_charge(42, "taco", "1", 1, 100)     # too new to judge
+        self.shop.fetch_user = AsyncMock(return_value=self.user)
+        await self.shop.woolix.resume_pending()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.db.get_order(lost["id"])["status"], sdb.ORDER_FAILED)
+        self.assertEqual(self.db.get_order(fresh["id"])["status"], sdb.ORDER_PROCESSING)
+        self.assertEqual(self.db.get_order(tracked["id"])["status"], sdb.ORDER_DELIVERED)  # fake confirms job
+        self.assertEqual(self.db.get_balance(42), 500 - 3 * 100 + 100)
+
+    async def test_hidden_until_key_is_configured(self):
+        self.assertIn("taco", [k for k, _ in self.shop.enabled_services(self.shop.settings())])
+        self.fake.configured = False
+        self.assertNotIn("taco", [k for k, _ in self.shop.enabled_services(self.shop.settings())])
+
+    async def test_new_services_start_disabled(self):
+        fresh_db = ShopDB(os.path.join(self.tmp.name, "fresh.db"))
+        self.extra_dbs.append(fresh_db)
+        fresh = fresh_db.get_settings()
+        for key in SERVICES:
+            self.assertFalse(fresh["services"][key]["enabled"], key)
+            self.assertEqual(fresh["services"][key]["provider"], "woolix")
+        self.assertTrue(fresh["services"]["cvs"]["enabled"])
+
+    async def test_get_stock_skips_woolix(self):
+        self.shop.otp.stock = AsyncMock()
+        self.assertIsNone(await self.shop.get_stock("taco"))
+        self.shop.otp.stock.assert_not_awaited()
+
+
+class TestDryRun(WoolixFlowCase):
+    async def test_dry_run_walks_the_flow_without_submitting(self):
+        client = MagicMock()
+        client.configured = True
+        client.stores = AsyncMock(return_value=[{"id": "1528", "label": "Brooklyn", "detail": ""}])
+        client.options = AsyncMock(return_value=[{"id": "9", "name": "Bo's Chicken Sandwich"}])
+        client.slots = AsyncMock(return_value=[{"at": "2026-10-01 17:00:00", "label": "5:00 PM"}])
+        client.place_order = AsyncMock(return_value="dj")
+        client.wait_for_order = AsyncMock(return_value={"status": "dry_run", "receipt": {"total": "$0.00"}})
+        flow = WoolixShop(self.shop, client=client)
+        report = await flow.dry_run("boj", "11220")
+        self.assertIn("dry_run", report)
+        self.assertFalse(client.place_order.await_args.kwargs["submit"])
+        self.assertEqual((await flow.dry_run("boj", "abc")), "❌ ZIP must be 5 digits.")
+
+
+class TestRegistration(unittest.TestCase):
+    def test_commands_serialize(self):
+        os.environ.setdefault("DATA_PATH", tempfile.mkdtemp())
+        import bot
+        names = set()
+        for cmd in bot.bot.tree.get_commands():
+            cmd.to_dict(bot.bot.tree)
+            names.add(cmd.name)
+        self.assertIn("woolixcheck", names)
+
+
+class TestViews(WoolixFlowCase):
+    async def test_confirm_and_pickers_render_within_discord_limits(self):
+        embed, view = self.shop.woolix.confirm_screen(42, self.sess)
+        self.assertEqual(len(view.children), 3)       # not enough funds: top up, name, back
+        self.db.adjust_balance(42, 500, "topup")
+        embed, view = self.shop.woolix.confirm_screen(42, self.sess)
+        self.assertEqual(view.children[0].label, "Confirm order")
+        view.to_components()
+        from commands.woolix_shop import ItemPicker, SlotPicker, StorePicker
+        self.sess.stores = [{"id": str(i), "label": f"Store {i}" * 20, "detail": "d" * 200} for i in range(40)]
+        picker = StorePicker(self.sess)
+        self.assertEqual(len(picker.options), 25)
+        self.assertTrue(all(len(o.label) <= 100 and len(o.description or "") <= 100 for o in picker.options))
+        items = ItemPicker(self.sess, [{"id": "5", "name": "A"}, {"id": "5", "name": "B", "option_id": "x"}])
+        self.assertEqual(len({o.value for o in items.options}), 2)     # shared product ids stay distinct
+        SlotPicker(self.sess, [{"at": "t1", "label": "5:00 PM"}])
+
+
+if __name__ == "__main__":
+    unittest.main()
