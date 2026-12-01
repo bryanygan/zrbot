@@ -3,3 +3,4 @@ python-dotenv>=1.0.0
 aiohttp>=3.9.0
 dkimpy>=1.1.5
 dnspython>=2.4
+cryptography>=42.0

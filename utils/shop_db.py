@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from utils.woolix_client import CREDIT_COST_CENTS_PER_ORDER, DEFAULT_PRICE_CENTS, SERVICES as WOOLIX_SERVICES
+
 # Payment code alphabet: no 0/O/1/I to avoid customers mistyping codes.
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CODE_PREFIX = "ZR"
@@ -46,6 +48,7 @@ ORDER_DELIVERED = "delivered"
 ORDER_PARTIAL = "partial"
 ORDER_FAILED = "failed"
 ORDER_REFUNDED = "refunded"
+ORDER_HELD = "held"          # charged, outcome unknown: staff decides (/refund, or deliver by hand)
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -85,6 +88,26 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "provider_low_balance_cents": 500,
     "topup_requests_per_hour": 5,
 }
+
+# Woolix services: one offer each ("1"; Burger King has two price tiers), so /shopadmin pricing
+# and enable toggles work unchanged. They start disabled with a placeholder price;
+# cost_cents is 2 credits at $185 per 800 credits; edit it in /shopadmin if your rate changes.
+for _key, _spec in WOOLIX_SERVICES.items():
+    DEFAULT_SETTINGS["services"][_key] = {
+        "name": _spec["name"],
+        "emoji": _spec["emoji"],
+        "api_service": _key,
+        "provider": "woolix",
+        "enabled": False,
+        "description": _spec["description"],
+        "offers": {
+            okey: {**o, "enabled": True}
+            for okey, o in (_spec.get("offers") or {"1": {
+                "label": "Free order",
+                "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
+                "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()
+        },
+    }
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
 
@@ -223,6 +246,18 @@ class ShopDB:
                     created_at REAL NOT NULL,
                     resolved_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS card_pool (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    data TEXT NOT NULL,
+                    last4 TEXT NOT NULL,
+                    expiry TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    order_id INTEGER,
+                    created_at REAL NOT NULL,
+                    used_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS card_pool_status ON card_pool(status, id);
                 CREATE TABLE IF NOT EXISTS processed_emails (
                     message_id TEXT PRIMARY KEY,
                     payment_id INTEGER,
@@ -526,6 +561,28 @@ class ShopDB:
             )
             new = self._apply_delta(c, row["user_id"], amount, "refund", f"order:{order_id}", note, actor_id)
             return (amount, new)
+
+    def hold_order(self, order_id: int, reason: str) -> bool:
+        """Park a processing order for staff. The wallet stays charged. False if it was no longer processing."""
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE orders SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (ORDER_HELD, reason[:300], _now(), order_id, ORDER_PROCESSING))
+            return cur.rowcount == 1
+
+    def set_order_tracking(self, order_id: int, track_ids: list) -> None:
+        """Record supplier job ids on an order as soon as they exist (so a restart can resume it)."""
+        with self._tx() as c:
+            c.execute("UPDATE orders SET track_ids = ?, updated_at = ? WHERE id = ?",
+                      (json.dumps(track_ids), _now(), order_id))
+
+    def orders_with_status(self, status: str, services: Iterable[str] | None = None) -> list[dict]:
+        rows = self._query("SELECT * FROM orders WHERE status = ? ORDER BY id", (status,))
+        out = [self._order_row(r) for r in rows]
+        if services is not None:
+            wanted = set(services)
+            out = [o for o in out if o["service"] in wanted]
+        return out
 
     def get_order(self, order_id: int) -> dict | None:
         return self._order_row(self._query_one("SELECT * FROM orders WHERE id = ?", (order_id,)))

@@ -751,19 +751,29 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
             if not order or order["user_id"] != user.id:
                 return await interaction.response.send_message("Order not found for that user.", ephemeral=True)
             e = discord.Embed(title=f"Order #{order['id']} — {order['status']}", color=COLOR_ADMIN)
-            e.add_field(name="Item", value=f"{order['qty']}× {order['service']} ${order['offer']} off")
+            svc, _off = shop.offer_info(s, order["service"], order["offer"])
+            woolix = bool(svc and svc.get("provider") == "woolix")
+            e.add_field(name="Item", value=(f"{order['qty']}× {svc['name']}" if woolix
+                                            else f"{order['qty']}× {order['service']} ${order['offer']} off"))
             e.add_field(name="Delivered", value=f"{order['delivered_qty']}/{order['qty']}")
             e.add_field(name="Paid", value=f"{fmt(order['total_cents'])} (refunded {fmt(order['refunded_cents'])})")
             e.add_field(name="Your cost", value=fmt(order["cost_cents"]))
             e.add_field(name="Created", value=f"<t:{int(order['created_at'])}:f>")
             if order.get("track_ids"):
-                e.add_field(name="oh-my-otp track IDs", value="\n".join(f"`{t}`" for t in order["track_ids"])[:1024], inline=False)
+                e.add_field(name="Woolix job IDs" if woolix else "oh-my-otp track IDs", value="\n".join(f"`{t}`" for t in order["track_ids"])[:1024], inline=False)
             if order.get("error"):
                 e.add_field(name="Error", value=order["error"][:1024], inline=False)
-            items = [f"{i}. exp {it.get('expiration', '?')} · ExtraCare `{it.get('extraCareNumber', '?')}` · "
-                     f"[barcode]({it.get('barcode_url')})" for i, it in enumerate(order["items"], 1)]
+            if woolix:
+                items = []
+                for i, it in enumerate(order["items"], 1):
+                    rc = it.get("receipt") or {}
+                    ref = rc.get("pickup_number") or rc.get("order_id") or "?"
+                    items.append(f"{i}. {it.get('store', '?')} - {it.get('item', '?')} - pickup `{ref}`")
+            else:
+                items = [f"{i}. exp {it.get('expiration', '?')} · ExtraCare `{it.get('extraCareNumber', '?')}` · "
+                         f"[barcode]({it.get('barcode_url')})" for i, it in enumerate(order["items"], 1)]
             if items:
-                e.add_field(name="Coupons", value="\n".join(items)[:1024], inline=False)
+                e.add_field(name="Receipts" if woolix else "Coupons", value="\n".join(items)[:1024], inline=False)
             view = AdminView(shop)
             if order["delivered_qty"]:
                 view.add_item(AdminResendButton(shop, order["id"]))

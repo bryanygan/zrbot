@@ -62,6 +62,8 @@ DASHBOARD_REFRESH_SECONDS = 180
 LATE_EMAIL_WINDOW_SECONDS = 3 * 86400
 UNMATCHED_KEEP_SECONDS = 2 * 86400
 VIEW_TIMEOUT = 900
+# Interrupted oh-my-otp orders newer than this are replayed on startup (their idempotency keys are still fresh).
+CVS_REPLAY_WINDOW_SECONDS = 3600
 
 GENERIC_UNAVAILABLE = (
     "This item is temporarily unavailable. Please let staff know so we can fix it. "
@@ -86,7 +88,12 @@ def ts(t: float | None, style: str = "R") -> str:
 
 
 def sorted_offers(svc: dict) -> list[tuple[str, dict]]:
-    return sorted(svc["offers"].items(), key=lambda kv: float(kv[0]))
+    def order(kv):
+        try:
+            return (0, float(kv[0]))
+        except ValueError:      # non-numeric keys (Woolix tiers) keep their declared order, after the numeric ones
+            return (1, 0.0)
+    return sorted(svc["offers"].items(), key=order)
 
 
 def _embed_fingerprint(embed: discord.Embed) -> str:
@@ -151,6 +158,8 @@ class Shop:
         self.bot = bot
         self.db = db or ShopDB(DATA_DIR / "shop.db")
         self.otp = OTPClient(OTP_API_KEY, OTP_API_BASE)
+        from commands.woolix_shop import WoolixShop  # deferred: that module imports this one
+        self.woolix = WoolixShop(self)
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
@@ -183,9 +192,10 @@ class Shop:
     def settings(self) -> dict:
         return self.db.get_settings()
 
-    @staticmethod
-    def enabled_services(s: dict) -> list[tuple[str, dict]]:
-        return [(k, v) for k, v in s["services"].items() if v.get("enabled")]
+    def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
+        # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set.
+        return [(k, v) for k, v in s["services"].items()
+                if v.get("enabled") and (v.get("provider") != "woolix" or self.woolix.service_ready(k))]
 
     def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
         out = []
@@ -249,7 +259,7 @@ class Shop:
     async def get_stock(self, service_key: str, *, max_age: float = 60) -> dict[str, int] | None:
         s = self.settings()
         svc = s["services"].get(service_key)
-        if not svc:
+        if not svc or svc.get("provider") == "woolix":  # Woolix items have no stock count
             return None
         cached = self._stock.get(service_key)
         if cached and time.time() - cached[0] < max_age:
@@ -470,6 +480,15 @@ class Shop:
         self.dashboard_refresher.start()
         if not self.otp.configured:
             logger.warning("OTP_API_KEY not set: purchases are disabled")
+        if self.woolix.configured:
+            try:
+                await self.woolix.resume_pending()
+            except Exception:
+                logger.exception("Resuming Woolix orders failed")
+        try:
+            await self.resume_cvs_orders()
+        except Exception:
+            logger.exception("Resuming interrupted orders failed")
         if self.gmail.configured:
             try:
                 await asyncio.to_thread(self.gmail.check_login)
@@ -504,6 +523,10 @@ class Shop:
             await self._check_stripe()
             await self._check_emails()
             await self._check_timeouts()
+            try:
+                await self.woolix.reconcile()
+            except Exception:
+                logger.exception("Woolix reconcile failed")
 
     async def _check_stripe(self) -> None:
         if not self.stripe.configured:
@@ -834,7 +857,7 @@ class Shop:
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
             return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
-        if not svc or not off or not svc.get("enabled") or not off.get("enabled"):
+        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or svc.get("provider") == "woolix":
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
@@ -893,59 +916,8 @@ class Shop:
                 return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
                                        shortfall_cents=max(total - balance, 1), balance_cents=balance)
 
-            items: list[dict] = []
-            track_ids: list[str] = []
-            cost_cents = 0
-            error: str | None = None
-            last_provider_balance: float | None = None
-            remaining, chunk = qty, 0
-            while remaining > 0:
-                n = min(MAX_QTY_PER_REQUEST, remaining)
-                key = f"zr-{self.install_id}-o{order['id']}-{chunk}"
-                try:
-                    resp = await self.otp.purchase(svc["api_service"], offer, n, key)
-                except OTPError as exc:
-                    error = exc.message
-                    if exc.is_low_balance:
-                        await self.alert_owner("provider-402", f"\U0001f6a8 **Shop:** oh-my-otp says *not enough balance* "
-                                               f"during order #{order['id']}. Top up your oh-my-otp account.", cooldown=900)
-                    break
-                accounts = resp.get("accounts") or []
-                items.extend(accounts)
-                if resp.get("track_id"):
-                    track_ids.append(resp["track_id"])
-                try:
-                    cost_cents += round(parse_money_value(resp.get("cost") or 0, "cost") * 100)
-                except (TypeError, ValueError):
-                    logger.warning("Unexpected cost in purchase response: %r", resp.get("cost"))
-                try:
-                    if resp.get("balance") is not None:
-                        last_provider_balance = parse_money_value(resp["balance"], "balance")
-                except (TypeError, ValueError):
-                    logger.warning("Unexpected balance in purchase response: %r", resp.get("balance"))
-                remaining -= n
-                chunk += 1
-
-            delivered = min(len(items), qty)
-            items = items[:qty]
-            refund = (qty - delivered) * unit
-            status = sdb.ORDER_DELIVERED if delivered == qty else (sdb.ORDER_FAILED if delivered == 0 else sdb.ORDER_PARTIAL)
-            self.db.finish_order(order["id"], status=status, delivered_qty=delivered, items=items,
-                                 track_ids=track_ids, cost_cents=cost_cents, refund_cents=refund, error=error)
-            order = self.db.get_order(order["id"])
-            balance = self.db.get_balance(user.id)
-
-            if last_provider_balance is not None and last_provider_balance * 100 < s["provider_low_balance_cents"]:
-                await self.alert_owner("provider-low", f"⚠️ **Shop:** oh-my-otp balance is down to "
-                                       f"**${last_provider_balance:.2f}**. Top up soon.", cooldown=6 * 3600)
-            if error:
-                await self.alert_owner(f"order-fail:{order['id']}",
-                                       f"⚠️ **Shop:** order #{order['id']} for {user} `{user.id}` "
-                                       f"delivered {delivered}/{qty}. Error: `{error}`. Refunded {fmt(refund)} to their wallet.",
-                                       cooldown=0)
-            await self.log(f"\U0001f6d2 Order #{order['id']}: <@{user.id}> {delivered}/{qty}× {svc['name']} "
-                           f"{off['label']} for {fmt(unit * delivered)} ({status})")
-            self.spawn(self.refresh_dashboard_soon())
+            order, balance, delivered, refund, status = await self._fulfil_and_settle(
+                order, svc, off, qty, unit, f"{user} `{user.id}`")
 
             if delivered == 0:
                 return PurchaseOutcome(False, "Purchase failed",
@@ -957,9 +929,75 @@ class Shop:
                 msg += f"\nOnly {delivered} of {qty} could be filled, so **{fmt(refund)}** was refunded to your wallet."
             return PurchaseOutcome(True, "✅ Purchase complete", msg, order=order, balance_cents=balance)
 
+    async def _fulfil_and_settle(self, order: dict, svc: dict, off: dict, qty: int, unit: int,
+                                 who: str) -> tuple[dict, int, int, int, str]:
+        """Buy ``qty`` items from oh-my-otp (in chunks) and settle the order.
+
+        Every chunk uses a deterministic idempotency key (``zr-<install>-o<order>-<chunk>``), so running this again for
+        the same order, e.g. after a restart, returns chunks that were already bought instead of charging for them again.
+        Returns (order, wallet balance, delivered, refunded cents, status).
+        """
+        s = self.settings()
+        items: list[dict] = []
+        track_ids: list[str] = []
+        cost_cents = 0
+        error: str | None = None
+        last_provider_balance: float | None = None
+        remaining, chunk = qty, 0
+        while remaining > 0:
+            n = min(MAX_QTY_PER_REQUEST, remaining)
+            key = f"zr-{self.install_id}-o{order['id']}-{chunk}"
+            try:
+                resp = await self.otp.purchase(svc["api_service"], order["offer"], n, key)
+            except OTPError as exc:
+                error = exc.message
+                if exc.is_low_balance:
+                    await self.alert_owner("provider-402", f"\U0001f6a8 **Shop:** oh-my-otp says *not enough balance* "
+                                           f"during order #{order['id']}. Top up your oh-my-otp account.", cooldown=900)
+                break
+            accounts = resp.get("accounts") or []
+            items.extend(accounts)
+            if resp.get("track_id"):
+                track_ids.append(resp["track_id"])
+            try:
+                cost_cents += round(parse_money_value(resp.get("cost") or 0, "cost") * 100)
+            except (TypeError, ValueError):
+                logger.warning("Unexpected cost in purchase response: %r", resp.get("cost"))
+            try:
+                if resp.get("balance") is not None:
+                    last_provider_balance = parse_money_value(resp["balance"], "balance")
+            except (TypeError, ValueError):
+                logger.warning("Unexpected balance in purchase response: %r", resp.get("balance"))
+            remaining -= n
+            chunk += 1
+
+        delivered = min(len(items), qty)
+        items = items[:qty]
+        refund = (qty - delivered) * unit
+        status = sdb.ORDER_DELIVERED if delivered == qty else (sdb.ORDER_FAILED if delivered == 0 else sdb.ORDER_PARTIAL)
+        self.db.finish_order(order["id"], status=status, delivered_qty=delivered, items=items,
+                             track_ids=track_ids, cost_cents=cost_cents, refund_cents=refund, error=error)
+        order = self.db.get_order(order["id"])
+        balance = self.db.get_balance(order["user_id"])
+
+        if last_provider_balance is not None and last_provider_balance * 100 < s["provider_low_balance_cents"]:
+            await self.alert_owner("provider-low", f"⚠️ **Shop:** oh-my-otp balance is down to "
+                                   f"**${last_provider_balance:.2f}**. Top up soon.", cooldown=6 * 3600)
+        if error:
+            await self.alert_owner(f"order-fail:{order['id']}",
+                                   f"⚠️ **Shop:** order #{order['id']} for {who} "
+                                   f"delivered {delivered}/{qty}. Error: `{error}`. Refunded {fmt(refund)} to their wallet.",
+                                   cooldown=0)
+        await self.log(f"\U0001f6d2 Order #{order['id']}: <@{order['user_id']}> {delivered}/{qty}× {svc['name']} "
+                       f"{off['label']} for {fmt(unit * delivered)} ({status})")
+        self.spawn(self.refresh_dashboard_soon())
+        return order, balance, delivered, refund, status
+
     def coupon_embeds(self, order: dict) -> list[discord.Embed]:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
+        if svc and svc.get("provider") == "woolix":
+            return self.woolix.receipt_embeds(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         items = order["items"]
@@ -986,6 +1024,8 @@ class Shop:
     def order_header_embed(self, order: dict) -> discord.Embed:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
+        if svc and svc.get("provider") == "woolix":
+            return self.woolix.receipt_header(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         e = discord.Embed(
@@ -1019,6 +1059,55 @@ class Shop:
                                f"⚠️ **Shop:** couldn't deliver order #{order['id']} to {user} `{user.id}` "
                                "(DMs closed). They can resend it from **Wallet** once DMs are open.", cooldown=0)
         return "failed"
+
+    async def resume_cvs_orders(self) -> None:
+        """On startup: finish oh-my-otp orders a restart interrupted.
+
+        A recent one is replayed with its original idempotency keys (already-bought chunks aren't charged twice). Older
+        ones are held for staff rather than replayed, since the supplier may no longer remember their keys.
+        """
+        if not self.otp.configured:
+            return
+        keys = [k for k, v in self.settings()["services"].items() if v.get("provider") != "woolix"]
+        now = time.time()
+        for order in self.db.orders_with_status(sdb.ORDER_PROCESSING, keys):
+            if now - order["created_at"] > CVS_REPLAY_WINDOW_SECONDS:
+                if self.db.hold_order(order["id"], "interrupted by a restart and too old to replay safely"):
+                    await self.alert_owner(
+                        f"cvs-held:{order['id']}",
+                        f"\U0001f6a8 **Shop:** order **#{order['id']}** for <@{order['user_id']}> was interrupted by a restart "
+                        f"and is too old to replay. It is **held** (they were charged {fmt(order['total_cents'])}). "
+                        f"Check oh-my-otp, then `/refund order_id:{order['id']}` or deliver by hand.", cooldown=0)
+                continue
+            self.spawn(self._replay_cvs_order(order["id"]))
+
+    async def _replay_cvs_order(self, order_id: int) -> None:
+        try:
+            order = self.db.get_order(order_id)
+            if not order or order["status"] != sdb.ORDER_PROCESSING:
+                return
+            svc, off = self.offer_info(self.settings(), order["service"], order["offer"])
+            if not svc or not off:
+                self.db.hold_order(order_id, "its service/offer no longer exists")
+                return
+            order, _balance, delivered, refund, status = await self._fulfil_and_settle(
+                order, svc, off, order["qty"], order["unit_price_cents"], f"<@{order['user_id']}>")
+            user = await self.fetch_user(order["user_id"])
+            if user is not None and delivered:
+                await self.deliver(user, order)
+            if user is not None:
+                note = (f"✅ Your order #{order_id} was interrupted by a restart and has now been completed. "
+                        if delivered else f"❌ Your order #{order_id} couldn't be completed. ")
+                if refund:
+                    note += f"{fmt(refund)} was refunded to your wallet."
+                await self.dm(order["user_id"], content=note)
+            await self.alert_owner(f"cvs-replayed:{order_id}",
+                                   f"ℹ️ **Shop:** order #{order_id} was interrupted by a restart and replayed: "
+                                   f"{delivered}/{order['qty']} delivered ({status}).", cooldown=0)
+        except Exception as exc:
+            logger.exception("Replaying order %s failed", order_id)
+            await self.alert_owner(f"cvs-replay:{order_id}", f"⚠️ **Shop:** couldn't replay order #{order_id}: `{exc!r}`"[:1900],
+                                   cooldown=0)
 
     # ═══════════════════════════════════════════════════════════════════
     # Customer screens
@@ -1415,7 +1504,11 @@ class ServicePicker(discord.ui.Select):
         super().__init__(placeholder="Choose a service…", options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        await run_safely(interaction, get_shop().show_offers(interaction, self.values[0]))
+        shop = get_shop()
+        svc = shop.settings()["services"].get(self.values[0])
+        if svc and svc.get("provider") == "woolix":
+            return await run_safely(interaction, shop.woolix.start(interaction, self.values[0]))
+        await run_safely(interaction, shop.show_offers(interaction, self.values[0]))
 
 
 class OfferPicker(discord.ui.Select):
@@ -1724,7 +1817,9 @@ def setup(bot: commands.Bot) -> Shop:
     async def wallet_cmd(interaction: discord.Interaction):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
-    from commands import shop_admin
+    from commands import shop_admin, woolix_shop
     shop_admin.setup(bot, _shop)
+    woolix_shop.setup(bot, _shop)
+    woolix_shop.setup_cardpool(bot, _shop)
     logger.info("Shop registered (wallet + admin commands)")
     return _shop

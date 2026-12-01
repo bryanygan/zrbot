@@ -107,6 +107,28 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 
 Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and settings are stored in `shop.db` (SQLite) inside `DATA_PATH`.
 
+#### Free food orders (Woolix)
+
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+
+- All start **disabled**. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
+- The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
+- **Unclear outcomes are held, not refunded.** If Woolix may have placed an order (network error, 5xx, no job id, unknown job, or a job unfinished after an hour) the customer stays charged and you get a DM with the order, job id and last known state. Check Woolix, then `/refund order_id:<n>` if it didn't go through, or send them the details yourself if it did. Clear rejections (bad request, no credits, rate limit) are still refunded automatically.
+- A reconciler runs every 30 seconds with the payment checker: it delivers or refunds finished jobs, so orders that outlive the bot or a restart are always settled or handed to you.
+- Supplier text is untrusted: redirects are never followed (a redirect would resend the card), the API base must be `https://`, card-shaped digits and CVVs are redacted from anything the API returns, and receipts are reduced to known/harmless fields before being stored or shown.
+- oh-my-otp (CVS) orders interrupted by a restart are replayed on startup with their original idempotency keys, so already-bought chunks aren't charged twice. Ones older than an hour are held for you instead.
+- `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
+- **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Customers never enter card details; you supply a **pool of single-use cards** and each order takes the next one.
+  - Set `CARD_POOL_KEY` in Railway (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and keep a backup: cards are stored encrypted and unreadable without it).
+  - `/cardpool add file:<cards.txt>` (admins) uploads cards, one per line as `number,MM/YY,CVV,ZIP`, e.g. `5187123456789324,11/31,123,19104`. Bad, expired and duplicate lines are reported by line number without echoing card data. Cards are skipped if already in the pool, even if used.
+  - `/cardpool status` shows counts and the last 4 digits only. `/cardpool restore <last4>` puts a burned card back. `/cardpool clear` deletes unused cards.
+  - A card is **used** once Woolix accepts the order, **released** if Woolix rejects the request outright (bad key, no credits, rate limit), and **burned** if the job later fails or the outcome is unclear (it may have been declined; check it, then restore it). You're warned when 3 or fewer remain; with none left the services hide and orders are refunded.
+  - Fallback: if the pool is empty, a single card in `WOOLIX_CARD_NUMBER`/`_MONTH`/`_YEAR`/`_CVV`/`_ZIP` is used for every order. Prefer a virtual card with a spend limit.
+  - The card is only sent with real orders (never dry runs), never logged, and the full number is only decrypted at the moment an order is placed. Discord keeps uploaded attachments, so delete the file from your device afterwards.
+  - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
+  - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
+- Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
+
 ### Payment Methods
 
 - Displays available payment options with interactive buttons
@@ -156,6 +178,10 @@ DATA_PATH=/path/to/persistent/data
 # Shop: oh-my-otp API key (required for purchases)
 OTP_API_KEY=your_oh_my_otp_key
 
+# Shop: Woolix API key for the free food services (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos)
+WOOLIX_API_KEY=your_woolix_key
+# WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
+
 # Shop: channel for the permanent shop message, and an optional log channel
 SHOP_CHANNEL_ID=123456789012345678
 SHOP_LOG_CHANNEL_ID=123456789012345678
@@ -198,15 +224,18 @@ zrbot/
 │   ├── prinpayments.py       # /prinpayments payment buttons
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
+│   ├── woolix_shop.py        # Woolix free-food flow (ZIP, store, item, pickup time) + /woolixcheck
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/
 │   ├── address_parser.py     # Address parsing and USPS validation
 │   ├── otp_client.py         # oh-my-otp API client
+│   ├── card_pool.py          # Encrypted single-use card pool for Panda / Burger King
 │   ├── payment_verifier.py   # Gmail IMAP payment email matching
 │   ├── shop_db.py            # SQLite wallets, ledger, payments, orders, settings
 │   ├── shop_utils.py         # Money formatting, card fees, payment links
 │   ├── stripe_client.py      # Stripe Checkout client
+│   ├── woolix_client.py      # Woolix Order API client
 │   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/

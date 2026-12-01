@@ -57,6 +57,26 @@ PAYMENT_RECIPIENTS = {a.strip().lower() for a in os.getenv('PAYMENT_RECIPIENTS',
 # top-ups are hidden when this is empty.
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 
+# Woolix Order API (https://woolixdoc.com): free welcome-reward food orders
+# (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos). Those services stay hidden
+# from the shop until a key is set. WOOLIX_OWNER_ID is the "owner_id" the API
+# bills real orders to (your Woolix user id); leave empty to omit it.
+WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')
+WOOLIX_API_BASE = os.getenv('WOOLIX_API_BASE', 'https://woolix.net')
+WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
+# Panda Express and Burger King need a payment card on every real order. Customers never
+# enter card details. Preferred: upload a pool of single-use cards with /cardpool add
+# (needs CARD_POOL_KEY, a Fernet key that encrypts them at rest; generate one with
+# python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
+# Fallback: one card for every order via WOOLIX_CARD_*. Set these as Railway variables only
+# and never commit them. The services stay hidden when neither is available.
+CARD_POOL_KEY = os.getenv('CARD_POOL_KEY', '')
+WOOLIX_CARD_NUMBER = os.getenv('WOOLIX_CARD_NUMBER', '')
+WOOLIX_CARD_MONTH = os.getenv('WOOLIX_CARD_MONTH', '')
+WOOLIX_CARD_YEAR = os.getenv('WOOLIX_CARD_YEAR', '')
+WOOLIX_CARD_CVV = os.getenv('WOOLIX_CARD_CVV', '')
+WOOLIX_CARD_ZIP = os.getenv('WOOLIX_CARD_ZIP', '')
+
 # Channel that holds the permanent shop dashboard message.
 SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')
 # Optional channel for shop activity logs (top-ups, orders, reviews).
