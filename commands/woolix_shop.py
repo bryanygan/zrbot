@@ -48,6 +48,7 @@ OFFER_KEY = "1"                 # the default (and, except for Burger King, only
 LIVE_WAIT_SECONDS = 240         # how long the customer's screen waits before "we'll DM you"
 RESUME_WAIT_SECONDS = 1200      # how long the background resume keeps polling
 STUCK_AFTER_SECONDS = 300       # a processing order with no job id this old is considered lost
+HOLD_AFTER_SECONDS = 3600        # a job still unfinished after this long is handed to staff
 LOW_POOL = 3                    # warn the owner when this few cards remain
 # The supplier refused the request outright, so the card was never charged and can be reused.
 CARD_UNTOUCHED_STATUSES = (401, 402, 403, 429)
@@ -110,6 +111,7 @@ class WoolixShop:
     def __init__(self, shop: "Shop", client: WoolixClient | None = None, cards: CardPool | None = None):
         self.shop = shop
         self.cards = cards or CardPool(shop.db, CARD_POOL_KEY)
+        self._active: set[int] = set()   # order ids being handled right now (so reconcile never doubles up)
         self.client = client or WoolixClient(
             WOOLIX_API_KEY, WOOLIX_API_BASE, WOOLIX_OWNER_ID,
             card={"number": WOOLIX_CARD_NUMBER, "month": WOOLIX_CARD_MONTH, "year": WOOLIX_CARD_YEAR,
@@ -395,52 +397,62 @@ class WoolixShop:
             order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price)
             if order is None:
                 return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.", reconfirm=True)
-            card = None
-            if SERVICES[sess.service_key].get("card"):
-                card = self.cards.reserve(order["id"])   # one single-use card per order
-                if card is None and not getattr(self.client, "has_card", False):
-                    await self.shop.alert_owner("woolix-pool-empty", "\U0001f6a8 **Shop:** the card pool is empty, so "
-                                                f"{svc['name']} orders are being refunded. Upload more with `/cardpool add`.",
-                                                cooldown=900)
-                    return await self._fail_order(order, user, svc, WoolixError(403, "no payment card available"))
-                left = self.cards.available_count()
-                if card is not None and left <= LOW_POOL:
-                    await self.shop.alert_owner("woolix-pool-low", f"⚠️ **Shop:** only **{left}** card(s) left in the pool. "
-                                                "Upload more with `/cardpool add`.", cooldown=6 * 3600)
+            self._active.add(order["id"])
             try:
-                job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
-                                                       first_name=sess.first_name, last_name=sess.last_name, card=card)
-            except WoolixError as exc:
-                if card is not None:
-                    # Rejected before it could touch the card: reuse it. Anything else (a 400 about the card, a
-                    # network error, a 5xx) is unclear, so the card is parked for the owner to inspect.
-                    if exc.status in CARD_UNTOUCHED_STATUSES:
-                        self.cards.release(card["id"])
-                    else:
-                        self.cards.mark(card["id"], cp.BURNED)
-                await self._api_problem(exc)
-                return await self._fail_order(order, user, svc, exc)
+                return await self._place_order(order, user, sess, svc, offer, on_step)
             finally:
-                card = card and {"id": card["id"]}   # drop the card number from memory as soon as it's been sent
+                self._active.discard(order["id"])
+
+
+    async def _place_order(self, order: dict, user, sess: Session, svc: dict, offer: str, on_step) -> "WoolixOutcome":
+        Outcome = WoolixOutcome
+        shop_mod = _shop_mod()
+        card = None
+        if SERVICES[sess.service_key].get("card"):
+            card = self.cards.reserve(order["id"])   # one single-use card per order
+            if card is None and not getattr(self.client, "has_card", False):
+                await self.shop.alert_owner("woolix-pool-empty", "\U0001f6a8 **Shop:** the card pool is empty, so "
+                                            f"{svc['name']} orders are being refunded. Upload more with `/cardpool add`.",
+                                            cooldown=900)
+                return await self._fail_order(order, user, svc, WoolixError(403, "no payment card available"))
+            left = self.cards.available_count()
+            if card is not None and left <= LOW_POOL:
+                await self.shop.alert_owner("woolix-pool-low", f"⚠️ **Shop:** only **{left}** card(s) left in the pool. "
+                                            "Upload more with `/cardpool add`.", cooldown=6 * 3600)
+        try:
+            job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
+                                                   first_name=sess.first_name, last_name=sess.last_name, card=card)
+        except WoolixError as exc:
             if card is not None:
-                self.cards.mark(card["id"], cp.USED)
-            self.shop.db.set_order_tracking(order["id"], [job_id])
-            meta = {"store": sess.store_label, "item": sess.item_name, "slot": sess.slot_label,
-                    "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id}
-            try:
-                snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=on_step)
-            except WoolixError as exc:   # 404: the job doesn't exist, so nothing was placed
-                return await self._fail_order(order, user, svc, exc)
-            if snap.get("status") not in FINAL_STATUSES:
-                self._remember_meta(order["id"], meta)
-                self.shop.spawn(self.resume_order(order["id"], sess.service_key))
-                await self.shop.log(f"⏳ Woolix order #{order['id']}: <@{user.id}> {svc['name']} still running, will resume in the background")
-                return Outcome(True, "⏳ Still working on it",
-                               "Your order is taking longer than usual. **Nothing more to do:** you'll get a DM with your "
-                               "receipt as soon as it's confirmed, or your wallet will be refunded if it fails.",
-                               order=self.shop.db.get_order(order["id"]), pending=True,
-                               balance_cents=self.shop.db.get_balance(user.id))
-            return await self.finish(order["id"], snap, meta=meta, user=user)
+                # Rejected before it could touch the card: reuse it. Anything else (a 400 about the card, a
+                # network error, a 5xx) is unclear, so the card is parked for the owner to inspect.
+                if exc.status in CARD_UNTOUCHED_STATUSES:
+                    self.cards.release(card["id"])
+                else:
+                    self.cards.mark(card["id"], cp.BURNED)
+            await self._api_problem(exc)
+            return await self._fail_order(order, user, svc, exc)
+        finally:
+            card = card and {"id": card["id"]}   # drop the card number from memory as soon as it's been sent
+        if card is not None:
+            self.cards.mark(card["id"], cp.USED)
+        self.shop.db.set_order_tracking(order["id"], [job_id])
+        meta = {"store": sess.store_label, "item": sess.item_name, "slot": sess.slot_label,
+                "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id}
+        try:
+            snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=on_step)
+        except WoolixError as exc:   # 404 for a job id we were just given is unexplained: staff decide
+            return await self._fail_order(order, user, svc, exc, hold=True)
+        if snap.get("status") not in FINAL_STATUSES:
+            self._remember_meta(order["id"], meta)
+            self.shop.spawn(self.resume_order(order["id"], sess.service_key))
+            await self.shop.log(f"⏳ Woolix order #{order['id']}: <@{user.id}> {svc['name']} still running, will resume in the background")
+            return Outcome(True, "⏳ Still working on it",
+                           "Your order is taking longer than usual. **Nothing more to do:** you'll get a DM with your "
+                           "receipt as soon as it's confirmed, or your wallet will be refunded if it fails.",
+                           order=self.shop.db.get_order(order["id"]), pending=True,
+                           balance_cents=self.shop.db.get_balance(user.id))
+        return await self.finish(order["id"], snap, meta=meta, user=user)
 
     # Context for the receipt (store, item, slot), kept so a resumed order can still build it.
     def _remember_meta(self, order_id: int, meta: dict) -> None:
@@ -449,17 +461,21 @@ class WoolixShop:
     def _load_meta(self, order_id: int) -> dict:
         return self.shop.db.kv_get(f"woolix_meta:{order_id}") or {}
 
-    async def _fail_order(self, order: dict, user, svc: dict, exc: WoolixError) -> "WoolixOutcome":
-        """Refund an order that never got placed (or was rejected)."""
-        ambiguous = exc.is_network
-        if ambiguous:
-            # The POST may have reached Woolix before the connection dropped. Refund, but tell the owner to check.
-            msg = "We couldn't confirm your order with the supplier."
-            await self.shop.alert_owner(
-                f"woolix-ambiguous:{order['id']}",
-                f"⚠️ **Shop:** Woolix order #{order['id']} ({svc['name']}) for {user} `{user.id}` hit a network error while "
-                "placing. It was refunded, but it **may** exist on Woolix. Check your Woolix dashboard.", cooldown=0)
-        elif exc.is_rate_limited:
+    async def _fail_order(self, order: dict, user, svc: dict, exc: WoolixError, *, hold: bool = False) -> "WoolixOutcome":
+        """Settle an order that didn't go through.
+
+        A clear rejection (bad request, auth, credits, rate limit) is refunded at once. An *unclear* outcome
+        (network error, 5xx, missing job id, unknown job) may still have been placed and billed by Woolix, so it
+        is held with the customer's wallet still charged: staff check Woolix, then ``/refund`` or hand-deliver.
+        """
+        if hold or exc.is_ambiguous:
+            await self._hold(order, f"unclear outcome: {exc.status} {exc.message}", user=user)
+            return WoolixOutcome(
+                True, "⏳ Checking on your order",
+                "We couldn't confirm your order with the supplier. **Nothing more to do:** staff are checking it and you'll "
+                "get a DM, or a refund to your wallet if it didn't go through.",
+                order=self.shop.db.get_order(order["id"]), pending=True, balance_cents=self.shop.db.get_balance(user.id))
+        if exc.is_rate_limited:
             msg = "The supplier is busy right now. Please try again in a minute."
         elif exc.is_low_credits or exc.is_auth:
             msg = "This item is temporarily unavailable. Please let staff know so we can fix it."
@@ -471,6 +487,22 @@ class WoolixShop:
         self.shop.spawn(self.shop.refresh_dashboard_soon())
         return WoolixOutcome(False, "Order failed", f"{msg}\nYou were **not** charged (refunded {fmt(order['total_cents'])}).",
                              order=self.shop.db.get_order(order["id"]), balance_cents=balance)
+
+    async def _hold(self, order: dict, reason: str, *, user=None) -> bool:
+        """Park an order for staff. The customer stays charged; the owner gets everything needed to decide."""
+        if not self.shop.db.hold_order(order["id"], reason):
+            return False
+        svc = self.shop.settings()["services"].get(order["service"]) or {}
+        who = f"{user} `{user.id}`" if user is not None else f"<@{order['user_id']}>"
+        job = f" Job `{order['track_ids'][0]}`." if order.get("track_ids") else " No job id was saved."
+        await self.shop.alert_owner(
+            f"woolix-held:{order['id']}",
+            f"\U0001f6a8 **Shop:** Woolix order **#{order['id']}** ({svc.get('name', order['service'])}) for {who} is **held**: "
+            f"{reason}.{job} They were charged {fmt(order['total_cents'])}.\n"
+            f"Check your Woolix dashboard. If it did **not** go through: `/refund order_id:{order['id']}`. "
+            "If it did, send them the details yourself (and don't refund).", cooldown=0)
+        await self.shop.log(f"⏸️ Woolix order #{order['id']} held: {reason[:150]}")
+        return True
 
     def _finish_failed(self, order_id: int, error: str) -> bool:
         order = self.shop.db.get_order(order_id)
@@ -580,56 +612,96 @@ class WoolixShop:
     # ═══════════════════════════════════════════════════════════════════
 
     async def resume_pending(self) -> None:
-        """On startup: pick up every Woolix order that was still running when the bot stopped."""
+        """On startup: settle card reservations left by a crash, then reconcile every open order once."""
         def has_job(order_id):
             order = self.shop.db.get_order(order_id) if order_id else None
             return bool(order and order["track_ids"])
         if self.cards.settle_stale_reservations(has_job):
             logger.warning("Settled card reservations left over from a restart")
+        await self.reconcile()
+
+    async def reconcile(self) -> None:
+        """Revisit every Woolix order still ``processing`` (runs every 30 s with the payment checker).
+
+        * with a job id: poll it once; a final status settles the order (delivery or refund); one that is still
+          unfinished after ``HOLD_AFTER_SECONDS`` is held for staff with its last known state
+        * without a job id: Woolix may or may not have received it, so after ``STUCK_AFTER_SECONDS`` it is held
+          (never refunded blindly)
+
+        Orders being handled by a live customer screen or a background poll (``_active``) are left alone.
+        """
+        if not self.configured:
+            return
+        now = time.time()
         for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
-            if order["track_ids"]:
-                self.shop.spawn(self.resume_order(order["id"], order["service"]))
-            elif time.time() - order["created_at"] > STUCK_AFTER_SECONDS:
-                if self._finish_failed(order["id"], "bot restarted before the order was placed"):
-                    await self.shop.alert_owner(
-                        f"woolix-lost:{order['id']}",
-                        f"⚠️ **Shop:** Woolix order #{order['id']} for <@{order['user_id']}> was interrupted by a restart "
-                        "before it was sent. It was refunded. (If you see it on Woolix anyway, adjust their wallet.)", cooldown=0)
+            oid = order["id"]
+            if oid in self._active:
+                continue
+            age = now - order["created_at"]
+            if not order["track_ids"]:
+                if age > STUCK_AFTER_SECONDS:
+                    await self._hold(order, "the bot stopped or lost the connection before a supplier job id was saved")
+                continue
+            self._active.add(oid)
+            try:
+                await self._reconcile_job(order, age)
+            except Exception:
+                logger.exception("Reconciling Woolix order %s failed", oid)
+            finally:
+                self._active.discard(oid)
+
+    async def _reconcile_job(self, order: dict, age: float) -> None:
+        job_id = order["track_ids"][0]
+        try:
+            snap = await self.client.get_order(order["service"], job_id)
+        except WoolixError as exc:
+            if exc.status == 404:
+                await self._hold(order, "Woolix has no record of this job id")
+            elif age > HOLD_AFTER_SECONDS:
+                await self._hold(order, f"Woolix kept failing to answer ({exc.status})")
+            return
+        if snap.get("status") in FINAL_STATUSES:
+            return await self._settle_and_notify(order["id"], snap)
+        if age > HOLD_AFTER_SECONDS:
+            last = snap.get("step") or snap.get("status")
+            await self._hold(order, f"still `{snap.get('status')}` after {int(age // 60)} min (last step: {last})")
+
+    async def _settle_and_notify(self, order_id: int, snap: dict) -> None:
+        outcome = await self.finish(order_id, snap)
+        if outcome.order is None or outcome.already:
+            return
+        user = await self.shop.fetch_user(outcome.order["user_id"])
+        if user is None:
+            return
+        if outcome.ok and outcome.order["status"] == sdb.ORDER_DELIVERED:
+            await self.shop.deliver(user, outcome.order)
+        elif not outcome.ok and outcome.order["status"] == sdb.ORDER_FAILED:
+            await self.shop.dm(user.id, content=f"❌ Your order #{order_id} couldn't be completed "
+                                                f"({outcome.message.splitlines()[0]}). "
+                                                f"{fmt(outcome.order['total_cents'])} was refunded to your wallet.")
 
     async def resume_order(self, order_id: int, service_key: str) -> None:
+        """Poll a slow job in the background for a quick hand-off to the customer; ``reconcile`` is the safety net."""
+        self._active.add(order_id)
         try:
             order = self.shop.db.get_order(order_id)
             if not order or order["status"] != sdb.ORDER_PROCESSING or not order["track_ids"]:
                 return
-            job_id = order["track_ids"][0]
             try:
-                snap = await self.client.wait_for_order(service_key, job_id, timeout=RESUME_WAIT_SECONDS, interval=10)
+                snap = await self.client.wait_for_order(service_key, order["track_ids"][0], timeout=RESUME_WAIT_SECONDS,
+                                                        interval=10)
             except WoolixError as exc:
-                if exc.status != 404:
-                    raise
-                snap = {"status": "failed", "error": "The supplier has no record of this order."}
-            if snap.get("status") not in FINAL_STATUSES:
-                await self.shop.alert_owner(
-                    f"woolix-stuck:{order_id}",
-                    f"⚠️ **Shop:** Woolix order #{order_id} (job `{job_id}`) is still `{snap.get('status')}` after "
-                    f"{RESUME_WAIT_SECONDS // 60} min. The customer is already charged; it will be retried after the next restart, "
-                    "or use `/refund`.", cooldown=0)
+                if exc.status == 404:
+                    await self._hold(order, "Woolix has no record of this job id")
                 return
-            outcome = await self.finish(order_id, snap)
-            if outcome.order is None or outcome.already:
-                return
-            user = await self.shop.fetch_user(outcome.order["user_id"])
-            if user is None:
-                return
-            if outcome.ok and outcome.order["status"] == sdb.ORDER_DELIVERED:
-                await self.shop.deliver(user, outcome.order)
-            elif not outcome.ok and outcome.order["status"] == sdb.ORDER_FAILED:
-                await self.shop.dm(user.id, content=f"❌ Your order #{order_id} couldn't be completed ({outcome.message.splitlines()[0]}). "
-                                                    f"{fmt(outcome.order['total_cents'])} was refunded to your wallet.")
+            if snap.get("status") in FINAL_STATUSES:
+                await self._settle_and_notify(order_id, snap)
         except Exception as exc:
             logger.exception("Resuming Woolix order %s failed", order_id)
             await self.shop.alert_owner(f"woolix-resume:{order_id}", f"⚠️ **Shop:** couldn't resume Woolix order #{order_id}: "
                                         f"`{exc!r}`"[:1900], cooldown=0)
+        finally:
+            self._active.discard(order_id)
 
     # ═══════════════════════════════════════════════════════════════════
     # Free dry-run check (admin)
