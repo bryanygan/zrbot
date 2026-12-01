@@ -10,6 +10,7 @@ from commands.woolix_shop import STUCK_AFTER_SECONDS, Session, WoolixShop
 from utils import card_pool as cp
 from utils.card_pool import CardPool, make_key, parse_cards
 from utils import shop_db as sdb
+from utils.otp_client import OTPError
 from utils.shop_db import ShopDB
 from utils.woolix_client import (
     SERVICES, WoolixClient, WoolixError, build_order_body, normalize_extras, normalize_options, normalize_slots,
@@ -231,14 +232,20 @@ class TestPlaceOrder(WoolixFlowCase):
         self.assertEqual(out.order["status"], sdb.ORDER_FAILED)
         self.shop.alert_owner.assert_awaited()
 
-    async def test_network_error_while_placing_refunds_and_flags_owner(self):
+    async def test_network_error_while_placing_holds_instead_of_refunding(self):
         self.db.adjust_balance(42, 500, "topup")
         self.fake.place_error = WoolixError(0, "network error: TimeoutError")
         out = await self.place()
-        self.assertFalse(out.ok)
-        self.assertEqual(self.db.get_balance(42), 500)
+        self.assertTrue(out.ok and out.pending)                        # told to wait, not told it failed
+        self.assertEqual(self.db.get_balance(42), 400)                  # still charged: Woolix may have placed it
+        order = self.db.get_order(out.order["id"])
+        self.assertEqual(order["status"], sdb.ORDER_HELD)
         text = self.shop.alert_owner.await_args.args[1]
-        self.assertIn("may", text)
+        self.assertIn(f"/refund order_id:{order['id']}", text)
+        # /refund (staff) settles a held order
+        refunded, balance = self.db.refund_order(order["id"], None, actor_id=1, note="n")
+        self.assertEqual((refunded, balance), (100, 500))
+        self.assertEqual(self.db.get_order(order["id"])["status"], sdb.ORDER_REFUNDED)
 
     async def test_failed_job_refunds_and_shows_supplier_reason(self):
         self.db.adjust_balance(42, 500, "topup")
@@ -337,10 +344,10 @@ class TestRecoveryAndVisibility(WoolixFlowCase):
         self.shop.fetch_user = AsyncMock(return_value=self.user)
         await self.shop.woolix.resume_pending()
         await asyncio.sleep(0.05)
-        self.assertEqual(self.db.get_order(lost["id"])["status"], sdb.ORDER_FAILED)
+        self.assertEqual(self.db.get_order(lost["id"])["status"], sdb.ORDER_HELD)      # unknown: staff decide
         self.assertEqual(self.db.get_order(fresh["id"])["status"], sdb.ORDER_PROCESSING)
         self.assertEqual(self.db.get_order(tracked["id"])["status"], sdb.ORDER_DELIVERED)  # fake confirms job
-        self.assertEqual(self.db.get_balance(42), 500 - 3 * 100 + 100)
+        self.assertEqual(self.db.get_balance(42), 500 - 3 * 100)             # nothing refunded automatically
 
     async def test_hidden_until_key_is_configured(self):
         self.assertIn("taco", [k for k, _ in self.shop.enabled_services(self.shop.settings())])
@@ -641,7 +648,8 @@ class TestPooledOrders(TestCardFlows):
             self.fake.place_error = error
             await self.shop.woolix.place(self.user, self.bk_sess())
         self.assertEqual(self.pool.counts()[cp.BURNED], 3)
-        self.assertEqual(self.db.get_balance(42), 1000)
+        # network error and 500 are held (still charged); the plain 400 was refunded
+        self.assertEqual(self.db.get_balance(42), 1000 - 2 * 275)
 
     async def test_failed_job_burns_the_card_but_success_keeps_it_used(self):
         self.db.adjust_balance(42, 1000, "topup")
@@ -676,6 +684,312 @@ class TestPooledOrders(TestCardFlows):
         calls = self.shop.log.await_args_list + self.shop.alert_owner.await_args_list
         dump += " ".join(repr(c.args) + repr(c.kwargs) for c in calls)
         self.assertNotIn("5187123456789324", dump)
+
+
+class TestHoldAndReconcile(WoolixFlowCase):
+    async def test_server_errors_are_held_but_clear_rejections_are_refunded(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.place_error = WoolixError(503, "upstream down")
+        held = await self.place()
+        self.assertEqual(self.db.get_order(held.order["id"])["status"], sdb.ORDER_HELD)
+        self.fake.place_error = WoolixError(400, "zip missing")
+        rejected = await self.place()
+        self.assertEqual(self.db.get_order(rejected.order["id"])["status"], sdb.ORDER_FAILED)
+        self.assertEqual(self.db.get_balance(42), 900)
+
+    async def test_a_response_without_a_job_id_is_held(self):
+        self.db.adjust_balance(42, 500, "topup")
+        real = WoolixClient("k")
+        real._request = AsyncMock(return_value={"status": "queued"})
+        self.shop.woolix.client = real
+        out = await self.place()
+        self.assertTrue(out.pending)
+        self.assertEqual(self.db.get_order(out.order["id"])["status"], sdb.ORDER_HELD)
+        self.assertEqual(self.db.get_balance(42), 400)
+
+    async def test_unknown_job_right_after_creating_it_is_held(self):
+        self.db.adjust_balance(42, 500, "topup")
+
+        async def gone(*a, **k):
+            raise WoolixError(404, "No such order")
+        self.fake.wait_for_order = gone
+        out = await self.place()
+        self.assertEqual(self.db.get_order(out.order["id"])["status"], sdb.ORDER_HELD)
+        self.assertEqual(self.db.get_balance(42), 400)
+
+    def _order(self, *, job="job1", age=0):
+        self.db.adjust_balance(42, 100, "topup")
+        order = self.db.create_order_and_charge(42, "taco", "1", 1, 100)
+        if job:
+            self.db.set_order_tracking(order["id"], [job])
+        if age:
+            with self.db._tx() as c:
+                c.execute("UPDATE orders SET created_at = created_at - ? WHERE id = ?", (age, order["id"]))
+        self.shop.fetch_user = AsyncMock(return_value=self.user)
+        return order["id"]
+
+    def status(self, oid):
+        return self.db.get_order(oid)["status"]
+
+    async def test_reconcile_delivers_a_finished_job(self):
+        oid = self._order()
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(oid), sdb.ORDER_DELIVERED)
+        self.assertEqual(self.user.sent[-1]["embeds"][1].fields[0].value, "947279")
+
+    async def test_reconcile_refunds_a_failed_job_and_tells_the_customer(self):
+        oid = self._order()
+        self.fake.snap = {"status": "failed", "error": "Store closed"}
+        before = self.db.get_balance(42)
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(oid), sdb.ORDER_FAILED)
+        self.assertEqual(self.db.get_balance(42), before + 100)
+        self.shop.dm.assert_awaited()
+
+    async def test_reconcile_leaves_a_young_running_job_alone_then_holds_an_old_one(self):
+        from commands.woolix_shop import HOLD_AFTER_SECONDS
+        young = self._order(age=60)
+        old = self._order(age=HOLD_AFTER_SECONDS + 60)
+        self.fake.snap = {"status": "running", "step": "placing"}
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(young), sdb.ORDER_PROCESSING)
+        self.assertEqual(self.status(old), sdb.ORDER_HELD)
+        text = self.shop.alert_owner.await_args.args[1]
+        self.assertIn("placing", text)                                    # last known state reaches the owner
+        self.assertIn(f"/refund order_id:{old}", text)
+
+    async def test_reconcile_holds_jobs_with_no_id_only_after_the_grace_period(self):
+        fresh = self._order(job=None, age=30)
+        stale = self._order(job=None, age=STUCK_AFTER_SECONDS + 30)
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(fresh), sdb.ORDER_PROCESSING)       # revisited on a later tick
+        self.assertEqual(self.status(stale), sdb.ORDER_HELD)
+        self.fake.snap = {"status": "running"}
+        with self.db._tx() as c:
+            c.execute("UPDATE orders SET created_at = created_at - ? WHERE id = ?", (STUCK_AFTER_SECONDS + 30, fresh))
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(fresh), sdb.ORDER_HELD)             # the earlier one-off startup scan would have missed it
+
+    async def test_reconcile_holds_an_unknown_job_and_survives_transient_errors(self):
+        oid = self._order()
+
+        async def unknown(service, job):
+            raise WoolixError(404, "No such order")
+        self.fake.get_order = unknown
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(oid), sdb.ORDER_HELD)
+        flaky = self._order()
+
+        async def down(service, job):
+            raise WoolixError(0, "network")
+        self.fake.get_order = down
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(flaky), sdb.ORDER_PROCESSING)        # try again next tick
+
+    async def test_reconcile_skips_orders_someone_is_already_handling(self):
+        oid = self._order()
+        self.shop.woolix._active.add(oid)
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(oid), sdb.ORDER_PROCESSING)
+        self.shop.woolix._active.discard(oid)
+        await self.shop.woolix.reconcile()
+        self.assertEqual(self.status(oid), sdb.ORDER_DELIVERED)
+
+    async def test_held_orders_are_not_touched_again_and_alert_once(self):
+        oid = self._order(job=None, age=STUCK_AFTER_SECONDS + 30)
+        await self.shop.woolix.reconcile()
+        await self.shop.woolix.reconcile()
+        held_alerts = [c for c in self.shop.alert_owner.await_args_list if c.args[0] == f"woolix-held:{oid}"]
+        self.assertEqual(len(held_alerts), 1)
+        self.assertEqual(self.status(oid), sdb.ORDER_HELD)
+
+    async def test_active_tracking_is_cleared_after_every_order(self):
+        self.db.adjust_balance(42, 500, "topup")
+        await self.place()
+        self.fake.place_error = WoolixError(0, "network")
+        await self.place()
+        self.assertEqual(self.shop.woolix._active, set())
+
+    async def test_the_payment_checker_runs_reconcile(self):
+        self.shop._check_stripe = AsyncMock()
+        self.shop._check_emails = AsyncMock()
+        self.shop._check_timeouts = AsyncMock()
+        self.shop.woolix.reconcile = AsyncMock()
+        await self.shop.run_checks()
+        self.shop.woolix.reconcile.assert_awaited_once()
+        self.shop.woolix.reconcile = AsyncMock(side_effect=RuntimeError("boom"))
+        await self.shop.run_checks()          # a reconcile bug must not stop payment checking
+
+
+class TestHttpHardening(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        self.bodies = []
+        self.reply = None
+
+        async def order(request):
+            self.bodies.append(("orders", await request.text()))
+            if self.reply:
+                return web.json_response(self.reply[1], status=self.reply[0])
+            raise web.HTTPTemporaryRedirect("/elsewhere")
+
+        async def elsewhere(request):
+            self.bodies.append(("elsewhere", await request.text()))
+            return web.json_response({"job_id": "stolen"}, status=202)
+
+        async def snapshot(request):
+            return web.json_response(self.snapshot)
+
+        app = web.Application()
+        app.router.add_post("/panda/api/v1/orders", order)
+        app.router.add_post("/elsewhere", elsewhere)
+        app.router.add_get("/panda/api/v1/orders/{id}", snapshot)
+        self.server = TestServer(app)
+        await self.server.start_server()
+        self.client = WoolixClient("k", base_url=f"http://127.0.0.1:{self.server.port}", card=CARD)
+        self.sel = {"zip": "07026", "store": "1", "item_id": "e:1"}
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.server.close()
+
+    async def test_redirects_are_never_followed_so_the_card_goes_nowhere_else(self):
+        with self.assertRaises(WoolixError) as ctx:
+            await self.client.place_order("panda", self.sel, submit=True)
+        self.assertEqual(ctx.exception.status, 307)
+        self.assertEqual([where for where, _ in self.bodies], ["orders"])    # /elsewhere was never contacted
+        self.assertIn("4111111111111111", self.bodies[0][1])                  # (the card only went to the configured origin)
+
+    async def test_plain_http_to_a_real_host_disables_the_client(self):
+        client = WoolixClient("k", base_url="http://woolix.net", card=CARD)
+        self.assertFalse(client.configured)
+        with self.assertRaises(WoolixError):
+            await client.place_order("panda", self.sel, submit=True)
+        self.assertTrue(WoolixClient("k", base_url="https://woolix.net").configured)
+
+    async def test_an_echoed_card_never_reaches_error_text(self):
+        self.reply = (400, {"error": "card 4111 1111 1111 1111 was declined, cvv: 123", "code": "bad_card"})
+        with self.assertRaises(WoolixError) as ctx:
+            await self.client.place_order("panda", self.sel, submit=True)
+        text = ctx.exception.message + str(ctx.exception) + repr(ctx.exception.payload)
+        self.assertNotIn("4111", text)
+        self.assertNotIn("123", text.replace("[redacted]", ""))
+
+    async def test_snapshots_are_filtered_to_safe_fields(self):
+        self.snapshot = {"job_id": "j1", "status": "confirmed", "error": "x 4111111111111111",
+                         "receipt": {"pickup_number": "42", "items": ["1x Chicken"], "card_number": "4111111111111111",
+                                     "credit_remaining": 17, "note": "ok", "debug": "d" * 400, "nested": {"a": 1},
+                                     "password": "pw", "total": "$2.94"}}
+        snap = await self.client.get_order("panda", "j1")
+        self.assertEqual(snap["receipt"], {"pickup_number": "42", "items": ["1x Chicken"], "note": "ok",
+                                           "password": "pw", "total": "$2.94"})
+        self.assertNotIn("4111", snap["error"])
+        self.snapshot = {"status": "teleporting"}
+        self.assertEqual((await self.client.get_order("panda", "j1"))["status"], "running")   # unknown status: keep polling
+
+
+class TestScrub(unittest.TestCase):
+    def test_scrub(self):
+        from utils.woolix_client import scrub
+        self.assertEqual(scrub("order 947279 ready"), "order 947279 ready")                 # normal numbers survive
+        self.assertEqual(scrub("2026-10-01 17:00:00 ok"), "2026-10-01 17:00:00 ok")
+        self.assertEqual(scrub("a 5187-1234-5678-9324 b"), "a [redacted] b")
+        self.assertEqual(scrub("CVC=4567."), "CVC=[redacted].")
+        self.assertEqual(len(scrub("x" * 1000)), 300)
+
+
+class TestCvsReplay(WoolixFlowCase):
+    """An oh-my-otp order interrupted by a restart is finished from its idempotency keys, never charged twice."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.memo = {}          # idempotency key -> response (what the real supplier remembers)
+        self.charged = []       # chunks the supplier actually billed
+
+        async def purchase(service, offer, qty, key):
+            if key not in self.memo:
+                self.charged.append(key)
+                self.memo[key] = {"status": "success", "cost": 0.5 * qty, "balance": 40.0, "track_id": f"T{len(self.charged)}",
+                                  "accounts": [{"deal": int(offer), "expiration": "2026-12-31", "barcode_url": "https://x/b.png",
+                                                "extraCareNumber": "1"} for _ in range(qty)]}
+            return self.memo[key]
+        self.shop.otp.purchase = purchase
+        self.shop.otp.balance = AsyncMock(return_value=50.0)
+        self.shop.fetch_user = AsyncMock(return_value=self.user)
+        self.db.adjust_balance(42, 5000, "topup")
+
+    def interrupted(self, qty=25, age=0):
+        order = self.db.create_order_and_charge(42, "cvs", "8", qty, 150)
+        if age:
+            with self.db._tx() as c:
+                c.execute("UPDATE orders SET created_at = created_at - ? WHERE id = ?", (age, order["id"]))
+        return order
+
+    async def settle(self):
+        await self.shop.resume_cvs_orders()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+
+    async def test_replay_completes_the_order_without_rebuying_earlier_chunks(self):
+        order = self.interrupted(25)                               # 20 + 5
+        await self.shop.otp.purchase("cvs", "8", 20, f"zr-{self.shop.install_id}-o{order['id']}-0")   # bought before the crash
+        self.assertEqual(len(self.charged), 1)
+        before = self.db.get_balance(42)
+        await self.settle()
+        done = self.db.get_order(order["id"])
+        self.assertEqual((done["status"], done["delivered_qty"], len(done["items"])), (sdb.ORDER_DELIVERED, 25, 25))
+        self.assertEqual(len(self.charged), 2)                     # only the missing chunk was bought
+        self.assertEqual(self.db.get_balance(42), before)          # the customer is not charged again
+        self.assertEqual(len(self.user.sent[0]["embeds"]), 10)     # coupons are DMed (header + first 9)
+        self.assertTrue(any("interrupted" in str(c) for c in self.shop.dm.await_args_list))
+
+    async def test_a_partial_replay_refunds_what_could_not_be_filled(self):
+        order = self.interrupted(25)
+        original = self.shop.otp.purchase
+
+        async def short(service, offer, qty, key):
+            if key.endswith("-1"):
+                raise OTPError(409, "Not enough stock")
+            return await original(service, offer, qty, key)
+        self.shop.otp.purchase = short
+        before = self.db.get_balance(42)
+        await self.settle()
+        done = self.db.get_order(order["id"])
+        self.assertEqual((done["status"], done["delivered_qty"]), (sdb.ORDER_PARTIAL, 20))
+        self.assertEqual(self.db.get_balance(42), before + 5 * 150)
+
+    async def test_old_orders_are_held_not_replayed(self):
+        from commands.shop import CVS_REPLAY_WINDOW_SECONDS
+        order = self.interrupted(5, age=CVS_REPLAY_WINDOW_SECONDS + 60)
+        await self.settle()
+        self.assertEqual(self.db.get_order(order["id"])["status"], sdb.ORDER_HELD)
+        self.assertEqual(self.charged, [])
+        self.assertIn(f"/refund order_id:{order['id']}", self.shop.alert_owner.await_args.args[1])
+
+    async def test_woolix_and_settled_orders_are_left_alone(self):
+        woolix = self.db.create_order_and_charge(42, "taco", "1", 1, 100)
+        done = self.interrupted(1)
+        self.db.finish_order(done["id"], status=sdb.ORDER_DELIVERED, delivered_qty=1, items=[{}], track_ids=[],
+                             cost_cents=0, refund_cents=0, error=None)
+        await self.settle()
+        self.assertEqual(self.db.get_order(woolix["id"])["status"], sdb.ORDER_PROCESSING)
+        self.assertEqual(self.charged, [])
+
+    async def test_nothing_happens_without_an_api_key(self):
+        order = self.interrupted(5)
+        self.shop.otp.configured = False
+        await self.settle()
+        self.assertEqual(self.db.get_order(order["id"])["status"], sdb.ORDER_PROCESSING)
+
+    async def test_replaying_twice_is_harmless(self):
+        order = self.interrupted(5)
+        await self.settle()
+        balance = self.db.get_balance(42)
+        await self.settle()
+        self.assertEqual(self.db.get_balance(42), balance)
+        self.assertEqual(len(self.charged), 1)
 
 
 class TestRegistration(unittest.TestCase):

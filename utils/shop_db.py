@@ -48,6 +48,7 @@ ORDER_DELIVERED = "delivered"
 ORDER_PARTIAL = "partial"
 ORDER_FAILED = "failed"
 ORDER_REFUNDED = "refunded"
+ORDER_HELD = "held"          # charged, outcome unknown: staff decides (/refund, or deliver by hand)
 
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -560,6 +561,14 @@ class ShopDB:
             )
             new = self._apply_delta(c, row["user_id"], amount, "refund", f"order:{order_id}", note, actor_id)
             return (amount, new)
+
+    def hold_order(self, order_id: int, reason: str) -> bool:
+        """Park a processing order for staff. The wallet stays charged. False if it was no longer processing."""
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE orders SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (ORDER_HELD, reason[:300], _now(), order_id, ORDER_PROCESSING))
+            return cur.rowcount == 1
 
     def set_order_tracking(self, order_id: int, track_ids: list) -> None:
         """Record supplier job ids on an order as soon as they exist (so a restart can resume it)."""

@@ -17,6 +17,7 @@ import asyncio
 import logging
 import re
 import time
+from urllib.parse import urlparse
 from typing import Awaitable, Callable
 
 import aiohttp
@@ -80,16 +81,35 @@ TACO_ITEMS = [
 
 ZIP_RE = re.compile(r"^\d{5}$")
 
+# Supplier text (errors, receipts) is untrusted and ends up in logs, SQLite and Discord messages. A card number
+# must never travel that path even if a supplier echoes the request back, so anything card-shaped is redacted.
+_CARD_RUN = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_CVV = re.compile(r"(?i)\b(cvv2?|cvc2?|security code)\b(\s*[:=]?\s*)\d{3,4}")
+_SENSITIVE_KEY = re.compile(r"card|cvv|cvc|pan\b|secret|token|auth|api_?key", re.I)
+
+
+def scrub(text, limit: int = 300) -> str:
+    """Redact card-like digit runs and CVVs, then truncate."""
+    t = _CARD_RUN.sub("[redacted]", str(text))
+    t = _CVV.sub(r"\1\2[redacted]", t)
+    return t[:limit]
+
 
 class WoolixError(Exception):
     """An error response (or network failure) from the Woolix API."""
 
     def __init__(self, status: int, message: str, code: str | None = None, payload: dict | None = None):
+        message = scrub(message)
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
         self.message = message
-        self.code = code
-        self.payload = payload or {}
+        self.code = scrub(code, 60) if code else None
+        self.payload = {}   # the raw response body is deliberately not kept: it could echo request fields
+
+    @property
+    def is_ambiguous(self) -> bool:
+        """The request may have been processed: a network failure, or a server-side error."""
+        return self.status == 0 or self.status >= 500
 
     @property
     def is_network(self) -> bool:
@@ -215,13 +235,18 @@ class WoolixClient:
         # Payment card for Panda / Burger King. Only ever sent in the body of a real order; never logged or stored.
         self._card = dict(card) if card and all(card.get(k) for k in ("number", "month", "year", "cvv", "zip")) else None
         self.base_url = base_url.rstrip("/")
+        url = urlparse(self.base_url)
+        # Card data is sent in request bodies: only ever over HTTPS (plain HTTP just for a local test server).
+        self._insecure = not (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1")))
+        if self._insecure:
+            logger.error("WOOLIX_API_BASE must be an https:// URL; the Woolix integration is disabled")
         self.owner_id = str(owner_id or "")
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._session: aiohttp.ClientSession | None = None
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_key) and not self._insecure
 
     @property
     def has_card(self) -> bool:
@@ -242,15 +267,19 @@ class WoolixClient:
 
     async def _request(self, method: str, path: str, *, params: dict | None = None,
                        body: dict | None = None, retries: int = 0) -> dict:
-        if not self.api_key:
-            raise WoolixError(0, "WOOLIX_API_KEY is not configured")
+        if not self.configured:
+            raise WoolixError(0, "Woolix is not configured (WOOLIX_API_KEY missing, or the base URL is not https)")
         headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
         url = f"{self.base_url}{path}"
         attempt = 0
         while True:
             try:
                 session = await self._get_session()
-                async with session.request(method, url, params=params, json=body, headers=headers) as resp:
+                # Never follow redirects: a 307/308 would resend the request body (the card) to wherever it points.
+                async with session.request(method, url, params=params, json=body, headers=headers,
+                                           allow_redirects=False) as resp:
+                    if 300 <= resp.status < 400:
+                        raise WoolixError(resp.status, "unexpected redirect from the Woolix API")
                     try:
                         payload = await resp.json(content_type=None)
                     except Exception:
@@ -323,12 +352,12 @@ class WoolixClient:
         data = await self._request("POST", f"{spec['prefix']}/orders", body=body, retries=0)
         job_id = data.get("job_id")
         if not job_id:
-            raise WoolixError(0, f"no job_id in response: {str(data)[:200]}", payload=data)
+            raise WoolixError(0, "no job_id in the order response")
         return str(job_id)
 
     async def get_order(self, service: str, job_id: str) -> dict:
         spec = service_spec(service)
-        return await self._request("GET", f"{spec['prefix']}/orders/{job_id}", retries=2)
+        return sanitize_snapshot(await self._request("GET", f"{spec['prefix']}/orders/{job_id}", retries=2))
 
     async def wait_for_order(self, service: str, job_id: str, *, timeout: float = 240.0, interval: float = 4.0,
                              on_step: Callable[[str], Awaitable[None]] | None = None) -> dict:
@@ -362,6 +391,50 @@ class WoolixClient:
 
 
 # ── receipts ────────────────────────────────────────────────────────────
+
+_KNOWN_RECEIPT_KEYS = {
+    "pickup_number", "order_id", "order_code", "name", "customer_name", "ready_at", "ready_time", "store_number",
+    "store_name", "vendor_name", "address", "items", "total", "reward_label", "email", "password",
+}
+_DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion"}   # billing internals
+_STATUSES = {"queued", "running", "confirmed", "dry_run", "failed"}
+
+
+def sanitize_receipt(receipt) -> dict:
+    """Keep only plain, short, scrubbed values. Known keys always pass; unknown keys pass only if harmless."""
+    if not isinstance(receipt, dict):
+        return {}
+    out: dict = {}
+    for key, value in receipt.items():
+        key = str(key)
+        if key in _DROPPED_RECEIPT_KEYS or _SENSITIVE_KEY.search(key):
+            continue
+        known = key in _KNOWN_RECEIPT_KEYS
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, (int, float)):
+            out[key] = value
+        elif isinstance(value, str):
+            if known or len(value) <= 120:
+                out[key] = scrub(value, 300)
+        elif isinstance(value, list) and known:
+            out[key] = [scrub(v, 200) for v in value[:20] if isinstance(v, (str, int, float))]
+    return out
+
+
+def sanitize_snapshot(snap: dict) -> dict:
+    """The order snapshot as the rest of the bot sees it: known fields only, nothing card-shaped."""
+    status = snap.get("status")
+    clean = {"job_id": scrub(snap.get("job_id", ""), 80), "status": status if status in _STATUSES else "running"}
+    if snap.get("step"):
+        clean["step"] = scrub(snap["step"], 120)
+    if snap.get("error"):
+        clean["error"] = scrub(snap["error"], 300)
+    if snap.get("receipt"):
+        clean["receipt"] = sanitize_receipt(snap["receipt"])
+    return clean
+
+
 
 _RECEIPT_LABELS = [
     ("pickup_number", "Pickup number"), ("order_id", "Pickup number"), ("order_code", "Order code"),

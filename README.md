@@ -113,7 +113,10 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 
 - All start **disabled**. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
-- Orders that outlive the bot (restart, slow job) are resumed on startup and still delivered.
+- **Unclear outcomes are held, not refunded.** If Woolix may have placed an order (network error, 5xx, no job id, unknown job, or a job unfinished after an hour) the customer stays charged and you get a DM with the order, job id and last known state. Check Woolix, then `/refund order_id:<n>` if it didn't go through, or send them the details yourself if it did. Clear rejections (bad request, no credits, rate limit) are still refunded automatically.
+- A reconciler runs every 30 seconds with the payment checker: it delivers or refunds finished jobs, so orders that outlive the bot or a restart are always settled or handed to you.
+- Supplier text is untrusted: redirects are never followed (a redirect would resend the card), the API base must be `https://`, card-shaped digits and CVVs are redacted from anything the API returns, and receipts are reduced to known/harmless fields before being stored or shown.
+- oh-my-otp (CVS) orders interrupted by a restart are replayed on startup with their original idempotency keys, so already-bought chunks aren't charged twice. Ones older than an hour are held for you instead.
 - `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
 - **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Customers never enter card details; you supply a **pool of single-use cards** and each order takes the next one.
   - Set `CARD_POOL_KEY` in Railway (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and keep a backup: cards are stored encrypted and unreadable without it).
