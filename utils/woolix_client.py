@@ -43,7 +43,29 @@ SERVICES: dict[str, dict] = {
             "description": "A free Bo's Chicken Sandwich, ready for pickup."},
     "ellianos": {"prefix": "/ellianos/api/v1", "kind": "simple", "name": "Ellianos", "emoji": "\U0001f964",
                  "description": "A free welcome drink (up to $8), ready for pickup."},
+    # Birthday gifts: the supplier needs a real card on every order, so these stay unavailable
+    # until WOOLIX_CARD_* is configured. The card is the owner's (customers never enter one).
+    # Offers carry their own price tiers (cost = credits x $0.23125, plus Panda's paid extra).
+    "panda": {"prefix": "/panda/api/v1", "kind": "simple", "name": "Panda Express", "emoji": "\U0001f961",
+              "description": "A free entree, appetizer or base plus a small extra, ready for pickup.",
+              "store_slots": True, "extras": True, "card": True,
+              "offers": {"1": {"label": "Gift + extra", "price_cents": 599, "cost_cents": 340}}},
+    "bk": {"prefix": "/bk/api/v1", "kind": "simple", "name": "Burger King", "emoji": "\U0001f354",
+           "description": "A free sandwich, burger or soft serve, ready for pickup.",
+           "store_slots": True, "card": True,
+           "offers": {"burger": {"label": "Burger / sandwich", "price_cents": 275, "cost_cents": 139},
+                      "ss": {"label": "Soft serve", "price_cents": 185, "cost_cents": 93}}},
 }
+
+# Panda: paid extras above this price are hidden (the extra is charged to the owner's card).
+MAX_EXTRA_CENTS = 250
+
+
+def offer_key(service: str, item_id: str) -> str:
+    """Which price tier an item belongs to. Only Burger King has two (soft serve is 4 credits, burgers 6)."""
+    if service == "bk":
+        return "ss" if item_id == "ss" else "burger"
+    return "1"
 
 # $185 / 800 credits = $0.23125 per credit, so a 2-credit order costs 46 cents.
 CREDIT_COST_CENTS_PER_ORDER = 46
@@ -136,13 +158,31 @@ def normalize_options(data: dict) -> list[dict]:
             for r in _as_list(data, "options") if isinstance(r, dict) and r.get("id") not in (None, "")]
 
 
+def _price_cents(value) -> int | None:
+    m = re.search(r"(\d+(?:\.\d+)?)", str(value or ""))
+    return round(float(m.group(1)) * 100) if m else None
+
+
+def normalize_extras(data: dict, max_cents: int = MAX_EXTRA_CENTS) -> list[dict]:
+    """Panda paid extras, cheapest first, dropping anything pricier than ``max_cents``."""
+    out = []
+    for r in _as_list(data, "extras"):
+        if not isinstance(r, dict) or r.get("id") in (None, ""):
+            continue
+        cents = _price_cents(r.get("price"))
+        if cents is None or cents > max_cents:
+            continue
+        out.append({"id": str(r["id"]), "name": str(r.get("name") or r["id"]), "price_cents": cents})
+    return sorted(out, key=lambda e: e["price_cents"])
+
+
 def normalize_slots(data: dict) -> list[dict]:
     return [{"at": str(r["at"]), "label": str(r.get("label") or r["at"])}
             for r in _as_list(data, "slots") if isinstance(r, dict) and r.get("at")]
 
 
 def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "",
-                     first_name: str = "", last_name: str = "") -> dict:
+                     first_name: str = "", last_name: str = "", card: dict | None = None) -> dict:
     """Request body for POST {prefix}/orders from a customer's selections."""
     kind = service_spec(service)["kind"]
     if kind == "taco":
@@ -155,18 +195,25 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
         body = {"zip": sel["zip"], "store": sel["store"], "flavor": sel["item_id"]}
         if sel.get("slot_at"):
             body["pickup_time"] = sel["slot_at"]
+        if sel.get("extra_id"):
+            body["extra"] = sel["extra_id"]
     body["submit"] = bool(submit)
     if first_name and last_name:  # the API wants both or neither
         body["first_name"] = first_name
         body["last_name"] = last_name
     if owner_id:
         body["owner_id"] = str(owner_id)
+    if card and submit and SERVICES[service].get("card"):
+        body["card"] = dict(card)
     return body
 
 
 class WoolixClient:
-    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, owner_id: str = "", timeout: float = 30.0):
+    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, owner_id: str = "", timeout: float = 30.0,
+                 card: dict | None = None):
         self.api_key = api_key
+        # Payment card for Panda / Burger King. Only ever sent in the body of a real order; never logged or stored.
+        self._card = dict(card) if card and all(card.get(k) for k in ("number", "month", "year", "cvv", "zip")) else None
         self.base_url = base_url.rstrip("/")
         self.owner_id = str(owner_id or "")
         self._timeout = aiohttp.ClientTimeout(total=timeout)
@@ -175,6 +222,14 @@ class WoolixClient:
     @property
     def configured(self) -> bool:
         return bool(self.api_key)
+
+    @property
+    def has_card(self) -> bool:
+        return self._card is not None
+
+    def __repr__(self) -> str:   # never leak the key or card into logs
+        return (f"<WoolixClient base={self.base_url} key={'set' if self.api_key else 'missing'} "
+                f"card={'set' if self._card else 'missing'}>")
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -232,18 +287,23 @@ class WoolixClient:
         return [{"id": str(r["id"]), "name": str(r.get("name") or r["id"]), "option_id": r.get("option_id") or ""}
                 for r in _as_list(data, "products") if isinstance(r, dict) and r.get("id") not in (None, "")]
 
-    async def options(self, service: str, store: str) -> list[dict]:
+    async def menu(self, service: str, store: str) -> dict:
+        """-> {"options": [{id, name}], "extras": [{id, name, price_cents}]} (extras only for Panda)."""
         spec = service_spec(service)
         if spec["kind"] != "simple":
             raise WoolixError(0, f"{service} has no /options endpoint")
         data = await self._request("GET", f"{spec['prefix']}/options", params={"store": store}, retries=1)
-        return normalize_options(data)
+        return {"options": normalize_options(data), "extras": normalize_extras(data)}
 
-    async def slots(self, service: str, zip_code: str) -> list[dict]:
+    async def options(self, service: str, store: str) -> list[dict]:
+        return (await self.menu(service, store))["options"]
+
+    async def slots(self, service: str, zip_code: str, store: str = "") -> list[dict]:
         spec = service_spec(service)
         if spec["kind"] != "simple":
             raise WoolixError(0, f"{service} has no /slots endpoint")
-        data = await self._request("GET", f"{spec['prefix']}/slots", params={"zip": zip_code}, retries=1)
+        params = {"store": store, "zip": zip_code} if spec.get("store_slots") else {"zip": zip_code}
+        data = await self._request("GET", f"{spec['prefix']}/slots", params=params, retries=1)
         return normalize_slots(data)
 
     # ── orders ──────────────────────────────────────────────────────────
@@ -252,8 +312,10 @@ class WoolixClient:
                           first_name: str = "", last_name: str = "") -> str:
         """Queue an order and return its job_id. Never retried (see module docstring)."""
         spec = service_spec(service)
+        if submit and spec.get("card") and not self._card:
+            raise WoolixError(0, "no payment card configured for this service")
         body = build_order_body(service, sel, submit=submit, owner_id=self.owner_id,
-                                first_name=first_name, last_name=last_name)
+                                first_name=first_name, last_name=last_name, card=self._card)
         data = await self._request("POST", f"{spec['prefix']}/orders", body=body, retries=0)
         job_id = data.get("job_id")
         if not job_id:
@@ -298,8 +360,10 @@ class WoolixClient:
 # ── receipts ────────────────────────────────────────────────────────────
 
 _RECEIPT_LABELS = [
-    ("pickup_number", "Pickup number"), ("order_id", "Order ID"), ("name", "Name"), ("customer_name", "Name"),
+    ("pickup_number", "Pickup number"), ("order_id", "Pickup number"), ("order_code", "Order code"),
+    ("name", "Name"), ("customer_name", "Name"),
     ("ready_at", "Ready"), ("ready_time", "Ready"), ("store_number", "Store"), ("vendor_name", "Store"),
+    ("store_name", "Store"), ("email", "Account email"), ("password", "Account password"),
     ("address", "Address"), ("items", "Items"), ("total", "Total"), ("reward_label", "Reward"),
 ]
 # Internal billing fields that customers don't need to see.

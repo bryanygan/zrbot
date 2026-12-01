@@ -88,7 +88,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "topup_requests_per_hour": 5,
 }
 
-# Woolix services: one service each with a single offer ("1"), so /shopadmin pricing
+# Woolix services: one offer each ("1"; Burger King has two price tiers), so /shopadmin pricing
 # and enable toggles work unchanged. They start disabled with a placeholder price;
 # cost_cents is 2 credits at $185 per 800 credits; edit it in /shopadmin if your rate changes.
 for _key, _spec in WOOLIX_SERVICES.items():
@@ -99,8 +99,13 @@ for _key, _spec in WOOLIX_SERVICES.items():
         "provider": "woolix",
         "enabled": False,
         "description": _spec["description"],
-        "offers": {"1": {"label": "Free order", "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
-                         "cost_cents": CREDIT_COST_CENTS_PER_ORDER, "enabled": True}},
+        "offers": {
+            okey: {**o, "enabled": True}
+            for okey, o in (_spec.get("offers") or {"1": {
+                "label": "Free order",
+                "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
+                "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()
+        },
     }
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]

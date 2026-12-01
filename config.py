@@ -64,6 +64,14 @@ STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')
 WOOLIX_API_BASE = os.getenv('WOOLIX_API_BASE', 'https://woolix.net')
 WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
+# Panda Express and Burger King need a payment card on every real order. Use a dedicated
+# virtual card with a spend limit (e.g. Privacy.com), set as Railway variables only. Never
+# commit these. Customers never enter card details; the services stay hidden without them.
+WOOLIX_CARD_NUMBER = os.getenv('WOOLIX_CARD_NUMBER', '')
+WOOLIX_CARD_MONTH = os.getenv('WOOLIX_CARD_MONTH', '')
+WOOLIX_CARD_YEAR = os.getenv('WOOLIX_CARD_YEAR', '')
+WOOLIX_CARD_CVV = os.getenv('WOOLIX_CARD_CVV', '')
+WOOLIX_CARD_ZIP = os.getenv('WOOLIX_CARD_ZIP', '')
 
 # Channel that holds the permanent shop dashboard message.
 SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')

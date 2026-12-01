@@ -86,7 +86,12 @@ def ts(t: float | None, style: str = "R") -> str:
 
 
 def sorted_offers(svc: dict) -> list[tuple[str, dict]]:
-    return sorted(svc["offers"].items(), key=lambda kv: float(kv[0]))
+    def order(kv):
+        try:
+            return (0, float(kv[0]))
+        except ValueError:      # non-numeric keys (Woolix tiers) keep their declared order, after the numeric ones
+            return (1, 0.0)
+    return sorted(svc["offers"].items(), key=order)
 
 
 def _embed_fingerprint(embed: discord.Embed) -> str:
@@ -186,9 +191,9 @@ class Shop:
         return self.db.get_settings()
 
     def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
-        # Woolix services stay hidden until WOOLIX_API_KEY is set.
+        # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set.
         return [(k, v) for k, v in s["services"].items()
-                if v.get("enabled") and (v.get("provider") != "woolix" or self.woolix.configured)]
+                if v.get("enabled") and (v.get("provider") != "woolix" or self.woolix.service_ready(k))]
 
     def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
         out = []

@@ -109,12 +109,15 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 
 #### Free food orders (Woolix)
 
-With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles and Ellianos**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
 
-- All five start **disabled** at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
+- All start **disabled**. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
 - Orders that outlive the bot (restart, slow job) are resumed on startup and still delivered.
 - `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
+- **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Set `WOOLIX_CARD_NUMBER`, `WOOLIX_CARD_MONTH`, `WOOLIX_CARD_YEAR`, `WOOLIX_CARD_CVV` and `WOOLIX_CARD_ZIP` as Railway variables, preferably for a dedicated virtual card with a spend limit. Customers never enter card details, and the two services stay hidden until the card is set. The card is only sent with real orders (never dry runs) and never logged.
+  - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
+  - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
 - Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
 
 ### Payment Methods

@@ -10,8 +10,8 @@ from commands.woolix_shop import STUCK_AFTER_SECONDS, Session, WoolixShop
 from utils import shop_db as sdb
 from utils.shop_db import ShopDB
 from utils.woolix_client import (
-    SERVICES, WoolixClient, WoolixError, build_order_body, normalize_options, normalize_slots, normalize_stores,
-    receipt_fields,
+    SERVICES, WoolixClient, WoolixError, build_order_body, normalize_extras, normalize_options, normalize_slots,
+    normalize_stores, offer_key, receipt_fields,
 )
 
 
@@ -362,7 +362,7 @@ class TestDryRun(WoolixFlowCase):
         client = MagicMock()
         client.configured = True
         client.stores = AsyncMock(return_value=[{"id": "1528", "label": "Brooklyn", "detail": ""}])
-        client.options = AsyncMock(return_value=[{"id": "9", "name": "Bo's Chicken Sandwich"}])
+        client.menu = AsyncMock(return_value={"options": [{"id": "9", "name": "Bo's Chicken Sandwich"}], "extras": []})
         client.slots = AsyncMock(return_value=[{"at": "2026-10-01 17:00:00", "label": "5:00 PM"}])
         client.place_order = AsyncMock(return_value="dj")
         client.wait_for_order = AsyncMock(return_value={"status": "dry_run", "receipt": {"total": "$0.00"}})
@@ -371,6 +371,140 @@ class TestDryRun(WoolixFlowCase):
         self.assertIn("dry_run", report)
         self.assertFalse(client.place_order.await_args.kwargs["submit"])
         self.assertEqual((await flow.dry_run("boj", "abc")), "❌ ZIP must be 5 digits.")
+
+
+CARD = {"number": "4111111111111111", "month": "07", "year": "31", "cvv": "123", "zip": "92126"}
+
+
+class TestCardServices(unittest.TestCase):
+    def test_card_only_sent_on_real_orders_for_card_services(self):
+        sel = {"zip": "07026", "store": "204203", "item_id": "e:1", "extra_id": "apps:2", "slot_at": "2026-10-17 11:15:00"}
+        real = build_order_body("panda", sel, submit=True, card=CARD)
+        self.assertEqual(real["card"], CARD)
+        self.assertEqual((real["flavor"], real["extra"], real["pickup_time"]), ("e:1", "apps:2", "2026-10-17 11:15:00"))
+        self.assertNotIn("card", build_order_body("panda", sel, submit=False, card=CARD))
+        self.assertNotIn("card", build_order_body("boj", sel, submit=True, card=CARD))   # free services never get one
+
+    def test_extras_are_capped_and_cheapest_first(self):
+        data = {"extras": [{"id": "a", "name": "Big", "price": "$4.50"}, {"id": "b", "name": "Spring Roll", "price": "$2.10"},
+                           {"id": "c", "name": "Cheap", "price": "$1.00"}, {"id": "d", "name": "No price"}]}
+        self.assertEqual([e["id"] for e in normalize_extras(data)], ["c", "b"])
+        self.assertEqual(normalize_extras(data)[1]["price_cents"], 210)
+
+    def test_offer_tiers(self):
+        self.assertEqual(offer_key("bk", "ss"), "ss")
+        self.assertEqual(offer_key("bk", "wj"), "burger")
+        self.assertEqual(offer_key("panda", "e:1"), "1")
+        self.assertEqual(offer_key("taco", "22167"), "1")
+
+    def test_card_is_validated_and_never_shown(self):
+        self.assertFalse(WoolixClient("k", card={"number": "4111"}).has_card)
+        client = WoolixClient("secret-key", card=CARD)
+        self.assertTrue(client.has_card)
+        self.assertNotIn("4111111111111111", repr(client))
+        self.assertNotIn("secret-key", repr(client))
+
+    def test_default_prices_follow_the_cvs_margin_curve(self):
+        tmp = tempfile.mkdtemp()
+        st = ShopDB(os.path.join(tmp, "x.db"))
+        try:
+            services = st.get_settings()["services"]
+            burger, soft = services["bk"]["offers"]["burger"], services["bk"]["offers"]["ss"]
+            self.assertEqual((burger["price_cents"], burger["cost_cents"]), (275, 139))
+            self.assertEqual((soft["price_cents"], soft["cost_cents"]), (185, 93))
+            self.assertEqual(services["panda"]["offers"]["1"]["cost_cents"], 340)
+            self.assertFalse(services["panda"]["enabled"] or services["bk"]["enabled"])
+        finally:
+            st._conn.close()
+
+    def test_non_numeric_offer_keys_do_not_crash_sorting(self):
+        from commands.shop import sorted_offers
+        self.assertEqual([k for k, _ in sorted_offers({"offers": {"burger": {}, "ss": {}}})], ["burger", "ss"])
+        self.assertEqual([k for k, _ in sorted_offers({"offers": {"12": {}, "4": {}, "x": {}}})], ["4", "12", "x"])
+
+    def test_slots_use_the_store_for_panda_and_bk_only(self):
+        async def run():
+            client = WoolixClient("k")
+            client._request = AsyncMock(return_value={"slots": []})
+            await client.slots("panda", "07026", "204203")
+            self.assertEqual(client._request.await_args.kwargs["params"], {"store": "204203", "zip": "07026"})
+            await client.slots("boj", "11220", "1528")
+            self.assertEqual(client._request.await_args.kwargs["params"], {"zip": "11220"})
+        asyncio.run(run())
+
+
+class TestCardFlows(WoolixFlowCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.fake.has_card = True
+
+        def enable(st):
+            st["services"]["bk"]["enabled"] = True
+            st["services"]["panda"]["enabled"] = True
+        self.db.update_settings(enable)
+
+    async def test_bk_tiers_charge_different_prices(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        burger = Session("bk", user_id=42, zip="07601", store="524", store_label="Hackensack", item_id="wj", item_name="Whopper Jr.")
+        out = await self.shop.woolix.place(self.user, burger)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual((out.order["offer"], out.order["total_cents"], out.order["cost_cents"]), ("burger", 275, 139))
+        soft = Session("bk", user_id=42, zip="07601", store="524", store_label="Hackensack", item_id="ss", item_name="Soft Serve")
+        out = await self.shop.woolix.place(self.user, soft)
+        self.assertEqual((out.order["offer"], out.order["total_cents"]), ("ss", 185))
+        self.assertEqual(self.db.get_balance(42), 1000 - 275 - 185)
+
+    async def test_panda_passes_the_extra_and_shows_it_on_the_receipt(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        sess = Session("panda", user_id=42, zip="07026", store="204203", store_label="Passaic St", item_id="e:1",
+                       item_name="Mushroom Chicken", extra_id="apps:2", extra_name="Veggie Spring Roll", slot_at="t")
+        self.fake.snap = {"status": "confirmed", "receipt": {"order_id": "A1", "email": "pool@x.com", "password": "pw",
+                                                            "total": "$2.94", "credit_used": 2}}
+        out = await self.shop.woolix.place(self.user, sess)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(self.fake.placed[0][1]["extra_id"], "apps:2")
+        self.assertEqual(out.order["total_cents"], 599)
+        await self.shop.deliver(self.user, out.order)
+        fields = {f.name: f.value for f in self.user.sent[0]["embeds"][1].fields}
+        self.assertEqual(fields["Pickup number"], "A1")
+        self.assertEqual(fields["Account email"], "pool@x.com")
+        self.assertEqual(out.order["items"][0]["extra"], "Veggie Spring Roll")
+
+    async def test_hidden_and_blocked_without_a_card(self):
+        self.fake.has_card = False
+        keys = [k for k, _ in self.shop.enabled_services(self.shop.settings())]
+        self.assertNotIn("bk", keys)
+        self.assertNotIn("panda", keys)
+        self.assertIn("taco", keys)
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.woolix.place(self.user, Session("bk", user_id=42, item_id="wj"))
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_disabled_tier_is_not_sellable(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.db.update_settings(lambda st: st["services"]["bk"]["offers"]["ss"].update(enabled=False))
+        out = await self.shop.woolix.place(self.user, Session("bk", user_id=42, item_id="ss"))
+        self.assertFalse(out.ok)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        items = self.shop.woolix._priced(Session("bk", user_id=42), [{"id": "wj", "name": "W"}, {"id": "ss", "name": "S"}])
+        self.assertEqual([i["id"] for i in items], ["wj"])
+        self.assertEqual(items[0]["desc"], "$2.75")
+
+    async def test_panda_dry_run_picks_a_cheap_extra(self):
+        client = MagicMock()
+        client.configured = True
+        client.stores = AsyncMock(return_value=[{"id": "204203", "label": "Passaic St", "detail": ""}])
+        client.menu = AsyncMock(return_value={"options": [{"id": "e:1", "name": "Chicken"}],
+                                              "extras": [{"id": "apps:2", "name": "Spring Roll", "price_cents": 210}]})
+        client.slots = AsyncMock(return_value=[{"at": "t", "label": "11:15 AM"}])
+        client.place_order = AsyncMock(return_value="dj")
+        client.wait_for_order = AsyncMock(return_value={"status": "dry_run", "receipt": {"total": "$2.94"}})
+        report = await WoolixShop(self.shop, client=client).dry_run("panda", "07026")
+        self.assertIn("$2.94", report)
+        self.assertEqual(client.place_order.await_args.args[1]["extra_id"], "apps:2")
+        self.assertEqual(client.slots.await_args.args, ("panda", "07026", "204203"))
+        self.assertFalse(client.place_order.await_args.kwargs["submit"])
 
 
 class TestRegistration(unittest.TestCase):
