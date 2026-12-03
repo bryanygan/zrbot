@@ -51,7 +51,7 @@ Commits on the branch (oldest first):
 | Quantity | No max except stock. The API caps at 20 per request, so the bot splits orders into batches |
 | Before purchasing | Check the owner's oh-my-otp balance first. If too low, DM the owner and show the customer a generic "contact staff" error **without charging** |
 | API failure after charge | Auto-refund the wallet and alert the owner |
-| Shop payment handles | Cash App `$bygan` · Venmo `@bghype` · Zelle `priinplup@gmail.com` · PayPal `paypal.me/BGHype` |
+| Shop payment handles | Set in `/shopadmin` → Payment methods (defaults in `utils/shop_db.py`) |
 | PayPal note | OK to include the code in the note (overrides the old "no notes" instruction) |
 | Top-up limits | Min $1, max $100, preset buttons plus custom amount |
 | Card fees | Added on top: 2.9% + $0.30, editable |
@@ -183,10 +183,10 @@ expired / cancelled ── late matching email ──▶ review
 
   | Method | Account | Note |
   |---|---|---|
-  | Zelle | `ganbryanbts@gmail.com` | Name is **Bryan Gan** |
-  | Venmo | `@BGHype` | Friends & Family, single emoji note only; last 4 digits **0054** if required |
-  | PayPal | `ganbryanbts@gmail.com` | Friends & Family, no notes |
-  | CashApp | `$bygan` | Must be from balance, single emoji note only |
+  | Zelle | see `PRIN_METHODS` in `commands/prinpayments.py` | Recipient name note |
+  | Venmo | see `PRIN_METHODS` | Friends & Family, single emoji note only; account last-4 note |
+  | PayPal | see `PRIN_METHODS` | Friends & Family, no notes |
+  | CashApp | see `PRIN_METHODS` | Must be from balance, single emoji note only |
   | Crypto | ETH, LTC, SOL, BTC, USDT, USDC | Message me for wallet addresses |
 
 - **Differences from the original `views.py`:**
@@ -202,7 +202,7 @@ expired / cancelled ── late matching email ──▶ review
   card    <:card:1576512154725785741>
   ```
   ⚠️ These must be usable by this bot: uploaded as application emojis, or in a server the bot is in. Otherwise Discord rejects any message containing those buttons, which would break the shop's payment screens. Running `/prinpayments` once after deploying is a quick check.
-- ⚠️ **Handle mismatch to confirm with the owner:** the shop uses Zelle `priinplup@gmail.com` and PayPal `paypal.me/BGHype`, while `/prinpayments` uses `ganbryanbts@gmail.com` for both. The shop handles can be changed in `/shopadmin` → Payment methods.
+- ⚠️ **Handle mismatch to confirm with the owner:** the shop's Zelle and PayPal handles (`/shopadmin` → Payment methods) differ from the ones `/prinpayments` uses (`REQUEST_HANDLES` in `commands/prinpayments.py`). The shop handles can be changed in `/shopadmin` → Payment methods.
 
 ---
 
@@ -280,7 +280,7 @@ Unknown shapes raise `OTPError("unexpected stock format …<raw response>")`, sh
 - Switching method retires the unused code; a payment already in "checking"/"review" is shown instead of a new code; max 10 codes per request. Staff can "Cancel request".
 - `/prinpayments` works in servers, the bot's DMs, and (as a user-installed app) any DM or group DM. In user-to-user DMs the bot can't edit the request message later, so it doesn't flip to "Paid" automatically: the customer and owner still get bot DMs, and the next click on any of its buttons refreshes it to its final state.
 - Direct payments don't block shop top-ups and are excluded from top-up stats (shown separately as "/prinpayments").
-- **Zelle for /prinpayments goes to Capital One** (`ganbryanbts@gmail.com`); alerts come from `capitalone@notification.capitalone.com`, subject `Good news: Someone sent you money with Zelle`, body `<NAME> has just sent you money with Zelle in the amount of $X.` then `Here's the message from <NAME>: <memo>`. Strict rule added; sanitized fixture `tests/fixtures/zelle_capital_one_received_code.eml`.
+- **Zelle for /prinpayments goes to Capital One** (same inbox as `GMAIL_ADDRESS`); alerts come from `capitalone@notification.capitalone.com`, subject `Good news: Someone sent you money with Zelle`, body `<NAME> has just sent you money with Zelle in the amount of $X.` then `Here's the message from <NAME>: <memo>`. Strict rule added; sanitized fixture `tests/fixtures/zelle_capital_one_received_code.eml`.
 
 ### 9c. Other offered or open items (not requested yet)
 - Per-method enable/disable toggles for `/prinpayments` (their old bot had them), e.g. in `/shopadmin`.

@@ -65,8 +65,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "5": {"label": "$5 off", "price_cents": 75, "cost_cents": 25, "enabled": True},
                 "7": {"label": "$7 off", "price_cents": 125, "cost_cents": 40, "enabled": True},
                 "8": {"label": "$8 off", "price_cents": 150, "cost_cents": 50, "enabled": True},
-                "11": {"label": "$11 off", "price_cents": 225, "cost_cents": 75, "enabled": True},
-                "12": {"label": "$12 off", "price_cents": 300, "cost_cents": 100, "enabled": True},
+                "11": {"label": "$11 off", "price_cents": 225, "cost_cents": 60, "enabled": True},
+                "12": {"label": "$12 off", "price_cents": 300, "cost_cents": 70, "enabled": True},
             },
         },
         # oh-my-otp sells Chevron as one product (offer "1"). Starts disabled: check the price, then turn it on.
