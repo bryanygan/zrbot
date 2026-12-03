@@ -12,6 +12,10 @@ logger = logging.getLogger("zrbot.otp")
 
 DEFAULT_BASE_URL = "https://dev.oh-my-otp.com"
 MAX_QTY_PER_REQUEST = 20
+# Services sold per offer (CVS: $4 off, $5 off, ...). Everything else (e.g. Chevron) is one product, which the
+# shop lists as offer "1" and buys without an ``offer`` field.
+OFFER_SERVICES = {"cvs"}
+SINGLE_OFFER_KEY = "1"
 
 
 class OTPError(Exception):
@@ -89,6 +93,10 @@ def parse_stock(data: dict, service: str) -> dict[str, int]:
         stock = data[service]  # {"cvs": {...}} with no "stock" wrapper
     if isinstance(stock, dict) and isinstance(stock.get(service), (dict, list)):
         stock = stock[service]  # response nested under the service name
+    elif isinstance(stock, dict) and service in stock and service not in OFFER_SERVICES:
+        return {SINGLE_OFFER_KEY: parse_count(stock[service])}   # {"chevron": 25939}: one product
+    elif isinstance(stock, (int, float, str)) and not isinstance(stock, bool):
+        return {SINGLE_OFFER_KEY: parse_count(stock)}
     if isinstance(stock, list):  # [{"offer": 4, "stock": 86}, ...]
         out: dict[str, int] = {}
         for row in stock:
@@ -182,5 +190,7 @@ class OTPClient:
 
     async def purchase(self, service: str, offer: str | int, qty: int, idempotency_key: str) -> dict:
         """Buy ``qty`` items. Retries network failures safely thanks to the idempotency key."""
-        body = {"service": service, "offer": int(offer), "qty": int(qty)}
+        body = {"service": service, "qty": int(qty)}
+        if service in OFFER_SERVICES:
+            body["offer"] = int(offer)
         return await self._post("/purchase", body, {"Idempotency-Key": idempotency_key}, retries=2)

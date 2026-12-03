@@ -69,6 +69,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "12": {"label": "$12 off", "price_cents": 300, "cost_cents": 100, "enabled": True},
             },
         },
+        # oh-my-otp sells Chevron as one product (offer "1"). Starts disabled: check the price, then turn it on.
+        # Cost is the single-account price; bigger orders are cheaper (5+ $1.25, 20+ $1.00) and the real cost
+        # of each order is recorded from the supplier's response.
+        "chevron": {
+            "name": "Chevron",
+            "emoji": "\u26fd",
+            "api_service": "chevron",
+            "enabled": False,
+            "description": "Chevron Texaco Rewards account with a welcome offer, delivered by DM.",
+            "offers": {
+                "1": {"label": "Account", "price_cents": 300, "cost_cents": 150, "enabled": True},
+            },
+        },
     },
     "payment_methods": {
         "cashapp": {"label": "Cash App", "handle": "$bygan", "enabled": True},

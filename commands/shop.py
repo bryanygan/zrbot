@@ -20,6 +20,7 @@ Flow
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -114,12 +115,47 @@ def pickup_text(services: list[dict]) -> str:
             continue
         if len(offers) == 1 and offers[0]["label"] == "Free order":
             prices = f"**{fmt(offers[0]['price_cents'])}**"
+        elif len(offers) > 2:   # e.g. KFC's four tiers: too long to list on one line
+            prices = f"from **{fmt(min(off['price_cents'] for off in offers))}**"
         else:
             prices = " \u00b7 ".join(f"{off['label']} **{fmt(off['price_cents'])}**" for off in offers)
         desc = re.sub(r",? ready for pickup\.?$", "", svc.get("description", "")).strip()
         head = f"{svc.get('emoji', '')} **{svc['name']}** \u2014 {prices}".strip()
         lines.append(head + (f"\n-# {desc}" if desc else ""))
     return "\n".join(lines)
+
+
+# oh-my-otp services that deliver a login (not a barcode): service key -> how to use it + which fields to show.
+ACCOUNT_SERVICES: dict[str, dict] = {
+    "chevron": {
+        "how": "Sign in to the Chevron Texaco Rewards app with the details below to use the welcome offer.",
+        "fields": [("welcomeSubText", "Offer"), ("offerExpiry", "Offer expires"), ("phone", "Phone"),
+                   ("email", "Email"), ("password", "Password")],
+        "link": ("location_check", "Find a participating station"),
+    },
+}
+
+
+def account_embed(service_key: str, name: str, item: dict, i: int, n: int, order_id: int) -> discord.Embed:
+    spec = ACCOUNT_SERVICES[service_key]
+    e = discord.Embed(title=f"{name} account ({i}/{n})", color=COLOR_SHOP)
+    shown = set()
+    for key, label in spec["fields"]:
+        value = item.get(key)
+        if value not in (None, ""):
+            shown.add(key)
+            inline = key not in ("welcomeSubText",)
+            e.add_field(name=label, value=f"`{str(value)[:1000]}`" if inline else str(value)[:1024], inline=inline)
+    link_key, link_label = spec.get("link", (None, None))
+    url = item.get(link_key) if link_key else None
+    if isinstance(url, str) and url.startswith("https://"):
+        shown.add(link_key)
+        e.description = f"[{link_label}]({url})"
+    for key, value in list(item.items()):
+        if key not in shown and value not in (None, "") and len(e.fields) < 10:
+            e.add_field(name=str(key)[:256], value=f"`{str(value)[:1000]}`", inline=False)
+    e.set_footer(text=f"Order #{order_id}")
+    return e
 
 
 def _embed_fingerprint(embed: discord.Embed) -> str:
@@ -140,6 +176,10 @@ class PurchaseOutcome:
     @property
     def insufficient(self) -> bool:
         return self.shortfall_cents > 0
+
+
+UPDATING_MESSAGE = ("\U0001f527 The bot is updating and will be back in about a minute. "
+                    "Please try again shortly. You have **not** been charged.")
 
 
 async def _safe_respond(interaction: discord.Interaction, content: str) -> None:
@@ -201,6 +241,12 @@ class Shop:
         self._dashboard_fingerprint: str | None = None
         self._started = False
         self._tasks: set[asyncio.Task] = set()
+        # Graceful shutdown: once draining, nothing new that moves money starts, and shutdown() waits for
+        # the "critical" sections already running (charging a wallet, buying from a supplier, a payment check).
+        self.draining = False
+        self._critical = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
         self.install_id = self.db.kv_get("install_id")
         if not self.install_id:
             self.install_id = secrets.token_hex(4)
@@ -212,6 +258,63 @@ class Shop:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    # ── graceful shutdown ───────────────────────────────────────────────
+
+    def enter_critical(self):
+        """Mark work that must not be cut off by a deploy. Returns an idempotent ``release()``."""
+        self._critical += 1
+        self._idle.clear()
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._critical -= 1
+            if self._critical <= 0:
+                self._critical = 0
+                self._idle.set()
+        return release
+
+    @contextlib.asynccontextmanager
+    async def critical(self):
+        release = self.enter_critical()
+        try:
+            yield
+        finally:
+            release()
+
+    @property
+    def in_progress(self) -> int:
+        return self._critical
+
+    async def shutdown(self, grace_seconds: float) -> bool:
+        """Stop starting new money-moving work, wait up to ``grace_seconds`` for running work, then stop the loops.
+
+        Returns True if everything finished in time. Anything cut off anyway is recovered on the next start
+        (orders are replayed or reconciled, payments rechecked).
+        """
+        self.draining = True
+        logger.info("Shutdown: draining, %d operation(s) in progress", self._critical)
+        clean = True
+        try:
+            await asyncio.wait_for(self._idle.wait(), timeout=grace_seconds)
+        except asyncio.TimeoutError:
+            clean = False
+            logger.warning("Shutdown: %d operation(s) still running after %ss; startup recovery will finish them",
+                           self._critical, grace_seconds)
+        for loop in (self.checker, self.dashboard_refresher):
+            if loop.is_running():
+                loop.cancel()
+        for client in (self.otp, self.stripe, self.woolix.client):
+            try:
+                await client.close()
+            except Exception:
+                logger.debug("Closing %r failed", client, exc_info=True)
+        logger.info("Shutdown: shop stopped%s", "" if clean else " (some work was cut off)")
+        return clean
 
     # ── settings helpers ────────────────────────────────────────────────
 
@@ -327,7 +430,7 @@ class Shop:
 
     async def dashboard_embed(self) -> discord.Embed:
         s = self.settings()
-        embed = discord.Embed(title="\U0001f6cd️ ZR Shop", color=COLOR_SHOP, timestamp=datetime.now(timezone.utc))
+        embed = discord.Embed(title="\U0001f6cd️ Munchies Shop", color=COLOR_SHOP, timestamp=datetime.now(timezone.utc))
         if not s["shop_open"]:
             embed.description = "\U0001f534 **The shop is temporarily closed.** Check back soon!"
         else:
@@ -335,8 +438,8 @@ class Shop:
             food = any(is_pickup(svc) for _, svc in services)
             coupons = any(not is_pickup(svc) for _, svc in services)
             if food and coupons:
-                step2 = "Press **Shop** and pick coupons, or a food order at a store near you"
-                step3 = "Coupons arrive instantly in your DMs; food orders DM you a pickup number"
+                step2 = "Press **Shop** and pick an item, or a food order at a store near you"
+                step3 = "Coupons and accounts arrive instantly in your DMs; food orders DM you a pickup number"
             elif food:
                 step2 = "Press **Shop**, pick an item and a store near you"
                 step3 = "Your pickup number arrives in your DMs"
@@ -556,8 +659,11 @@ class Shop:
             logger.exception("Dashboard tick failed")
 
     async def _checker_tick(self) -> None:
+        if self.draining:
+            return
         try:
-            await self.run_checks()
+            async with self.critical():
+                await self.run_checks()
         except Exception as exc:
             logger.exception("Payment check tick failed")
             await self.alert_owner("checker-crash", f"⚠️ **Shop:** payment checker error `{exc!r}`"[:1900], cooldown=3600)
@@ -906,6 +1012,8 @@ class Shop:
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
             return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
+        if self.draining:
+            return PurchaseOutcome(False, "Updating", UPDATING_MESSAGE)
         if not svc or not off or not svc.get("enabled") or not off.get("enabled") or svc.get("provider") == "woolix":
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
@@ -959,14 +1067,17 @@ class Shop:
                 )
                 return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
 
-            order = self.db.create_order_and_charge(user.id, service_key, str(offer), qty, unit)
-            if order is None:
-                balance = self.db.get_balance(user.id)
-                return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
-                                       shortfall_cents=max(total - balance, 1), balance_cents=balance)
+            async with self.critical():
+                if self.draining:   # checked inside the critical section, so shutdown either waits or we stop
+                    return PurchaseOutcome(False, "Updating", UPDATING_MESSAGE)
+                order = self.db.create_order_and_charge(user.id, service_key, str(offer), qty, unit)
+                if order is None:
+                    balance = self.db.get_balance(user.id)
+                    return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
+                                           shortfall_cents=max(total - balance, 1), balance_cents=balance)
 
-            order, balance, delivered, refund, status = await self._fulfil_and_settle(
-                order, svc, off, qty, unit, f"{user} `{user.id}`")
+                order, balance, delivered, refund, status = await self._fulfil_and_settle(
+                    order, svc, off, qty, unit, f"{user} `{user.id}`")
 
             if delivered == 0:
                 return PurchaseOutcome(False, "Purchase failed",
@@ -1050,6 +1161,8 @@ class Shop:
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         items = order["items"]
+        if order["service"] in ACCOUNT_SERVICES:
+            return [account_embed(order["service"], name, item, i, len(items), order["id"]) for i, item in enumerate(items, 1)]
         embeds = []
         for i, item in enumerate(items, 1):
             e = discord.Embed(title=f"{name} {label} coupon ({i}/{len(items)})", color=COLOR_SHOP)
@@ -1077,10 +1190,11 @@ class Shop:
             return self.woolix.receipt_header(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
+        how = ACCOUNT_SERVICES.get(order["service"], {}).get(
+            "how", "Show the barcode at checkout (or enter the ExtraCare number).")
         e = discord.Embed(
             title=f"\U0001f389 Your {name} order #{order['id']}",
-            description=(f"**{order['delivered_qty']}× {label}**\n"
-                         "Show the barcode at checkout (or enter the ExtraCare number). Save these somewhere safe."),
+            description=f"**{order['delivered_qty']}× {label}**\n{how} Save these somewhere safe.",
             color=COLOR_OK,
         )
         return e
@@ -1340,6 +1454,8 @@ class Shop:
         await self._show(interaction, edit=True, embed=embed, view=view)
 
     async def create_topup(self, interaction: discord.Interaction, amount: int, method: str, intent: dict | None) -> None:
+        if self.draining:
+            return await _safe_respond(interaction, UPDATING_MESSAGE)
         s = self.settings()
         if not (s["topup_min_cents"] <= amount <= s["topup_max_cents"]):
             return await _safe_respond(interaction, f"Top ups must be between {fmt(s['topup_min_cents'])} and {fmt(s['topup_max_cents'])}.")

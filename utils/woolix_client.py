@@ -1,7 +1,8 @@
 """Client for the Woolix Order API (https://woolixdoc.com, served from https://woolix.net).
 
-Only the free "welcome reward" services are wrapped here: Taco Bell, Dutch Bros,
-Insomnia Cookies, Bojangles and Ellianos. Each one has the same lifecycle:
+Wrapped here: the free "welcome reward" services (Taco Bell, Dutch Bros, Insomnia Cookies,
+Bojangles, Ellianos), KFC's rewards catalog, and the card-backed birthday gifts (Panda Express,
+Burger King). Each one has the same lifecycle:
 
     find stores -> pick an item (and a pickup time) -> POST order (202 + job_id)
     -> poll the job until it is ``confirmed`` / ``dry_run`` / ``failed``
@@ -32,6 +33,7 @@ FINAL_STATUSES = ("confirmed", "dry_run", "failed")
 #   taco   : zip -> store -> one of three fixed items, no pickup time
 #   dbros  : zip -> store -> drink category -> drink, no pickup time
 #   simple : zip -> store -> /options?store -> /slots?zip pickup time
+#   kfc    : zip -> store -> /rewards?store_number (items priced in 4 credit tiers), carry-out, no pickup time
 SERVICES: dict[str, dict] = {
     "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco Bell", "emoji": "\U0001f32e",
              "description": "A free welcome-reward taco, ready for pickup."},
@@ -51,6 +53,14 @@ SERVICES: dict[str, dict] = {
               "description": "A free entree, appetizer or base plus a small extra, ready for pickup.",
               "store_slots": True, "extras": True, "card": True,
               "offers": {"1": {"label": "Gift + extra", "price_cents": 599, "cost_cents": 340}}},
+    # KFC rewards catalog: 18 items in four credit tiers (2 / 4 / 8 / 12 credits), one price tier each.
+    # Offer keys are the credit cost, so they sort cheapest first. Starts disabled like the rest.
+    "kfc": {"prefix": "/kfc/api/v1", "kind": "kfc", "name": "KFC", "emoji": "\U0001f414",
+            "description": "A free KFC rewards item, from a side or drink up to a Big Box meal, for carry-out.",
+            "offers": {"2": {"label": "Small item", "price_cents": 100, "cost_cents": 46},
+                       "4": {"label": "Regular item", "price_cents": 185, "cost_cents": 93},
+                       "8": {"label": "Combo", "price_cents": 350, "cost_cents": 185},
+                       "12": {"label": "Big combo", "price_cents": 525, "cost_cents": 278}}},
     "bk": {"prefix": "/bk/api/v1", "kind": "simple", "name": "Burger King", "emoji": "\U0001f354",
            "description": "A free sandwich, burger or soft serve, ready for pickup.",
            "store_slots": True, "card": True,
@@ -62,10 +72,18 @@ SERVICES: dict[str, dict] = {
 MAX_EXTRA_CENTS = 250
 
 
+# KFC reward key (1-18, fixed by the API docs) -> credit tier, used when /rewards doesn't say.
+KFC_TIER_BY_KEY = {**{str(k): "12" for k in range(1, 5)}, **{str(k): "8" for k in range(5, 9)},
+                   **{str(k): "4" for k in range(9, 15)}, **{str(k): "2" for k in range(15, 19)}}
+KFC_TIERS = ("2", "4", "8", "12")
+
+
 def offer_key(service: str, item_id: str) -> str:
-    """Which price tier an item belongs to. Only Burger King has two (soft serve is 4 credits, burgers 6)."""
+    """Which price tier an item belongs to: Burger King (soft serve 4 credits, burgers 6) and KFC (credit tiers)."""
     if service == "bk":
         return "ss" if item_id == "ss" else "burger"
+    if service == "kfc":
+        return KFC_TIER_BY_KEY.get(str(item_id), "12")   # unknown key: charge the top tier, never undercharge
     return "1"
 
 # $185 / 800 credits = $0.23125 per credit, so a 2-credit order costs 46 cents.
@@ -162,6 +180,17 @@ def normalize_stores(service: str, data: dict) -> list[dict]:
             sid = row.get("vendor_id")
             label = row.get("name") or f"Store {sid}"
             detail = " · ".join(x for x in (_miles(row), ", ".join(x for x in (row.get("city"), row.get("state")) if x)) if x)
+        elif kind == "kfc":
+            if row.get("accepting_online_orders") is False:
+                continue
+            occasions = row.get("occasions")
+            if isinstance(occasions, list) and occasions and "CARRYOUT" not in occasions:
+                continue
+            sid = row.get("id")
+            label = row.get("name") or f"Store {sid}"
+            dist = row.get("distance")
+            where = ", ".join(str(x) for x in (row.get("addr"), row.get("city"), row.get("state")) if x)
+            detail = " · ".join(x for x in ((f"{dist:g} mi" if isinstance(dist, (int, float)) else ""), where) if x)
         else:
             sid = row.get("id")
             label = row.get("name") or f"Store {sid}"
@@ -196,6 +225,25 @@ def normalize_extras(data: dict, max_cents: int = MAX_EXTRA_CENTS) -> list[dict]
     return sorted(out, key=lambda e: e["price_cents"])
 
 
+def normalize_kfc_rewards(data: dict) -> list[dict]:
+    """KFC catalog -> [{"id": reward key, "name", "tier"}]. The tier comes from the documented key ranges, and an
+    item whose reported credit cost disagrees is dropped rather than sold at the wrong price."""
+    out = []
+    for r in _as_list(data, "rewards"):
+        if not isinstance(r, dict) or r.get("key") in (None, ""):
+            continue
+        key = str(r["key"])
+        tier = KFC_TIER_BY_KEY.get(key)
+        if tier is None:
+            continue
+        credits = r.get("credits")
+        if isinstance(credits, int) and not isinstance(credits, bool) and str(credits) != tier:
+            logger.warning("KFC reward %s reports %s credits, expected %s: skipped", key, credits, tier)
+            continue
+        out.append({"id": key, "name": str(r.get("title") or f"Reward {key}")[:100], "tier": tier})
+    return sorted(out, key=lambda i: (int(i["tier"]), int(i["id"])))
+
+
 def normalize_slots(data: dict) -> list[dict]:
     return [{"at": str(r["at"]), "label": str(r.get("label") or r["at"])}
             for r in _as_list(data, "slots") if isinstance(r, dict) and r.get("at")]
@@ -207,6 +255,8 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
     kind = service_spec(service)["kind"]
     if kind == "taco":
         body = {"zip": sel["zip"], "store": sel["store"], "occasion": "pick up", "sku": sel["item_id"]}
+    elif kind == "kfc":
+        body = {"store_number": str(sel["store"]), "reward_key": str(sel["item_id"]), "occasion": "CARRYOUT"}
     elif kind == "dbros":
         body = {"vendor_id": str(sel["store"]), "product_id": int(sel["product_id"]), "name": sel["item_name"]}
         if sel.get("option_id"):
@@ -316,6 +366,12 @@ class WoolixClient:
         return [{"id": str(r["id"]), "name": str(r.get("name") or r["id"]), "option_id": r.get("option_id") or ""}
                 for r in _as_list(data, "products") if isinstance(r, dict) and r.get("id") not in (None, "")]
 
+    async def kfc_rewards(self, store: str) -> list[dict]:
+        """KFC items available at this store right now."""
+        data = await self._request("GET", f"{SERVICES['kfc']['prefix']}/rewards",
+                                   params={"store_number": store}, retries=1)
+        return normalize_kfc_rewards(data)
+
     async def menu(self, service: str, store: str) -> dict:
         """-> {"options": [{id, name}], "extras": [{id, name, price_cents}]} (extras only for Panda)."""
         spec = service_spec(service)
@@ -396,7 +452,7 @@ _KNOWN_RECEIPT_KEYS = {
     "pickup_number", "order_id", "order_code", "name", "customer_name", "ready_at", "ready_time", "store_number",
     "store_name", "vendor_name", "address", "items", "total", "reward_label", "email", "password",
 }
-_DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion"}   # billing internals
+_DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion", "olo_id"}   # internals
 _STATUSES = {"queued", "running", "confirmed", "dry_run", "failed"}
 
 

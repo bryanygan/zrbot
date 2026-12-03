@@ -580,12 +580,27 @@ async def on_ready():
 # Run (with graceful shutdown)
 # ---------------------------------------------------------------------------
 
+SHUTDOWN_GRACE_SECONDS = float(_os.environ.get("SHUTDOWN_GRACE_SECONDS", "45"))
+
+
+async def _drain() -> None:
+    """On SIGTERM (a Railway deploy): stop new payments/orders and let running ones finish."""
+    from commands import shop as shop_mod
+    if shop_mod._shop is not None:
+        await shop_mod._shop.shutdown(SHUTDOWN_GRACE_SECONDS)
+
+
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
         print("Missing DISCORD_TOKEN in .env")
         exit(1)
+    import asyncio
+    from utils.lifecycle import serve
+    discord.utils.setup_logging(root=False)   # what bot.run() did
     try:
-        bot.run(DISCORD_TOKEN)
+        asyncio.run(serve(bot, DISCORD_TOKEN, _drain))
+    except KeyboardInterrupt:
+        pass
     finally:
         # Save tracking state on any shutdown (SIGINT, SIGTERM, crash)
         if getattr(bot, "tracking_monitor", None):
