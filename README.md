@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons via oh-my-otp), and payment management.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons via oh-my-otp, free food orders via Woolix), and payment requests with automatic payment checking.
 
 ## Features
 
@@ -80,16 +80,31 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 |---------|-------------|------------|
 | `Convert Address to CSV` (context menu) | Parse a message's address into a shipping CSV | Authorized users |
 
-### Shop (wallet top-ups + CVS coupons)
+### Shop (wallet top-ups, CVS coupons, free food orders)
 
-- Permanent dashboard message in `SHOP_CHANNEL_ID` with live prices and stock, plus **Shop**, **Top Up** and **Wallet** buttons
-- Customers top up a wallet with Cash App, Venmo, Zelle, PayPal F&F, or card (Stripe Checkout, fee added on top)
+- Permanent dashboard message in `SHOP_CHANNEL_ID` with live prices and stock, plus **Shop**, **Top Up** and **Wallet** buttons. It refreshes every 3 minutes and whenever settings change. Sold-out offers are hidden, and food services are grouped into one **Food & drinks · store pickup** section. The "How it works" steps adapt to what's on sale (coupons, food pickup, or both).
+- Customers top up a wallet with Cash App, Venmo, Zelle, PayPal F&F, or card (Stripe Checkout, fee added on top, **$5 minimum** by default)
 - Each top up gets a unique code (e.g. `ZR-K7Q3PM`) for the payment note. The bot watches Gmail every 30s and credits the wallet automatically when an authenticated payment email with that code and the exact amount arrives
-- Gmail sender authentication (DKIM/DMARC as verified by Gmail) blocks forged "you got paid" emails; each email can only credit once
 - If a payment can't be verified within the timeout, the amount is wrong, or it arrives late, the owner gets a DM with **Approve**, **Credit different amount** and **Deny** buttons
 - If a customer didn't have enough funds for an order, the top-up confirmation DM has a **Complete my order** button
 - Purchases check stock and your oh-my-otp balance before charging; failed or partial supplier orders are refunded to the wallet automatically. Coupons (barcode, expiry, ExtraCare #) are delivered by DM
-- `/shopadmin` dashboard: prices and costs (with a "markup × cost" tool), enable/disable services and offers, edit payment handles, top-up limits, card fee, timeouts, open/close the shop, pending payments, stats and profit
+- Customers can open at most 5 top-up requests per hour (configurable)
+- `/shopadmin` dashboard: prices and costs (with a "markup × cost" tool), services, payment handles, top-up limits (including the card minimum), card fee, timeouts, open/close the shop, pending payments, stats and profit (including `/prinpayments` totals)
+  - **Services**: one menu turns services on/off, a second opens a per-service screen to toggle that service and its individual offers. ⚠️ marks a service that is on but hidden because it's missing its Woolix key or card.
+
+#### Payment email security
+
+Only real payment notifications can credit money. An email must pass every check, or it goes to the owner for manual review instead of auto-crediting:
+
+- **Sender authentication**: Gmail's own `Authentication-Results` (authserv-id `mx.google.com`) must show a DKIM pass aligned with the provider's domain, or DMARC pass. The header is parsed strictly (comments and quoted strings can't inject a fake `dkim=pass`).
+- **Strict per-provider rules**: sender address, subject format and amount location must match a known notification type:
+  - Cash App: `cash@square.com`
+  - Venmo: `venmo@venmo.com`
+  - Zelle: Wells Fargo, and Capital One (`capitalone@notification.capitalone.com`)
+  - PayPal: `service@paypal.com` "<Name> sent you $X USD" emails, which must include a Transaction ID. PayPal **eChecks** always go to review (they can still bounce).
+  - The sender-name part of the subject may only contain letters, spaces and `. ' -`, and every dollar amount in the email must agree. Requests, invoices and "you sent" emails never credit.
+- **Recipient binding**: the email must have exactly one `To` header, every address in it must be `GMAIL_ADDRESS` or one of `PAYMENT_RECIPIENTS` (Gmail dots and `+tags` normalized), and `To` must be covered by a provider DKIM signature that the bot re-verifies itself (dkimpy, at most 3 signatures, 5s DNS timeout). This stops a payment to someone else being forwarded in to credit a wallet.
+- **Replay protection**: each email can credit once, and only the payment whose code is in the note.
 
 **Commands:**
 
@@ -111,7 +126,7 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 
 With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
 
-- All start **disabled**. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Turn them on in `/shopadmin` and edit price or cost there if your rate changes.
+- All start **disabled**; turn them on in `/shopadmin` → Services. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Edit price or cost in `/shopadmin` → Pricing if your rate changes.
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
 - **Unclear outcomes are held, not refunded.** If Woolix may have placed an order (network error, 5xx, no job id, unknown job, or a job unfinished after an hour) the customer stays charged and you get a DM with the order, job id and last known state. Check Woolix, then `/refund order_id:<n>` if it didn't go through, or send them the details yourself if it did. Clear rejections (bad request, no credits, rate limit) are still refunded automatically.
 - A reconciler runs every 30 seconds with the payment checker: it delivers or refunds finished jobs, so orders that outlive the bot or a restart are always settled or handed to you.
@@ -141,6 +156,19 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 |---------|-------------|------------|
 | `/payments` | Display payment method buttons | Everyone |
 | `/prinpayments` | Display Prin's payment buttons (Zelle, Venmo, PayPal, CashApp, Crypto) with copyable info | Everyone |
+| `/prinpayments amount:<usd> customer:<user> [note]` | Request a specific amount from a customer, checked automatically | Shop admins |
+
+`/prinpayments` works in servers, DMs with the bot, and (with the app added to your account) your own DMs and group DMs.
+
+#### Payment requests (`/prinpayments amount:...`)
+
+- Posts a request for the customer with buttons for **Zelle, Venmo, PayPal, Cash App, Card** and **Crypto**, plus **Cancel** for staff. Minimum $1, no maximum.
+- Picking a method gives the customer a unique code to put in the payment note (the note should contain **only** the code) and the exact amount. The bot watches Gmail with the same checks as wallet top-ups and confirms by DM to both of you.
+- These payments **never credit a wallet**; they are tracked separately and shown in `/shopadmin` stats.
+- Handles: Zelle and PayPal go to `ganbryanbts@gmail.com` (Zelle via Capital One), Venmo `@BGHype`, Cash App `$bygan`. Card uses Stripe Checkout with the card fee added.
+- Wrong amounts or unverifiable emails go to the owner for review with **Mark paid**, **Received a different amount** and **Deny**.
+- In a server or bot DM the request message updates itself to ✅ Paid. In user-to-user DMs the bot can't edit the message, so it updates the next time anyone presses one of its buttons (the confirmation DMs still arrive straight away).
+- Up to 10 payment attempts per request.
 
 ## Setup
 
@@ -186,15 +214,23 @@ WOOLIX_API_KEY=your_woolix_key
 SHOP_CHANNEL_ID=123456789012345678
 SHOP_LOG_CHANNEL_ID=123456789012345678
 
-# Shop: Gmail that receives Cash App / Venmo / PayPal / Wells Fargo Zelle emails
+# Shop: Gmail that receives Cash App / Venmo / PayPal / Zelle (Wells Fargo, Capital One) emails
 GMAIL_ADDRESS=you@gmail.com
 GMAIL_APP_PASSWORD=abcdabcdabcdabcd
+# Optional: other addresses that receive payments and forward into GMAIL_ADDRESS (comma-separated)
+PAYMENT_RECIPIENTS=
+# Optional: IMAP folder to watch (default "[Gmail]/All Mail")
+GMAIL_FOLDER=
 
 # Shop: Stripe secret key for card top ups (card is hidden if unset)
 STRIPE_SECRET_KEY=sk_live_...
 
 # Shop: optional extra admins (comma-separated Discord user IDs)
 SHOP_ADMIN_IDS=
+
+# Woolix Panda Express / Burger King cards (see "Free food orders")
+CARD_POOL_KEY=
+# WOOLIX_CARD_NUMBER= WOOLIX_CARD_MONTH= WOOLIX_CARD_YEAR= WOOLIX_CARD_CVV= WOOLIX_CARD_ZIP=   (optional fallback card)
 
 ```
 
@@ -205,11 +241,20 @@ pip install -r requirements.txt
 python bot.py
 ```
 
+### Tests
+
+```bash
+pip install pytest
+python -m pytest -q tests/ --ignore=tests/test_yupoo_live.py
+```
+
+Payment email tests sign their fixtures with a throwaway DKIM key generated per run (needs `openssl`), so no network access is required.
+
 ### Deployment
 
 A `Procfile` is included for deploying to platforms like Railway or Heroku.
 
-For persistent data on Railway, create a Volume and set `DATA_PATH` to the mount path.
+For persistent data on Railway, create a Volume and set `DATA_PATH` to the mount path. Railway deploys automatically from `main`.
 
 ## Project Structure
 
@@ -221,7 +266,7 @@ zrbot/
 ├── Procfile                  # Deployment process file
 ├── commands/
 │   ├── address.py            # Address-to-CSV context menu command
-│   ├── prinpayments.py       # /prinpayments payment buttons
+│   ├── prinpayments.py       # /prinpayments payment buttons and amount requests
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
 │   ├── woolix_shop.py        # Woolix free-food flow (ZIP, store, item, pickup time) + /woolixcheck
@@ -231,15 +276,16 @@ zrbot/
 │   ├── address_parser.py     # Address parsing and USPS validation
 │   ├── otp_client.py         # oh-my-otp API client
 │   ├── card_pool.py          # Encrypted single-use card pool for Panda / Burger King
-│   ├── payment_verifier.py   # Gmail IMAP payment email matching
-│   ├── shop_db.py            # SQLite wallets, ledger, payments, orders, settings
+│   ├── payment_verifier.py   # Payment email parsing, sender auth, DKIM recipient binding
+│   ├── shop_db.py            # SQLite wallets, ledger, payments, payment requests, orders, settings
 │   ├── shop_utils.py         # Money formatting, card fees, payment links
 │   ├── stripe_client.py      # Stripe Checkout client
 │   ├── woolix_client.py      # Woolix Order API client
 │   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/
-│   ├── test_shop.py          # Shop wallet, email matching and purchase tests
+│   ├── test_shop.py          # Wallet, payment email security, /prinpayments and purchase tests
+│   ├── test_woolix.py        # Woolix flow, card pool, admin services screen and dashboard tests
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums
