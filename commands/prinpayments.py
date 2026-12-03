@@ -230,6 +230,8 @@ async def start_payment(interaction: discord.Interaction, rid: int, method: str)
         return await shop_mod._safe_respond(interaction, f"This request is already **{req['status']}**.")
     if interaction.user.id != req["customer_id"]:
         return await shop_mod._safe_respond(interaction, f"Only <@{req['customer_id']}> can pay this request.")
+    if shop.draining and method != "crypto":
+        return await shop_mod._safe_respond(interaction, shop_mod.UPDATING_MESSAGE)
     if method == "crypto":
         embed = method_embed("crypto")
         embed.description = f"Amount: **{fmt(req['amount_cents'])}**. Message staff for a wallet address; they'll confirm by hand."

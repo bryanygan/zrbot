@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons via oh-my-otp, free food orders via Woolix), and payment requests with automatic payment checking.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food orders via Woolix), and payment requests with automatic payment checking.
 
 ## Features
 
@@ -80,7 +80,7 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 |---------|-------------|------------|
 | `Convert Address to CSV` (context menu) | Parse a message's address into a shipping CSV | Authorized users |
 
-### Shop (wallet top-ups, CVS coupons, free food orders)
+### Shop (wallet top-ups, CVS coupons, Chevron accounts, food orders)
 
 - Permanent dashboard message in `SHOP_CHANNEL_ID` with live prices and stock, plus **Shop**, **Top Up** and **Wallet** buttons. It refreshes every 3 minutes and whenever settings change. Sold-out offers are hidden, and food services are grouped into one **Food & drinks · store pickup** section. The "How it works" steps adapt to what's on sale (coupons, food pickup, or both).
 - Customers top up a wallet with Cash App, Venmo, Zelle, PayPal F&F, or card (Stripe Checkout, fee added on top, **$5 minimum** by default)
@@ -88,6 +88,7 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 - If a payment can't be verified within the timeout, the amount is wrong, or it arrives late, the owner gets a DM with **Approve**, **Credit different amount** and **Deny** buttons
 - If a customer didn't have enough funds for an order, the top-up confirmation DM has a **Complete my order** button
 - Purchases check stock and your oh-my-otp balance before charging; failed or partial supplier orders are refunded to the wallet automatically. Coupons (barcode, expiry, ExtraCare #) are delivered by DM
+- **Chevron** (oh-my-otp): a Chevron Texaco Rewards account with a welcome offer (phone, email, password, offer and expiry, plus a station-finder link), delivered by DM. Sold as one item with live stock. Starts **disabled** at $3.00 against a $1.50 cost (bulk orders cost the supplier less; the real cost is recorded per order).
 - Customers can open at most 5 top-up requests per hour (configurable)
 - `/shopadmin` dashboard: prices and costs (with a "markup × cost" tool), services, payment handles, top-up limits (including the card minimum), card fee, timeouts, open/close the shop, pending payments, stats and profit (including `/prinpayments` totals)
   - **Services**: one menu turns services on/off, a second opens a per-service screen to toggle that service and its individual offers. ⚠️ marks a service that is on but hidden because it's missing its Woolix key or card.
@@ -124,9 +125,10 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 
 #### Free food orders (Woolix)
 
-With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco Bell, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco Bell, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, KFC, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
 
 - All start **disabled**; turn them on in `/shopadmin` → Services. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Edit price or cost in `/shopadmin` → Pricing if your rate changes.
+- **KFC**: 18 rewards items for carry-out, priced in four tiers by their Woolix credit cost: Small item (2 credits, e.g. 5pc Nuggets, a side or a drink) $1.00, Regular item (4 credits, e.g. Pot Pie, 8pc Nuggets, Kids Meal) $1.85, Combo (8 credits, e.g. 3pc Tenders Combo) $3.50, Big combo (12 credits, e.g. Big Box) $5.25. Each tier can be priced or switched off on its own; an item whose reported credit cost doesn't match its documented tier is hidden rather than sold at the wrong price. No card needed. Starts **disabled**.
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
 - **Unclear outcomes are held, not refunded.** If Woolix may have placed an order (network error, 5xx, no job id, unknown job, or a job unfinished after an hour) the customer stays charged and you get a DM with the order, job id and last known state. Check Woolix, then `/refund order_id:<n>` if it didn't go through, or send them the details yourself if it did. Clear rejections (bad request, no credits, rate limit) are still refunded automatically.
 - A reconciler runs every 30 seconds with the payment checker: it delivers or refunds finished jobs, so orders that outlive the bot or a restart are always settled or handed to you.
@@ -250,11 +252,21 @@ python -m pytest -q tests/ --ignore=tests/test_yupoo_live.py
 
 Payment email tests sign their fixtures with a throwaway DKIM key generated per run (needs `openssl`), so no network access is required.
 
+GitHub Actions (`.github/workflows/tests.yml`) runs the same tests on Python 3.13 (production's version) for every pull request and push to `main`. `main` requires the **test** check to pass before a PR can merge.
+
 ### Deployment
 
 A `Procfile` is included for deploying to platforms like Railway or Heroku.
 
 For persistent data on Railway, create a Volume and set `DATA_PATH` to the mount path. Railway deploys automatically from `main`.
+
+**Graceful shutdown.** On a deploy Railway sends `SIGTERM` to the old instance, then kills it after `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` (set to `60`). On `SIGTERM` the bot:
+
+1. stops starting anything that moves money: new top ups, purchases, food orders and `/prinpayments` payments get "the bot is updating, back in about a minute" (nobody is charged);
+2. waits up to `SHUTDOWN_GRACE_SECONDS` (default `45`) for work already running: a wallet charge plus its supplier purchase, or a payment check. Food orders only count until their Woolix job id is saved, after which the startup reconciler can finish them;
+3. stops the payment checker and dashboard loops, closes its connections, and disconnects from Discord.
+
+Anything still cut off is recovered on the next start as before (CVS/Chevron orders replayed with their idempotency keys, Woolix jobs reconciled, payments rechecked). Ephemeral menus a customer had open stop responding after a restart, so they need to press **Shop** again.
 
 ## Project Structure
 
@@ -275,6 +287,7 @@ zrbot/
 ├── utils/
 │   ├── address_parser.py     # Address parsing and USPS validation
 │   ├── otp_client.py         # oh-my-otp API client
+│   ├── lifecycle.py          # SIGTERM-aware runner: drain the shop, then disconnect
 │   ├── card_pool.py          # Encrypted single-use card pool for Panda / Burger King
 │   ├── payment_verifier.py   # Payment email parsing, sender auth, DKIM recipient binding
 │   ├── shop_db.py            # SQLite wallets, ledger, payments, payment requests, orders, settings
@@ -286,6 +299,7 @@ zrbot/
 ├── tests/
 │   ├── test_shop.py          # Wallet, payment email security, /prinpayments and purchase tests
 │   ├── test_woolix.py        # Woolix flow, card pool, admin services screen and dashboard tests
+│   ├── test_services_and_shutdown.py  # Chevron, KFC, graceful shutdown and the SIGTERM runner
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums

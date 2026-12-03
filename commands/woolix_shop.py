@@ -1,4 +1,4 @@
-"""Woolix free-food services inside the shop (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos).
+"""Woolix food services inside the shop (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos, KFC, Panda, BK).
 
 Customer flow (all ephemeral, edited in place)::
 
@@ -218,6 +218,12 @@ class WoolixShop:
             if kind == "taco":
                 items = [dict(i) for i in TACO_ITEMS]
                 return await self._show_items(interaction, sess, items, "Pick your free item. Not every store carries every item.")
+            if kind == "kfc":
+                items = self._priced(sess, await self.client.kfc_rewards(sess.store))
+                if not items:
+                    return await self._edit(interaction, *self._error_screen(
+                        "That store has nothing available right now. Try another store.", sess, retry_zip=True))
+                return await self._show_items(interaction, sess, items, "Pick your free item. It's for carry-out.")
             if kind == "dbros":
                 cats = await self.client.categories(sess.store)
                 if not cats:
@@ -381,6 +387,8 @@ class WoolixShop:
         ok, why = self._available(sess.service_key, offer)
         if not ok:
             return Outcome(False, "Unavailable", why if "charged" in why else why + NOT_CHARGED)
+        if self.shop.draining:
+            return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
         svc, off = self._service(sess.service_key, offer)
         price = off["price_cents"]
         if expected_price is not None and price != expected_price:
@@ -394,17 +402,27 @@ class WoolixShop:
             if balance < price:
                 return Outcome(False, "Not enough funds", f"This costs **{fmt(price)}** but your wallet has **{fmt(balance)}**.",
                                reconfirm=True)
-            order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price)
-            if order is None:
-                return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.", reconfirm=True)
-            self._active.add(order["id"])
+            # Critical from the charge until the job id is saved: after that, reconcile() finishes it even
+            # across a restart, so a deploy doesn't have to wait out the (up to 4 min) live poll.
+            release = self.shop.enter_critical()
             try:
-                return await self._place_order(order, user, sess, svc, offer, on_step)
+                if self.shop.draining:
+                    return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
+                order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price)
+                if order is None:
+                    return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.",
+                                   reconfirm=True)
+                self._active.add(order["id"])
+                try:
+                    return await self._place_order(order, user, sess, svc, offer, on_step, release=release)
+                finally:
+                    self._active.discard(order["id"])
             finally:
-                self._active.discard(order["id"])
+                release()
 
 
-    async def _place_order(self, order: dict, user, sess: Session, svc: dict, offer: str, on_step) -> "WoolixOutcome":
+    async def _place_order(self, order: dict, user, sess: Session, svc: dict, offer: str, on_step,
+                           release=lambda: None) -> "WoolixOutcome":
         Outcome = WoolixOutcome
         shop_mod = _shop_mod()
         card = None
@@ -439,12 +457,13 @@ class WoolixShop:
         self.shop.db.set_order_tracking(order["id"], [job_id])
         meta = {"store": sess.store_label, "item": sess.item_name, "slot": sess.slot_label,
                 "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id}
+        self._remember_meta(order["id"], meta)   # so a restart mid-poll can still build the receipt
+        release()                                # recoverable from here on: a deploy no longer has to wait
         try:
             snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=on_step)
         except WoolixError as exc:   # 404 for a job id we were just given is unexplained: staff decide
             return await self._fail_order(order, user, svc, exc, hold=True)
         if snap.get("status") not in FINAL_STATUSES:
-            self._remember_meta(order["id"], meta)
             self.shop.spawn(self.resume_order(order["id"], sess.service_key))
             await self.shop.log(f"⏳ Woolix order #{order['id']}: <@{user.id}> {svc['name']} still running, will resume in the background")
             return Outcome(True, "⏳ Still working on it",
@@ -724,6 +743,12 @@ class WoolixShop:
         lines.append(f"store: {stores[0]['label']} (`{stores[0]['id']}`)")
         if spec["kind"] == "taco":
             sel["item_id"], sel["item_name"] = TACO_ITEMS[0]["id"], TACO_ITEMS[0]["name"]
+        elif spec["kind"] == "kfc":
+            rewards = await self.client.kfc_rewards(sel["store"])
+            lines.append(f"rewards: {len(rewards)} available")
+            if not rewards:
+                return "\n".join(lines) + "\n❌ no rewards at this store"
+            sel["item_id"], sel["item_name"] = rewards[0]["id"], rewards[0]["name"]
         elif spec["kind"] == "dbros":
             cats = await self.client.categories(sel["store"])
             lines.append(f"categories: {len(cats)}")
