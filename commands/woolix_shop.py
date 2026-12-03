@@ -1,4 +1,4 @@
-"""Woolix free-food services inside the shop (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos).
+"""Woolix free-food services inside the shop (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos).
 
 Customer flow (all ephemeral, edited in place)::
 

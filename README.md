@@ -124,7 +124,7 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 
 #### Free food orders (Woolix)
 
-With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco Bell, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
 
 - All start **disabled**; turn them on in `/shopadmin` → Services. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Edit price or cost in `/shopadmin` → Pricing if your rate changes.
 - The wallet is charged first and refunded automatically if Woolix rejects or fails the order. A real order is never retried, because the API has no idempotency key.
@@ -165,7 +165,7 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 - Posts a request for the customer with buttons for **Zelle, Venmo, PayPal, Cash App, Card** and **Crypto**, plus **Cancel** for staff. Minimum $1, no maximum.
 - Picking a method gives the customer a unique code to put in the payment note (the note should contain **only** the code) and the exact amount. The bot watches Gmail with the same checks as wallet top-ups and confirms by DM to both of you.
 - These payments **never credit a wallet**; they are tracked separately and shown in `/shopadmin` stats.
-- Handles: Zelle and PayPal go to `ganbryanbts@gmail.com` (Zelle via Capital One), Venmo `@BGHype`, Cash App `$bygan`. Card uses Stripe Checkout with the card fee added.
+- Each method shows the handle to pay; Zelle goes to a Capital One account. Card uses Stripe Checkout with the card fee added.
 - Wrong amounts or unverifiable emails go to the owner for review with **Mark paid**, **Received a different amount** and **Deny**.
 - In a server or bot DM the request message updates itself to ✅ Paid. In user-to-user DMs the bot can't edit the message, so it updates the next time anyone presses one of its buttons (the confirmation DMs still arrive straight away).
 - Up to 10 payment attempts per request.
@@ -206,7 +206,7 @@ DATA_PATH=/path/to/persistent/data
 # Shop: oh-my-otp API key (required for purchases)
 OTP_API_KEY=your_oh_my_otp_key
 
-# Shop: Woolix API key for the free food services (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos)
+# Shop: Woolix API key for the free food services (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos)
 WOOLIX_API_KEY=your_woolix_key
 # WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
 

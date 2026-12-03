@@ -1086,7 +1086,7 @@ class TestDashboardPickupSection(WoolixFlowCase):
         self.assertIn(PICKUP_HEADING, fields)
         self.assertIn("**Dutch Bros** — **$1.10**", fields[PICKUP_HEADING])
         self.assertNotIn("ready for pickup", fields[PICKUP_HEADING])
-        self.assertFalse(any("Taco" in name for name in fields))   # no separate field per food service
+        self.assertFalse(any("Taco Bell" in name for name in fields))   # no separate field per food service
         self.assertIn("pickup number", embed.description)
 
     async def test_coupons_only_keeps_original_steps(self):
@@ -1096,3 +1096,13 @@ class TestDashboardPickupSection(WoolixFlowCase):
         embed = await self.shop.dashboard_embed()
         self.assertNotIn(PICKUP_HEADING, {f.name for f in embed.fields})
         self.assertIn("how many you want", embed.description)
+
+
+class TestWoolixNamesFromCode(WoolixFlowCase):
+    def test_saved_old_name_is_replaced(self):
+        import json
+        raw = self.db.get_settings()
+        raw["services"]["taco"]["name"] = "Taco"
+        self.db.kv_set("settings", json.loads(json.dumps(raw)))
+        self.assertEqual(self.db.get_settings()["services"]["taco"]["name"], "Taco Bell")
+        self.assertTrue(self.db.get_settings()["services"]["taco"]["enabled"])   # other saved fields kept

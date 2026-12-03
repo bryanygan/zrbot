@@ -58,7 +58,7 @@ PAYMENT_RECIPIENTS = {a.strip().lower() for a in os.getenv('PAYMENT_RECIPIENTS',
 STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 
 # Woolix Order API (https://woolixdoc.com): free welcome-reward food orders
-# (Taco, Dutch Bros, Insomnia, Bojangles, Ellianos). Those services stay hidden
+# (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos). Those services stay hidden
 # from the shop until a key is set. WOOLIX_OWNER_ID is the "owner_id" the API
 # bills real orders to (your Woolix user id); leave empty to omit it.
 WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')

@@ -286,7 +286,14 @@ class ShopDB:
             )
 
     def get_settings(self) -> dict:
-        return _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
+        settings = _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
+        # Woolix display fields aren't editable in /shopadmin, so the code is the source of truth:
+        # a rename (e.g. "Taco" -> "Taco Bell") reaches databases that saved the old name.
+        for key, spec in WOOLIX_SERVICES.items():
+            svc = settings["services"].get(key)
+            if svc is not None:
+                svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"])
+        return settings
 
     def update_settings(self, mutate: Callable[[dict], None]) -> dict:
         """Apply ``mutate`` to the current settings and persist the result."""

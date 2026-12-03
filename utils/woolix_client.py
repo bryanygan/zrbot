@@ -1,6 +1,6 @@
 """Client for the Woolix Order API (https://woolixdoc.com, served from https://woolix.net).
 
-Only the free "welcome reward" services are wrapped here: Taco, Dutch Bros,
+Only the free "welcome reward" services are wrapped here: Taco Bell, Dutch Bros,
 Insomnia Cookies, Bojangles and Ellianos. Each one has the same lifecycle:
 
     find stores -> pick an item (and a pickup time) -> POST order (202 + job_id)
@@ -33,7 +33,7 @@ FINAL_STATUSES = ("confirmed", "dry_run", "failed")
 #   dbros  : zip -> store -> drink category -> drink, no pickup time
 #   simple : zip -> store -> /options?store -> /slots?zip pickup time
 SERVICES: dict[str, dict] = {
-    "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco", "emoji": "\U0001f32e",
+    "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco Bell", "emoji": "\U0001f32e",
              "description": "A free welcome-reward taco, ready for pickup."},
     "dbros": {"prefix": "/dbros/api/v1", "kind": "dbros", "name": "Dutch Bros", "emoji": "☕",
               "description": "A free welcome Medium drink, ready for pickup.",
@@ -72,7 +72,7 @@ def offer_key(service: str, item_id: str) -> str:
 CREDIT_COST_CENTS_PER_ORDER = 46
 DEFAULT_PRICE_CENTS = 100
 
-# Taco welcome-reward items (fixed by the API docs; not every store carries all of them).
+# Taco Bell welcome-reward items (fixed by the API docs; not every store carries all of them).
 TACO_ITEMS = [
     {"id": "22167", "name": "Beefy 5-Layer Burrito"},
     {"id": "22110", "name": "Seasoned Beef Soft Taco"},
