@@ -385,51 +385,134 @@ class MarkupModal(discord.ui.Modal, title="Set all prices from cost"):
 # ── services ────────────────────────────────────────────────────────────────
 
 
+def _service_status(shop: "Shop", key: str, svc: dict) -> str:
+    """On/off, plus why an enabled Woolix service still isn't showing in the shop."""
+    if not svc.get("enabled"):
+        return OFF
+    if svc.get("provider") == "woolix" and not shop.woolix.service_ready(key):
+        return "\u26a0\ufe0f"
+    return ON
+
+
 async def services_screen(shop: "Shop", interaction: discord.Interaction) -> None:
+    # A fixed number of components however many services exist: Discord allows 5 rows per message,
+    # so one-button-plus-one-select per service overflowed once the Woolix services were added.
     s = shop.settings()
+    services = list(s["services"].items())[:25]
     embed = discord.Embed(title="\U0001f9e9 Services", color=COLOR_ADMIN,
-                          description="Turn whole services or individual offers on and off.")
-    view = AdminView(shop)
-    for key, svc in s["services"].items():
+                          description="Pick which services are on with the first menu. "
+                                      "Use the second menu to turn individual offers on or off.")
+    not_ready = False
+    for key, svc in services:
+        status = _service_status(shop, key, svc)
+        not_ready |= status not in (ON, OFF)
         enabled_offers = [off["label"] for _, off in _shop_mod().sorted_offers(svc) if off.get("enabled")]
-        embed.add_field(name=f"{ON if svc.get('enabled') else OFF} {svc['name']}",
-                        value="Offers on: " + (", ".join(enabled_offers) or "none"), inline=False)
-        view.add_item(ServiceToggleButton(shop, key, svc))
-        view.add_item(OfferToggleSelect(shop, key, svc))
+        embed.add_field(name=f"{status} {svc.get('emoji', '')} {svc['name']}".replace("  ", " "),
+                        value="Offers on: " + (", ".join(enabled_offers) or "none"), inline=True)
+    if not_ready:
+        embed.set_footer(text="\u26a0\ufe0f = on, but hidden from customers until its Woolix key/card is set up.")
+    view = AdminView(shop)
+    view.add_item(ServiceToggleSelect(shop, services))
+    view.add_item(ServiceOffersPicker(shop, services))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
+
+
+class ServiceToggleSelect(discord.ui.Select):
+    def __init__(self, shop: "Shop", services: list[tuple[str, dict]]):
+        options = [discord.SelectOption(label=svc["name"][:100], value=key, emoji=svc.get("emoji") or None,
+                                        default=bool(svc.get("enabled")))
+                   for key, svc in services]
+        super().__init__(placeholder="Services that are on…", options=options,
+                         min_values=0, max_values=len(options), row=0)
+        self.shop = shop
+        self.keys = [key for key, _ in services]
+
+    async def callback(self, interaction: discord.Interaction):
+        chosen = set(self.values)
+
+        def mutate(st):
+            for key in self.keys:  # only the services this menu showed
+                if key in st["services"]:
+                    st["services"][key]["enabled"] = key in chosen
+        self.shop.db.update_settings(mutate)
+        await services_screen(self.shop, interaction)
+        await self.shop.refresh_dashboard_soon()
+
+
+class ServiceOffersPicker(discord.ui.Select):
+    def __init__(self, shop: "Shop", services: list[tuple[str, dict]]):
+        options = [discord.SelectOption(label=f"{svc['name']} offers"[:100], value=key, emoji=svc.get("emoji") or None)
+                   for key, svc in services]
+        super().__init__(placeholder="Edit offers for a service…", options=options, row=1)
+        self.shop = shop
+
+    async def callback(self, interaction: discord.Interaction):
+        await service_offers_screen(self.shop, interaction, self.values[0])
+
+
+async def service_offers_screen(shop: "Shop", interaction: discord.Interaction, key: str) -> None:
+    s = shop.settings()
+    svc = s["services"].get(key)
+    if svc is None:
+        return await services_screen(shop, interaction)
+    embed = discord.Embed(title=f"\U0001f9e9 {svc['name']}", color=COLOR_ADMIN,
+                          description=f"Service: {_service_status(shop, key, svc)} "
+                                      f"{'on' if svc.get('enabled') else 'off'}")
+    for _, off in _shop_mod().sorted_offers(svc):
+        embed.add_field(name=f"{ON if off.get('enabled') else OFF} {off['label']}",
+                        value=fmt(off["price_cents"]), inline=True)
+    view = AdminView(shop)
+    view.add_item(ServiceToggleButton(shop, key, svc))
+    view.add_item(OfferToggleSelect(shop, key, svc))
+    view.add_item(ServicesBackButton(shop))
+    await _render(interaction, embed, view, edit=True)
+
+
+class ServicesBackButton(discord.ui.Button):
+    def __init__(self, shop: "Shop"):
+        super().__init__(label="Back to services", emoji="\u2b05\ufe0f", style=discord.ButtonStyle.secondary, row=4)
+        self.shop = shop
+
+    async def callback(self, interaction: discord.Interaction):
+        await services_screen(self.shop, interaction)
 
 
 class ServiceToggleButton(discord.ui.Button):
     def __init__(self, shop: "Shop", key: str, svc: dict):
         on = svc.get("enabled")
-        super().__init__(label=f"{'Disable' if on else 'Enable'} {svc['name']}",
-                         style=discord.ButtonStyle.danger if on else discord.ButtonStyle.success)
+        super().__init__(label=f"{'Disable' if on else 'Enable'} {svc['name']}"[:80],
+                         style=discord.ButtonStyle.danger if on else discord.ButtonStyle.success, row=0)
         self.shop, self.key = shop, key
 
     async def callback(self, interaction: discord.Interaction):
-        self.shop.db.update_settings(lambda st: st["services"][self.key].__setitem__("enabled", not st["services"][self.key]["enabled"]))
-        await services_screen(self.shop, interaction)
+        def mutate(st):
+            svc = st["services"].get(self.key)
+            if svc is not None:
+                svc["enabled"] = not svc.get("enabled")
+        self.shop.db.update_settings(mutate)
+        await service_offers_screen(self.shop, interaction, self.key)
         await self.shop.refresh_dashboard_soon()
 
 
 class OfferToggleSelect(discord.ui.Select):
     def __init__(self, shop: "Shop", key: str, svc: dict):
-        offers = _shop_mod().sorted_offers(svc)
-        options = [discord.SelectOption(label=f"{svc['name']} {off['label']}", value=okey, default=bool(off.get("enabled")))
+        offers = _shop_mod().sorted_offers(svc)[:25]
+        options = [discord.SelectOption(label=f"{svc['name']} {off['label']}"[:100], value=okey,
+                                        default=bool(off.get("enabled")))
                    for okey, off in offers]
-        super().__init__(placeholder=f"{svc['name']} offers that are on…", options=options,
-                         min_values=0, max_values=len(options))
+        super().__init__(placeholder=f"{svc['name']} offers that are on…"[:150], options=options,
+                         min_values=0, max_values=len(options), row=1)
         self.shop, self.key = shop, key
 
     async def callback(self, interaction: discord.Interaction):
         chosen = set(self.values)
 
         def mutate(st):
-            for okey, off in st["services"][self.key]["offers"].items():
+            for okey, off in st["services"].get(self.key, {}).get("offers", {}).items():
                 off["enabled"] = okey in chosen
         self.shop.db.update_settings(mutate)
-        await services_screen(self.shop, interaction)
+        await service_offers_screen(self.shop, interaction, self.key)
         await self.shop.refresh_dashboard_soon()
 
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 import time
 from collections import defaultdict
@@ -94,6 +95,31 @@ def sorted_offers(svc: dict) -> list[tuple[str, dict]]:
         except ValueError:      # non-numeric keys (Woolix tiers) keep their declared order, after the numeric ones
             return (1, 0.0)
     return sorted(svc["offers"].items(), key=order)
+
+
+PICKUP_HEADING = "\U0001f37d\ufe0f Food & drinks \u00b7 store pickup"
+
+
+def is_pickup(svc: dict) -> bool:
+    """Woolix services: one order picked up in store, no stock count."""
+    return svc.get("provider") == "woolix"
+
+
+def pickup_text(services: list[dict]) -> str:
+    """One compact block for every pickup service: name, price(s), then what you get."""
+    lines = []
+    for svc in services:
+        offers = [off for _, off in sorted_offers(svc) if off.get("enabled")]
+        if not offers:
+            continue
+        if len(offers) == 1 and offers[0]["label"] == "Free order":
+            prices = f"**{fmt(offers[0]['price_cents'])}**"
+        else:
+            prices = " \u00b7 ".join(f"{off['label']} **{fmt(off['price_cents'])}**" for off in offers)
+        desc = re.sub(r",? ready for pickup\.?$", "", svc.get("description", "")).strip()
+        head = f"{svc.get('emoji', '')} **{svc['name']}** \u2014 {prices}".strip()
+        lines.append(head + (f"\n-# {desc}" if desc else ""))
+    return "\n".join(lines)
 
 
 def _embed_fingerprint(embed: discord.Embed) -> str:
@@ -305,16 +331,34 @@ class Shop:
         if not s["shop_open"]:
             embed.description = "\U0001f534 **The shop is temporarily closed.** Check back soon!"
         else:
+            services = self.enabled_services(s)
+            food = any(is_pickup(svc) for _, svc in services)
+            coupons = any(not is_pickup(svc) for _, svc in services)
+            if food and coupons:
+                step2 = "Press **Shop** and pick coupons, or a food order at a store near you"
+                step3 = "Coupons arrive instantly in your DMs; food orders DM you a pickup number"
+            elif food:
+                step2 = "Press **Shop**, pick an item and a store near you"
+                step3 = "Your pickup number arrives in your DMs"
+            else:
+                step2 = "Press **Shop**, pick a service and how many you want"
+                step3 = "Your items arrive instantly in your DMs"
             embed.description = (
                 "**How it works**\n"
                 "**1.** Press **Top Up** to add funds to your wallet\n"
-                "**2.** Press **Shop**, pick a service and how many you want\n"
-                "**3.** Your items arrive instantly in your DMs"
+                f"**2.** {step2}\n"
+                f"**3.** {step3}"
             )
-        for key, svc in self.enabled_services(s):
+        services = self.enabled_services(s)
+        for key, svc in services:
+            if is_pickup(svc):
+                continue
             stock = await self.get_stock(key, max_age=120)
             value = (svc.get("description", "") + "\n" + self.catalog_text(svc, stock, hide_sold_out=True)).strip()
             embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(), value=value[:1024], inline=False)
+        food_text = pickup_text([svc for _, svc in services if is_pickup(svc)])
+        if food_text:
+            embed.add_field(name=PICKUP_HEADING, value=food_text[:1024], inline=False)
         methods = " · ".join(method_with_emoji(k, m["label"]) for k, m in self.enabled_methods(s))
         embed.add_field(name="\U0001f4b3 Payment methods", value=methods or "None available", inline=False)
         embed.set_footer(text="Keep your DMs open so the bot can deliver your items. Prices & stock update automatically.")
@@ -327,9 +371,14 @@ class Shop:
         if not services:
             embed.description = "No services are available right now."
         for key, svc in services:
+            if is_pickup(svc):
+                continue
             cached = self._stock.get(key)
             embed.add_field(name=f"{svc.get('emoji', '')} {svc['name']}".strip(),
                             value=self.catalog_text(svc, cached[1] if cached else None)[:1024], inline=False)
+        food_text = pickup_text([svc for _, svc in services if is_pickup(svc)])
+        if food_text:
+            embed.add_field(name=PICKUP_HEADING, value=food_text[:1024], inline=False)
         return embed
 
     def payment_embed(self, p: dict, *, note: str | None = None) -> discord.Embed:

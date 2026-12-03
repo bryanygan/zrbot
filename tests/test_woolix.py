@@ -4,7 +4,7 @@ import asyncio
 import os
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from commands.woolix_shop import STUCK_AFTER_SECONDS, Session, WoolixShop
 from utils import card_pool as cp
@@ -1024,3 +1024,75 @@ class TestViews(WoolixFlowCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAdminServicesScreen(WoolixFlowCase):
+    """/shopadmin → Services must fit Discord's 5-row limit with every service listed."""
+
+    def interaction(self):
+        inter = MagicMock()
+        inter.response.is_done = MagicMock(return_value=False)
+        inter.response.edit_message = AsyncMock()
+        return inter
+
+    def rendered(self, inter):
+        kwargs = inter.response.edit_message.call_args.kwargs
+        kwargs["view"].to_components()   # what discord.py sends; raises on a bad layout
+        return kwargs["embed"], kwargs["view"]
+
+    async def test_services_screen_fits_with_all_services(self):
+        from commands import shop_admin
+        self.assertGreater(len(self.shop.settings()["services"]), 5)
+        inter = self.interaction()
+        await shop_admin.services_screen(self.shop, inter)
+        embed, view = self.rendered(inter)
+        self.assertEqual(len(embed.fields), len(self.shop.settings()["services"]))
+        toggle = next(c for c in view.children if isinstance(c, shop_admin.ServiceToggleSelect))
+        self.assertEqual({o.value for o in toggle.options if o.default}, {"cvs", "taco"})
+
+    async def test_toggle_select_sets_enabled_services(self):
+        from commands import shop_admin
+        services = list(self.shop.settings()["services"].items())
+        sel = shop_admin.ServiceToggleSelect(self.shop, services)
+        with patch.object(shop_admin.ServiceToggleSelect, "values", new_callable=PropertyMock,
+                          return_value=["insomnia", "boj"]):
+            await sel.callback(self.interaction())
+        on = {k for k, v in self.shop.settings()["services"].items() if v["enabled"]}
+        self.assertEqual(on, {"insomnia", "boj"})
+
+    async def test_offer_screen_renders_and_toggles_service(self):
+        from commands import shop_admin
+        for key in self.shop.settings()["services"]:
+            inter = self.interaction()
+            await shop_admin.service_offers_screen(self.shop, inter, key)
+            self.rendered(inter)
+        btn = shop_admin.ServiceToggleButton(self.shop, "boj", self.shop.settings()["services"]["boj"])
+        await btn.callback(self.interaction())
+        self.assertTrue(self.shop.settings()["services"]["boj"]["enabled"])
+
+
+class TestDashboardPickupSection(WoolixFlowCase):
+    async def test_food_services_are_grouped_and_steps_mention_pickup(self):
+        from commands.shop import PICKUP_HEADING
+        self.shop.otp.configured = False
+        self.shop.woolix.service_ready = lambda k: True
+
+        def enable(st):
+            for k in ("taco", "dbros", "boj"):
+                st["services"][k]["enabled"] = True
+        self.db.update_settings(enable)
+        embed = await self.shop.dashboard_embed()
+        fields = {f.name: f.value for f in embed.fields}
+        self.assertIn(PICKUP_HEADING, fields)
+        self.assertIn("**Dutch Bros** — **$1.10**", fields[PICKUP_HEADING])
+        self.assertNotIn("ready for pickup", fields[PICKUP_HEADING])
+        self.assertFalse(any("Taco" in name for name in fields))   # no separate field per food service
+        self.assertIn("pickup number", embed.description)
+
+    async def test_coupons_only_keeps_original_steps(self):
+        from commands.shop import PICKUP_HEADING
+        self.shop.otp.configured = False
+        self.db.update_settings(lambda st: st["services"]["taco"].__setitem__("enabled", False))
+        embed = await self.shop.dashboard_embed()
+        self.assertNotIn(PICKUP_HEADING, {f.name for f in embed.fields})
+        self.assertIn("how many you want", embed.description)
