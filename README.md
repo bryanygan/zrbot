@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food orders via Woolix), and payment requests with automatic payment checking.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food orders via Woolix, restaurant pickup and Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
 
 ## Features
 
@@ -80,7 +80,7 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 |---------|-------------|------------|
 | `Convert Address to CSV` (context menu) | Parse a message's address into a shipping CSV | Authorized users |
 
-### Shop (wallet top-ups, CVS coupons, Chevron accounts, food orders)
+### Shop (wallet top-ups, CVS coupons, Chevron accounts, food and pickup orders)
 
 - Permanent dashboard message in `SHOP_CHANNEL_ID` with live prices and stock, plus **Shop**, **Top Up** and **Wallet** buttons. It refreshes every 3 minutes and whenever settings change. Sold-out offers are hidden, and food services are grouped into one **Food & drinks · store pickup** section. The "How it works" steps adapt to what's on sale (coupons, food pickup, or both).
 - Customers top up a wallet with Cash App, Venmo, Zelle, PayPal F&F, or card (Stripe Checkout, fee added on top, **$5 minimum** by default)
@@ -120,6 +120,7 @@ Only real payment notifications can credit money. An email must pass every check
 | `/orders <user> [order_id]` | List orders, or show one order's coupons with a resend button | Shop admins |
 | `/stock` | Live oh-my-otp stock, prices, margins and balance | Shop admins |
 | `/payment <code>` | Look up a top up by code and approve / deny it | Shop admins |
+| `/shopchannels setup <category_id>` / `refresh` / `remove` | One channel with its own buttons per service | Shop admins |
 
 Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and settings are stored in `shop.db` (SQLite) inside `DATA_PATH`.
 
@@ -145,6 +146,26 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
   - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
   - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
 - Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
+
+#### Restaurant pickup and Black Rock Coffee (Nova Labs)
+
+With `NOVA_API` set, the shop sells pickup orders through the [Nova Labs API](https://novalabs.solutions/docs): **Five Guys, Wingstop, Smoothie King, Red Robin, Carl's Jr., Hardee's, Cold Stone, Raising Cane's** and **Black Rock Coffee**. All start **disabled**; turn them on in `/shopadmin` → Services.
+
+- The customer builds their order on the [pickup cart site](https://pickup-cart-production.up.railway.app/) (store, items, pickup name), presses **Order** in Discord and pastes the cart code. Nova prices it and the bot shows a review (store, items, pickup name, price). **Nothing is charged until they press Confirm.** The receipt (order number, ready time, tracking link) arrives by DM.
+- **Pricing.** Restaurants: the customer pays a **percent of the menu total** (default **40%**, minimum charge $2.00); Nova's own fee is 20% of the total, so the default keeps half. Black Rock is one drink per order at a flat price (default **$3.00**; Nova's fee is $1.50). Change both in `/shopadmin` → Pricing. The bot never charges less than Nova's fee for that order.
+- Limits from Nova: $40 food subtotal per restaurant order (`over_limit`), 3 orders in progress at once, and a review expires after 5 minutes (the bot cancels it at Nova when the customer walks away).
+- **Balance.** Before charging a customer, the bot checks that your Nova balance covers the fee; if not, the customer isn't charged and you get a DM. You're also warned when the balance drops under $5.
+- **Safety.** The Nova order id is saved with the charge. If the confirm times out, the bot restarts, or a deploy interrupts it, the reconciler (every 30s) finishes it: a charged review is confirmed, a failure is refunded, and `placement_unknown` / `placement_unconfirmed` (may have gone through) are **held** for you instead of refunded. Check the Nova bot's placed orders, then `/refund` if it didn't go through.
+- `NOVA_CART_SITE` overrides the cart site link; `NOVA_API_BASE` the API base URL.
+
+#### Service channels (`/shopchannels`)
+
+Give each service its own channel with its own message and buttons:
+
+- `/shopchannels setup category_id:<id>` creates a read-only channel under that category for every **enabled** oh-my-otp and Nova service (CVS, Chevron, Five Guys, Black Rock…), each with a service message (price, live stock or how to order, payment methods) and **Buy / Order**, **Top Up** and **Wallet** buttons. Options: `include_food:True` adds the Woolix services, `include_disabled:True` adds services that are off. Run it again after turning on more services: existing channels are reused, new ones added. The bot needs **Manage Channels** and **Manage Permissions** on the category. To copy a category ID, turn on Developer Mode in Discord, then right-click the category → **Copy Category ID**.
+- The messages refresh with the main shop message. A service that's turned off (or the shop closing) greys out its button and says it's unavailable.
+- The main shop message lists services that have their own channel as links instead of full sections; **Shop** still offers everything.
+- `/shopchannels refresh` re-posts or updates every message now; `/shopchannels remove [service]` deletes the channels (asks first).
 
 ### Payment Methods
 
@@ -211,6 +232,10 @@ OTP_API_KEY=your_oh_my_otp_key
 # Shop: Woolix API key for the free food services (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos)
 WOOLIX_API_KEY=your_woolix_key
 # WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
+
+# Shop: Nova Labs API key for restaurant pickup + Black Rock Coffee (hidden if unset)
+NOVA_API=your_nova_key
+# NOVA_CART_SITE=https://pickup-cart-production.up.railway.app/   (optional) NOVA_API_BASE=https://api.novalabs.solutions/v1
 
 # Shop: channel for the permanent shop message, and an optional log channel
 SHOP_CHANNEL_ID=123456789012345678
@@ -282,6 +307,8 @@ zrbot/
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
 │   ├── woolix_shop.py        # Woolix free-food flow (ZIP, store, item, pickup time) + /woolixcheck
+│   ├── nova_shop.py          # Nova Labs pickup / Black Rock flow (cart code, review, confirm, reconcile)
+│   ├── service_channels.py   # /shopchannels: one channel + message + buttons per service
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/
@@ -294,12 +321,14 @@ zrbot/
 │   ├── shop_utils.py         # Money formatting, card fees, payment links
 │   ├── stripe_client.py      # Stripe Checkout client
 │   ├── woolix_client.py      # Woolix Order API client
+│   ├── nova_client.py        # Nova Labs API client
 │   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/
 │   ├── test_shop.py          # Wallet, payment email security, /prinpayments and purchase tests
 │   ├── test_woolix.py        # Woolix flow, card pool, admin services screen and dashboard tests
 │   ├── test_services_and_shutdown.py  # Chevron, KFC, graceful shutdown and the SIGTERM runner
+│   ├── test_nova.py          # Nova orders (charge, refund, hold, reconcile) and service channels
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums

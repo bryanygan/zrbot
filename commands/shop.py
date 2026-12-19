@@ -102,8 +102,13 @@ PICKUP_HEADING = "\U0001f37d\ufe0f Food & drinks \u00b7 store pickup"
 
 
 def is_pickup(svc: dict) -> bool:
-    """Woolix services: one order picked up in store, no stock count."""
-    return svc.get("provider") == "woolix"
+    """Woolix and Nova services: one order picked up in store, no stock count."""
+    return svc.get("provider") in ("woolix", "nova")
+
+
+def is_otp(svc: dict | None) -> bool:
+    """oh-my-otp services (no provider field): counted stock, bought in bulk, delivered instantly."""
+    return bool(svc) and svc.get("provider") in (None, "otp")
 
 
 def pickup_text(services: list[dict]) -> str:
@@ -113,7 +118,10 @@ def pickup_text(services: list[dict]) -> str:
         offers = [off for _, off in sorted_offers(svc) if off.get("enabled")]
         if not offers:
             continue
-        if len(offers) == 1 and offers[0]["label"] == "Free order":
+        if svc.get("provider") == "nova":
+            from commands.nova_shop import price_text
+            prices = price_text(svc)
+        elif len(offers) == 1 and offers[0]["label"] == "Free order":
             prices = f"**{fmt(offers[0]['price_cents'])}**"
         elif len(offers) > 2:   # e.g. KFC's four tiers: too long to list on one line
             prices = f"from **{fmt(min(off['price_cents'] for off in offers))}**"
@@ -226,6 +234,10 @@ class Shop:
         self.otp = OTPClient(OTP_API_KEY, OTP_API_BASE)
         from commands.woolix_shop import WoolixShop  # deferred: that module imports this one
         self.woolix = WoolixShop(self)
+        from commands.nova_shop import NovaShop
+        self.nova = NovaShop(self)
+        from commands.service_channels import ServiceChannels
+        self.channels = ServiceChannels(self)
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
@@ -308,7 +320,7 @@ class Shop:
         for loop in (self.checker, self.dashboard_refresher):
             if loop.is_running():
                 loop.cancel()
-        for client in (self.otp, self.stripe, self.woolix.client):
+        for client in (self.otp, self.stripe, self.woolix.client, self.nova.client):
             try:
                 await client.close()
             except Exception:
@@ -322,9 +334,16 @@ class Shop:
         return self.db.get_settings()
 
     def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
-        # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set.
-        return [(k, v) for k, v in s["services"].items()
-                if v.get("enabled") and (v.get("provider") != "woolix" or self.woolix.service_ready(k))]
+        # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set;
+        # Nova services until NOVA_API is set.
+        return [(k, v) for k, v in s["services"].items() if v.get("enabled") and self.service_ready(k, v)]
+
+    def service_ready(self, key: str, svc: dict) -> bool:
+        if svc.get("provider") == "woolix":
+            return self.woolix.service_ready(key)
+        if svc.get("provider") == "nova":
+            return self.nova.service_ready(key)
+        return True
 
     def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
         out = []
@@ -388,7 +407,7 @@ class Shop:
     async def get_stock(self, service_key: str, *, max_age: float = 60) -> dict[str, int] | None:
         s = self.settings()
         svc = s["services"].get(service_key)
-        if not svc or svc.get("provider") == "woolix":  # Woolix items have no stock count
+        if not is_otp(svc):  # Woolix / Nova items have no stock count
             return None
         cached = self._stock.get(service_key)
         if cached and time.time() - cached[0] < max_age:
@@ -453,6 +472,9 @@ class Shop:
                 f"**3.** {step3}"
             )
         services = self.enabled_services(s)
+        own = self.channels.mapping()
+        with_channel = [(k, v) for k, v in services if k in own]
+        services = [(k, v) for k, v in services if k not in own]
         for key, svc in services:
             if is_pickup(svc):
                 continue
@@ -462,6 +484,10 @@ class Shop:
         food_text = pickup_text([svc for _, svc in services if is_pickup(svc)])
         if food_text:
             embed.add_field(name=PICKUP_HEADING, value=food_text[:1024], inline=False)
+        if with_channel:
+            embed.add_field(name="\U0001f4cc More in their own channels",
+                            value=" · ".join(f"{v.get('emoji', '')} <#{own[k]['channel_id']}>".strip()
+                                             for k, v in with_channel)[:1024], inline=False)
         methods = " · ".join(method_with_emoji(k, m["label"]) for k, m in self.enabled_methods(s))
         embed.add_field(name="\U0001f4b3 Payment methods", value=methods or "None available", inline=False)
         embed.set_footer(text="Keep your DMs open so the bot can deliver your items. Prices & stock update automatically.")
@@ -621,6 +647,10 @@ class Shop:
             await self.ensure_dashboard()
         except Exception:
             logger.exception("Dashboard refresh failed")
+        try:
+            await self.channels.refresh()
+        except Exception:
+            logger.exception("Service channel refresh failed")
 
     # ── lifecycle ───────────────────────────────────────────────────────
 
@@ -657,6 +687,10 @@ class Shop:
             await self.ensure_dashboard()
         except Exception:
             logger.exception("Dashboard tick failed")
+        try:
+            await self.channels.refresh()
+        except Exception:
+            logger.exception("Service channel refresh failed")
 
     async def _checker_tick(self) -> None:
         if self.draining:
@@ -682,6 +716,10 @@ class Shop:
                 await self.woolix.reconcile()
             except Exception:
                 logger.exception("Woolix reconcile failed")
+            try:
+                await self.nova.reconcile()
+            except Exception:
+                logger.exception("Nova reconcile failed")
 
     async def _check_stripe(self) -> None:
         if not self.stripe.configured:
@@ -1014,7 +1052,7 @@ class Shop:
             return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
         if self.draining:
             return PurchaseOutcome(False, "Updating", UPDATING_MESSAGE)
-        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or svc.get("provider") == "woolix":
+        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or not is_otp(svc):
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
@@ -1158,6 +1196,8 @@ class Shop:
         svc, off = self.offer_info(s, order["service"], order["offer"])
         if svc and svc.get("provider") == "woolix":
             return self.woolix.receipt_embeds(order)
+        if svc and svc.get("provider") == "nova":
+            return self.nova.receipt_embeds(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         items = order["items"]
@@ -1188,6 +1228,8 @@ class Shop:
         svc, off = self.offer_info(s, order["service"], order["offer"])
         if svc and svc.get("provider") == "woolix":
             return self.woolix.receipt_header(order)
+        if svc and svc.get("provider") == "nova":
+            return self.nova.receipt_header(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         how = ACCOUNT_SERVICES.get(order["service"], {}).get(
@@ -1231,7 +1273,7 @@ class Shop:
         """
         if not self.otp.configured:
             return
-        keys = [k for k, v in self.settings()["services"].items() if v.get("provider") != "woolix"]
+        keys = [k for k, v in self.settings()["services"].items() if is_otp(v)]
         now = time.time()
         for order in self.db.orders_with_status(sdb.ORDER_PROCESSING, keys):
             if now - order["created_at"] > CVS_REPLAY_WINDOW_SECONDS:
@@ -1305,6 +1347,21 @@ class Shop:
             view.add_item(ServicePicker(services))
         view.add_item(NavButton("Wallet", "wallet", emoji="\U0001f45b"))
         await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def start_service(self, interaction: discord.Interaction, service_key: str, *, fresh: bool = False) -> None:
+        """Open a service: Woolix / Nova ask for a ZIP or cart code in a modal, oh-my-otp shows its offers.
+
+        ``fresh``: the click came from a public message (a service channel), so reply in a new private message
+        instead of editing the one that was clicked.
+        """
+        svc = self.settings()["services"].get(service_key)
+        if svc and svc.get("provider") == "woolix":
+            return await self.woolix.start(interaction, service_key)
+        if svc and svc.get("provider") == "nova":
+            return await self.nova.start(interaction, service_key)
+        if fresh:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        await self.show_offers(interaction, service_key)
 
     async def show_offers(self, interaction: discord.Interaction, service_key: str) -> None:
         if not interaction.response.is_done():
@@ -1670,10 +1727,7 @@ class ServicePicker(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         shop = get_shop()
-        svc = shop.settings()["services"].get(self.values[0])
-        if svc and svc.get("provider") == "woolix":
-            return await run_safely(interaction, shop.woolix.start(interaction, self.values[0]))
-        await run_safely(interaction, shop.show_offers(interaction, self.values[0]))
+        await run_safely(interaction, shop.start_service(interaction, self.values[0]))
 
 
 class OfferPicker(discord.ui.Select):
@@ -1982,8 +2036,9 @@ def setup(bot: commands.Bot) -> Shop:
     async def wallet_cmd(interaction: discord.Interaction):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
-    from commands import shop_admin, woolix_shop
+    from commands import service_channels, shop_admin, woolix_shop
     shop_admin.setup(bot, _shop)
+    service_channels.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)
     woolix_shop.setup_cardpool(bot, _shop)
     logger.info("Shop registered (wallet + admin commands)")

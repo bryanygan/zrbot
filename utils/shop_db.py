@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from utils.nova_client import SERVICES as NOVA_SERVICES
 from utils.woolix_client import CREDIT_COST_CENTS_PER_ORDER, DEFAULT_PRICE_CENTS, SERVICES as WOOLIX_SERVICES
 
 # Payment code alphabet: no 0/O/1/I to avoid customers mistyping codes.
@@ -120,6 +121,24 @@ for _key, _spec in WOOLIX_SERVICES.items():
                 "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
                 "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()
         },
+    }
+
+# Nova Labs services. Pickup restaurants are priced as a percent of the store's food total (Nova's own fee is
+# 20% of it), with price_cents as the minimum charge; Black Rock is one drink at a flat price (Nova's fee: $1.50).
+# They start disabled.
+NOVA_PICKUP_PERCENT = 40
+for _key, _spec in NOVA_SERVICES.items():
+    _offer = ({"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
+              if _spec["kind"] == "pickup" else
+              {"label": "Drink", "price_cents": 300, "cost_cents": 150, "enabled": True})
+    DEFAULT_SETTINGS["services"][_key] = {
+        "name": _spec["name"],
+        "emoji": _spec["emoji"],
+        "api_service": _key,
+        "provider": "nova",
+        "enabled": False,
+        "description": _spec["description"],
+        "offers": {"1": _offer},
     }
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
@@ -302,7 +321,7 @@ class ShopDB:
         settings = _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
         # Woolix display fields aren't editable in /shopadmin, so the code is the source of truth:
         # a rename (e.g. "Taco" -> "Taco Bell") reaches databases that saved the old name.
-        for key, spec in WOOLIX_SERVICES.items():
+        for key, spec in {**WOOLIX_SERVICES, **NOVA_SERVICES}.items():
             svc = settings["services"].get(key)
             if svc is not None:
                 svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"])

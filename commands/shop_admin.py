@@ -50,6 +50,18 @@ def _margin(price: int, cost: int) -> str:
     return f"{'+' if diff >= 0 else ''}{fmt(diff)} ({pct})"
 
 
+def add_chunked_field(embed: discord.Embed, name: str, text: str) -> None:
+    """Add ``text`` as one or more fields of at most 1024 characters, splitting between lines."""
+    chunk, first = "", True
+    for line in text.split("\n"):
+        if chunk and len(chunk) + len(line) + 1 > 1024:
+            embed.add_field(name=name if first else "\u200b", value=chunk, inline=False)
+            chunk, first = "", False
+        chunk = f"{chunk}\n{line}" if chunk else line[:1024]
+    if chunk:
+        embed.add_field(name=name if first else "\u200b", value=chunk, inline=False)
+
+
 def offers_table(shop: "Shop", stock_by_service: dict[str, dict | None]) -> str:
     s = shop.settings()
     lines = []
@@ -59,6 +71,10 @@ def offers_table(shop: "Shop", stock_by_service: dict[str, dict | None]) -> str:
         for okey, off in _shop_mod().sorted_offers(svc):
             n = stock.get(okey) if stock else None
             status = "✅" if off.get("enabled") else "\U0001f6ab"
+            if off.get("percent") is not None:
+                lines.append(f"{status} `{off['label']:>7}` **{float(off['percent']):g}%** of the menu total "
+                             f"(min {fmt(off['price_cents'])}) · Nova fee 20%")
+                continue
             lines.append(
                 f"{status} `{off['label']:>7}` sell **{fmt(off['price_cents'])}** · cost {fmt(off['cost_cents'])} "
                 f"· {_margin(off['price_cents'], off['cost_cents'])}"
@@ -180,7 +196,7 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
         inline=False,
     )
     stocks = {key: await shop.get_stock(key, max_age=30) for key in s["services"]}
-    e.add_field(name="Offers", value=offers_table(shop, stocks)[:1024], inline=False)
+    add_chunked_field(e, "Offers", offers_table(shop, stocks))
     if shop.stock_error:
         e.add_field(name="\u26a0\ufe0f Stock check failed", value=shop.stock_error[:1024], inline=False)
     methods = []
@@ -296,23 +312,25 @@ async def pricing_screen(shop: "Shop", interaction: discord.Interaction) -> None
                           description=("Sell price vs. what oh-my-otp charges you. Update the cost here if your rates change; "
                                        "profit stats always use the real cost of each order."))
     cached = {k: (shop._stock.get(k) or (0, None))[1] for k in s["services"]}
-    embed.add_field(name="Offers", value=offers_table(shop, cached)[:1024], inline=False)
+    add_chunked_field(embed, "Offers", offers_table(shop, cached))
     view = AdminView(shop)
     options = []
     for key, svc in s["services"].items():
         for okey, off in _shop_mod().sorted_offers(svc):
-            options.append(discord.SelectOption(label=f"{svc['name']} {off['label']}",
-                                                description=f"sell {fmt(off['price_cents'])} · cost {fmt(off['cost_cents'])}",
+            desc = (f"{float(off['percent']):g}% of total · min {fmt(off['price_cents'])}" if off.get("percent") is not None
+                    else f"sell {fmt(off['price_cents'])} · cost {fmt(off['cost_cents'])}")
+            options.append(discord.SelectOption(label=f"{svc['name']} {off['label']}", description=desc,
                                                 value=f"{key}|{okey}"))
-    view.add_item(PriceSelect(shop, options[:25]))
+    for start in range(0, min(len(options), 75), 25):   # 25 options per select; two or three selects fit
+        view.add_item(PriceSelect(shop, options[start:start + 25], part=start // 25 + 1 if len(options) > 25 else 0))
     view.add_item(MarkupButton(shop))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
 
 
 class PriceSelect(discord.ui.Select):
-    def __init__(self, shop: "Shop", options):
-        super().__init__(placeholder="Edit an offer's price / cost…", options=options)
+    def __init__(self, shop: "Shop", options, part: int = 0):
+        super().__init__(placeholder="Edit an offer's price / cost…" + (f" ({part})" if part else ""), options=options)
         self.shop = shop
 
     async def callback(self, interaction: discord.Interaction):
@@ -327,13 +345,38 @@ class PriceModal(discord.ui.Modal):
         off = svc["offers"][offer]
         super().__init__(title=f"{svc['name']} {off['label']}"[:45])
         self.shop, self.service, self.offer = shop, service, offer
-        self.price = discord.ui.TextInput(label="Sell price (USD)", default=f"{off['price_cents'] / 100:.2f}", max_length=8)
-        self.cost = discord.ui.TextInput(label="Your cost (USD)", default=f"{off['cost_cents'] / 100:.2f}", max_length=8)
-        self.add_item(self.price)
-        self.add_item(self.cost)
+        self.percent_based = off.get("percent") is not None
+        if self.percent_based:   # Nova pickup: the price is a share of the store's food total
+            self.percent = discord.ui.TextInput(label="Customer pays (% of the menu total)", default=f"{float(off['percent']):g}",
+                                                max_length=5)
+            self.price = discord.ui.TextInput(label="Minimum charge (USD)", default=f"{off['price_cents'] / 100:.2f}", max_length=8)
+            self.add_item(self.percent)
+            self.add_item(self.price)
+        else:
+            self.price = discord.ui.TextInput(label="Sell price (USD)", default=f"{off['price_cents'] / 100:.2f}", max_length=8)
+            self.cost = discord.ui.TextInput(label="Your cost (USD)", default=f"{off['cost_cents'] / 100:.2f}", max_length=8)
+            self.add_item(self.price)
+            self.add_item(self.cost)
 
     async def on_submit(self, interaction: discord.Interaction):
-        price, cost = parse_money(self.price.value), parse_money(self.cost.value)
+        price = parse_money(self.price.value)
+        if self.percent_based:
+            try:
+                percent = float(self.percent.value.strip().rstrip("%"))
+            except ValueError:
+                percent = -1
+            # Nova's fee is 20% of the total, and the order is refused if our price is below that fee anyway.
+            if price is None or price <= 0 or not 20 <= percent <= 100:
+                return await interaction.response.send_message(
+                    "Enter a percent from 20 to 100 (Nova's own fee is 20%) and a minimum above $0.", ephemeral=True)
+
+            def mutate(st):
+                st["services"][self.service]["offers"][self.offer]["price_cents"] = price
+                st["services"][self.service]["offers"][self.offer]["percent"] = percent
+            self.shop.db.update_settings(mutate)
+            await pricing_screen(self.shop, interaction)
+            return await self.shop.refresh_dashboard_soon()
+        cost = parse_money(self.cost.value)
         if price is None or cost is None or price <= 0:
             return await interaction.response.send_message("Enter valid dollar amounts (price must be above $0).", ephemeral=True)
 
@@ -375,7 +418,7 @@ class MarkupModal(discord.ui.Modal, title="Set all prices from cost"):
         def mutate(st):
             for svc in st["services"].values():
                 for off in svc["offers"].values():
-                    if off.get("cost_cents"):
+                    if off.get("cost_cents") and off.get("percent") is None:
                         off["price_cents"] = max(round_to(off["cost_cents"] * mult, step), 1)
         self.shop.db.update_settings(mutate)
         await pricing_screen(self.shop, interaction)
@@ -389,7 +432,7 @@ def _service_status(shop: "Shop", key: str, svc: dict) -> str:
     """On/off, plus why an enabled Woolix service still isn't showing in the shop."""
     if not svc.get("enabled"):
         return OFF
-    if svc.get("provider") == "woolix" and not shop.woolix.service_ready(key):
+    if not shop.service_ready(key, svc):
         return "\u26a0\ufe0f"
     return ON
 
@@ -836,14 +879,15 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
             e = discord.Embed(title=f"Order #{order['id']} — {order['status']}", color=COLOR_ADMIN)
             svc, _off = shop.offer_info(s, order["service"], order["offer"])
             woolix = bool(svc and svc.get("provider") == "woolix")
-            e.add_field(name="Item", value=(f"{order['qty']}× {svc['name']}" if woolix
+            nova = bool(svc and svc.get("provider") == "nova")
+            e.add_field(name="Item", value=(f"{order['qty']}× {svc['name']}" if woolix or nova
                                             else f"{order['qty']}× {order['service']} ${order['offer']} off"))
             e.add_field(name="Delivered", value=f"{order['delivered_qty']}/{order['qty']}")
             e.add_field(name="Paid", value=f"{fmt(order['total_cents'])} (refunded {fmt(order['refunded_cents'])})")
             e.add_field(name="Your cost", value=fmt(order["cost_cents"]))
             e.add_field(name="Created", value=f"<t:{int(order['created_at'])}:f>")
             if order.get("track_ids"):
-                e.add_field(name="Woolix job IDs" if woolix else "oh-my-otp track IDs", value="\n".join(f"`{t}`" for t in order["track_ids"])[:1024], inline=False)
+                e.add_field(name="Woolix job IDs" if woolix else "Nova order IDs" if nova else "oh-my-otp track IDs", value="\n".join(f"`{t}`" for t in order["track_ids"])[:1024], inline=False)
             if order.get("error"):
                 e.add_field(name="Error", value=order["error"][:1024], inline=False)
             if woolix:
