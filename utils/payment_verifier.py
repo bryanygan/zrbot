@@ -20,6 +20,7 @@ import html
 import imaplib
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import getaddresses, parseaddr, parsedate_to_datetime
@@ -501,6 +502,21 @@ def _from_criteria(domains: tuple[str, ...]) -> list[str]:
     return ["OR"] * (len(domains) - 1) + terms
 
 
+def _logout_quietly(imap) -> None:
+    try:
+        imap.logout()
+    except Exception:
+        try:
+            imap.shutdown()
+        except Exception:
+            pass
+
+
+def is_connection_limit(exc: BaseException | str) -> bool:
+    """Gmail's "Too many simultaneous connections": temporary, clears as stale connections time out."""
+    return "too many simultaneous connections" in str(exc).lower()
+
+
 class GmailWatcher:
     """Blocking IMAP client. Call its methods via ``asyncio.to_thread``."""
 
@@ -513,20 +529,29 @@ class GmailWatcher:
         self._imap: imaplib.IMAP4_SSL | None = None
         self._uidvalidity: str | None = None
         self._seen: set[str] = set()
+        # The payment checker, the startup login check and /shopadmin "Test Gmail" each run in their own
+        # thread. Without this lock two of them could connect at once, and the replaced connection was
+        # never logged out. Gmail allows only ~15 connections per account, so a few leaks lock it out.
+        self._lock = threading.Lock()
 
     @property
     def configured(self) -> bool:
         return bool(self.address and self.app_password)
 
     def _connect(self) -> None:
+        self._close()   # never hold two connections
         imap = imaplib.IMAP4_SSL(self.host, 993, timeout=30)
-        imap.login(self.address, self.app_password)
-        typ, _ = imap.select(f'"{self.folder}"', readonly=True)
-        if typ != "OK":
-            logger.warning("Could not open %s, falling back to INBOX", self.folder)
-            typ, _ = imap.select("INBOX", readonly=True)
+        try:
+            imap.login(self.address, self.app_password)
+            typ, _ = imap.select(f'"{self.folder}"', readonly=True)
             if typ != "OK":
-                raise imaplib.IMAP4.error("could not select a mailbox")
+                logger.warning("Could not open %s, falling back to INBOX", self.folder)
+                typ, _ = imap.select("INBOX", readonly=True)
+                if typ != "OK":
+                    raise imaplib.IMAP4.error("could not select a mailbox")
+        except BaseException:
+            _logout_quietly(imap)   # a half-open connection still counts against Gmail's limit
+            raise
         _, data = imap.response("UIDVALIDITY")
         validity = data[0].decode() if data and data[0] else None
         if validity != self._uidvalidity:
@@ -534,29 +559,38 @@ class GmailWatcher:
             self._uidvalidity = validity
         self._imap = imap
 
-    def close(self) -> None:
+    def _close(self) -> None:
         if self._imap is not None:
-            try:
-                self._imap.logout()
-            except Exception:
-                pass
+            _logout_quietly(self._imap)
             self._imap = None
 
+    def close(self) -> None:
+        """Log out (call on shutdown so the connection doesn't linger on Gmail's side)."""
+        with self._lock:
+            self._close()
+
     def check_login(self) -> None:
-        """Raise if the credentials don't work."""
-        self.close()
-        self._connect()
+        """Raise if the credentials don't work. Reuses a healthy connection instead of opening another."""
+        with self._lock:
+            if self._imap is not None:
+                try:
+                    self._imap.noop()
+                    return
+                except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError):
+                    pass
+            self._connect()
 
     def fetch_new(self, since: datetime) -> list[PaymentEmail]:
         """Return provider emails received since ``since`` that this watcher hasn't returned before."""
-        for attempt in range(2):
-            try:
-                return self._fetch_new(since)
-            except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
-                logger.warning("IMAP error (attempt %d): %s", attempt + 1, exc)
-                self.close()
-                if attempt == 1:
-                    raise
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    return self._fetch_new(since)
+                except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as exc:
+                    logger.warning("IMAP error (attempt %d): %s", attempt + 1, exc)
+                    self._close()
+                    if attempt == 1 or is_connection_limit(exc):
+                        raise   # retrying straight away can't help when Gmail is refusing new connections
         return []
 
     def _fetch_new(self, since: datetime) -> list[PaymentEmail]:

@@ -43,7 +43,7 @@ from config import (
 from utils import shop_db as sdb
 from utils.logsafe import safe_json
 from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_money_value
-from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
+from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match, is_connection_limit
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
 from utils.shop_utils import (
     DIRECT_METHOD_NOTES, PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money,
@@ -63,6 +63,9 @@ COLOR_ERR = 0xED4245
 COLOR_INFO = 0x5865F2
 
 CHECK_INTERVAL_SECONDS = 30
+# Gmail's "too many simultaneous connections" clears by itself (stale connections, e.g. from the
+# container a deploy just replaced, time out), so only alert if it lasts this long.
+GMAIL_LIMIT_ALERT_AFTER_SECONDS = 15 * 60
 DASHBOARD_REFRESH_SECONDS = 180
 LATE_EMAIL_WINDOW_SECONDS = 3 * 86400
 UNMATCHED_KEEP_SECONDS = 2 * 86400
@@ -279,6 +282,7 @@ class Shop:
         self.recent_unmatched: list[PaymentEmail] = []
         self._alert_times: dict[str, float] = {}
         self.gmail_error: str | None = None
+        self.gmail_failing_since: float | None = None
         self.stock_error: str | None = None
         self.last_check_at: float | None = None
         self._dashboard_fingerprint: str | None = None
@@ -356,6 +360,10 @@ class Shop:
                 await client.close()
             except Exception:
                 logger.debug("Closing %r failed", client, exc_info=True)
+        try:
+            await asyncio.wait_for(asyncio.to_thread(self.gmail.close), timeout=5)
+        except Exception:
+            logger.debug("Gmail logout failed", exc_info=True)
         logger.info("Shutdown: shop stopped%s", "" if clean else " (some work was cut off)")
         return clean
 
@@ -720,8 +728,14 @@ class Shop:
                 logger.info("Gmail login OK (%s)", GMAIL_ADDRESS)
             except Exception as exc:
                 self.gmail_error = str(exc)
-                await self.alert_owner("gmail-login", f"⚠️ **Shop:** Gmail login failed (`{exc}`). "
-                                       "Payments will go to manual review until this is fixed.")
+                self.gmail_failing_since = self.gmail_failing_since or time.time()
+                if is_connection_limit(exc):
+                    # Usually the previous container's connection hasn't timed out yet; the checker keeps
+                    # retrying and alerts only if it doesn't clear.
+                    logger.warning("Gmail busy at startup (%s); will keep retrying", exc)
+                else:
+                    await self.alert_owner("gmail-login", f"⚠️ **Shop:** Gmail login failed (`{exc}`). "
+                                           "Payments will go to manual review until this is fixed.")
         else:
             logger.warning("Gmail not configured: Cash App/Venmo/Zelle/PayPal payments need manual review")
 
@@ -807,12 +821,20 @@ class Shop:
         since = datetime.fromtimestamp(min(p["created_at"] for p in candidates), tz=timezone.utc)
         try:
             emails = await asyncio.to_thread(self.gmail.fetch_new, since)
+            if self.gmail_failing_since is not None:
+                logger.info("Gmail reachable again after %.0fs", time.time() - self.gmail_failing_since)
             self.gmail_error = None
+            self.gmail_failing_since = None
         except Exception as exc:
             self.gmail_error = str(exc)
+            self.gmail_failing_since = self.gmail_failing_since or now
             logger.warning("Gmail fetch failed: %s", exc)
+            if is_connection_limit(exc) and now - self.gmail_failing_since < GMAIL_LIMIT_ALERT_AFTER_SECONDS:
+                return
+            hint = (" Too many apps are logged in to this Gmail over IMAP: sign out of other mail apps/bots "
+                    "using it, or wait for old connections to time out." if is_connection_limit(exc) else "")
             await self.alert_owner("gmail-fetch", f"⚠️ **Shop:** can't read Gmail (`{exc}`). "
-                                   "Payments will go to manual review until this is fixed.", cooldown=6 * 3600)
+                                   f"Payments will go to manual review until this is fixed.{hint}", cooldown=6 * 3600)
             return
 
         self.recent_unmatched = [e for e in self.recent_unmatched
