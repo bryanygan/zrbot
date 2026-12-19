@@ -15,7 +15,8 @@ from config import (
     TRACKING_ENABLED,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+from utils.logsafe import setup_logging
+setup_logging()   # console + /data/logs/zrbot.log, with secrets and card numbers redacted
 logger = logging.getLogger("zrbot")
 
 # ---------------------------------------------------------------------------

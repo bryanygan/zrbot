@@ -41,6 +41,7 @@ from config import (
     OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
+from utils.logsafe import safe_json
 from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_money_value
 from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
@@ -206,12 +207,35 @@ async def run_safely(interaction: discord.Interaction, coro) -> None:
     try:
         await coro
     except Exception as exc:
-        logger.exception("Shop interaction failed")
-        await _safe_respond(interaction, "⚠️ Something went wrong. Please try again, or contact staff if it keeps happening.")
+        ref = error_ref()
+        logger.exception("Shop interaction failed ref=%s %s", ref, interaction_context(interaction))
+        if _shop is not None:
+            _shop.trace("interaction_error", user_id=interaction.user.id, level=logging.ERROR, ref=ref,
+                        error=repr(exc)[:500], context=interaction_context(interaction))
+        await _safe_respond(interaction, "⚠️ Something went wrong. Please try again, or contact staff if it keeps "
+                                         f"happening (reference `{ref}`).")
         if _shop is not None:
             await _shop.alert_owner(f"error:{type(exc).__name__}",
-                                    f"⚠️ Shop error for {interaction.user} ({interaction.user.id}): `{exc!r}`"[:1900],
+                                    f"⚠️ Shop error `{ref}` for {interaction.user} ({interaction.user.id}): `{exc!r}`. "
+                                    f"Details: `/shoplog search text:{ref}`"[:1900],
                                     cooldown=300)
+
+
+def error_ref() -> str:
+    return "E-" + secrets.token_hex(3).upper()
+
+
+def interaction_context(interaction: discord.Interaction) -> str:
+    """Who did what where, for an error log line."""
+    try:
+        data = interaction.data or {}
+        what = data.get("custom_id") or data.get("name") or "?"
+        values = data.get("values")
+        return (f"user={interaction.user.id} type={getattr(interaction.type, 'name', interaction.type)} what={what}"
+                + (f" values={values}" if values else "")
+                + f" guild={interaction.guild_id} channel={interaction.channel_id}")
+    except Exception:
+        return "?"
 
 
 class ShopView(discord.ui.View):
@@ -219,8 +243,12 @@ class ShopView(discord.ui.View):
         super().__init__(timeout=timeout)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
-        logger.exception("Shop view error", exc_info=error)
-        await _safe_respond(interaction, "⚠️ Something went wrong. Please try again.")
+        ref = error_ref()
+        logger.error("Shop view error ref=%s %s", ref, interaction_context(interaction), exc_info=error)
+        if _shop is not None:
+            _shop.trace("interaction_error", user_id=interaction.user.id, level=logging.ERROR, ref=ref,
+                        error=repr(error)[:500], context=interaction_context(interaction))
+        await _safe_respond(interaction, f"⚠️ Something went wrong. Please try again (reference `{ref}`).")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -242,6 +270,7 @@ class Shop:
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
+        self._traced_unmatched: set[str] = set()   # each unmatched payment email is traced once, not every poll
         self.recipients: set[str] = {a for a in {GMAIL_ADDRESS.strip().lower()} | PAYMENT_RECIPIENTS if a}
         self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.check_lock = asyncio.Lock()
@@ -393,6 +422,18 @@ class Shop:
             return
         self._alert_times[key] = now
         await self.dm(OWNER_ID, content=text[:2000], embed=embed)
+
+    def trace(self, event: str, *, order_id: int | None = None, payment_id: int | None = None,
+              user_id: int | None = None, source: str = "shop", level: int = logging.INFO, **detail) -> None:
+        """One step of an order or payment: saved to its timeline (/shoplog) and written to the log file.
+        Never raises. Sensitive keys and secrets are redacted on the way in."""
+        try:
+            self.db.add_event(event, order_id=order_id, payment_id=payment_id, user_id=user_id, source=source, **detail)
+        except Exception:
+            pass
+        ids = " ".join(x for x in (f"order=#{order_id}" if order_id else "", f"payment=#{payment_id}" if payment_id else "",
+                                   f"user={user_id}" if user_id else "") if x)
+        logging.getLogger(f"zrbot.trace.{source}").log(level, "%s %s %s", event, ids, safe_json(detail, 2000))
 
     async def log(self, text: str) -> None:
         if not SHOP_LOG_CHANNEL_ID:
@@ -782,9 +823,16 @@ class Shop:
     async def _handle_email(self, em: PaymentEmail, by_code: dict[str, dict]) -> None:
         if not em.method:
             return
+        info = {"method": em.method, "from": em.from_addr, "from_name": em.from_name, "subject": em.subject,
+                "amount_cents": em.amount_cents, "verified_amount_cents": em.verified_amount_cents,
+                "amounts": em.amounts, "authentic": em.authentic, "dkim": em.dkim_verified, "incoming": em.incoming,
+                "to": em.to_addrs, "to_signed": em.to_signed, "note": em.note, "message_id": em.message_id,
+                "received_at": str(em.received_at)}
         if not em.authentic:
             logger.warning("Ignoring unauthenticated email claiming to be %s: from=%s subject=%r",
                            em.method, em.from_addr, em.subject)
+            self.trace("payment_email_rejected", source="payments", level=logging.WARNING,
+                       reason="failed authentication (DKIM/sender)", **info)
             return
         if not em.incoming:
             return  # an outgoing receipt (e.g. a refund you sent), never a top up
@@ -792,9 +840,16 @@ class Shop:
             return
         code = em.find_code(list(by_code))
         if not code:
+            if em.message_id not in self._traced_unmatched:
+                self._traced_unmatched.add(em.message_id)
+                self.trace("payment_email_unmatched", source="payments", level=logging.WARNING,
+                           reason="no open payment code found in the email", **info)
             self.recent_unmatched.append(em)
             return
         p = self.db.get_payment(by_code[code]["id"])
+        self.trace("payment_email_matched", payment_id=p["id"], user_id=p["user_id"], source="payments", code=code,
+                   payment_status=p["status"], expected_cents=p["charge_cents"], code_in_note=em.code_in_note(code),
+                   addressed_to_us=em.addressed_to(self.recipients), **info)
         status = p["status"]
         found = em.amount_cents
         if em.verified_amount_cents is not None and not em.code_in_note(code):
@@ -1051,6 +1106,23 @@ class Shop:
 
     async def purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int,
                        expected_unit_cents: int | None = None) -> PurchaseOutcome:
+        self.trace("purchase_requested", user_id=user.id, source="otp", service=service_key, offer=str(offer), qty=qty,
+                   expected_unit_cents=expected_unit_cents, wallet_cents=self.db.get_balance(user.id))
+        out = await self._purchase(user, service_key, offer, qty, expected_unit_cents)
+        self.trace_outcome(out, user.id, "otp")
+        return out
+
+    def trace_outcome(self, out, user_id: int, source: str) -> None:
+        """The result of a Confirm/Buy press, whatever it was: placed, refused before charging, failed, pending."""
+        order = getattr(out, "order", None)
+        self.trace("purchase_outcome", order_id=order["id"] if order else None, user_id=user_id, source=source,
+                   level=logging.INFO if out.ok else logging.WARNING, ok=out.ok, title=out.title,
+                   message=(out.message or "")[:400], pending=getattr(out, "pending", False),
+                   order_status=order["status"] if order else None,
+                   wallet_cents=getattr(out, "balance_cents", None))
+
+    async def _purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int,
+                        expected_unit_cents: int | None = None) -> PurchaseOutcome:
         s = self.settings()
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
@@ -1150,15 +1222,23 @@ class Shop:
         while remaining > 0:
             n = min(MAX_QTY_PER_REQUEST, remaining)
             key = f"zr-{self.install_id}-o{order['id']}-{chunk}"
+            self.trace("supplier_submit", order_id=order["id"], source="otp", service=svc["api_service"],
+                       offer=order["offer"], qty=n, chunk=chunk, idempotency_key=key)
             try:
                 resp = await self.otp.purchase(svc["api_service"], order["offer"], n, key)
             except OTPError as exc:
+                self.trace("supplier_rejected", order_id=order["id"], source="otp", level=logging.WARNING,
+                           status=exc.status, message=exc.message, chunk=chunk, low_balance=exc.is_low_balance,
+                           payload=getattr(exc, "payload", None))
                 error = exc.message
                 if exc.is_low_balance:
                     await self.alert_owner("provider-402", f"\U0001f6a8 **Shop:** oh-my-otp says *not enough balance* "
                                            f"during order #{order['id']}. Top up your oh-my-otp account.", cooldown=900)
                 break
             accounts = resp.get("accounts") or []
+            self.trace("supplier_response", order_id=order["id"], source="otp", chunk=chunk, got=len(accounts),
+                       asked=n, track_id=resp.get("track_id"), cost=resp.get("cost"), provider_balance=resp.get("balance"),
+                       status=resp.get("status"))
             items.extend(accounts)
             if resp.get("track_id"):
                 track_ids.append(resp["track_id"])
@@ -1192,7 +1272,8 @@ class Shop:
                                    f"delivered {delivered}/{qty}. Error: `{error}`. Refunded {fmt(refund)} to their wallet.",
                                    cooldown=0)
         await self.log(f"\U0001f6d2 Order #{order['id']}: <@{order['user_id']}> {delivered}/{qty}× {svc['name']} "
-                       f"{off['label']} for {fmt(unit * delivered)} ({status})")
+                       f"{off['label']} for {fmt(unit * delivered)} ({status}) · cost {fmt(cost_cents)} · profit "
+                       f"{fmt(unit * delivered - cost_cents)}" + (f" · error: {error[:120]}" if error else ""))
         self.spawn(self.refresh_dashboard_soon())
         return order, balance, delivered, refund, status
 
@@ -1249,6 +1330,18 @@ class Shop:
     async def deliver(self, user: discord.abc.User, order: dict,
                       fallback: discord.Webhook | None = None) -> str:
         """Send the coupons by DM. Returns 'dm', 'fallback' or 'failed'."""
+        try:
+            where = await self._deliver(user, order, fallback)
+        except Exception as exc:
+            self.trace("delivery_error", order_id=order["id"], user_id=user.id, level=logging.ERROR,
+                       error=repr(exc)[:300])
+            raise
+        self.trace("delivered" if where != "failed" else "delivery_failed", order_id=order["id"], user_id=user.id,
+                   level=logging.INFO if where != "failed" else logging.WARNING, where=where, status=order["status"],
+                   items=len(order.get("items") or []))
+        return where
+
+    async def _deliver(self, user: discord.abc.User, order: dict, fallback: discord.Webhook | None = None) -> str:
         embeds = self.coupon_embeds(order)
         header = self.order_header_embed(order)
         batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
@@ -1275,6 +1368,8 @@ class Shop:
             return "dm"
         except discord.HTTPException as exc:
             logger.info("DM delivery failed for order %s: %s", order["id"], exc)
+            self.trace("dm_blocked", order_id=order["id"], user_id=user.id, level=logging.WARNING,
+                       http_status=getattr(exc, "status", None), code=getattr(exc, "code", None), error=str(exc)[:200])
         if fallback is not None:
             try:
                 for i, batch in enumerate(batches):
@@ -2058,8 +2153,9 @@ def setup(bot: commands.Bot) -> Shop:
     async def wallet_cmd(interaction: discord.Interaction):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
-    from commands import service_channels, shop_admin, woolix_shop
+    from commands import service_channels, shop_admin, shop_logs, woolix_shop
     shop_admin.setup(bot, _shop)
+    shop_logs.setup(bot, _shop)
     service_channels.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)
     woolix_shop.setup_cardpool(bot, _shop)

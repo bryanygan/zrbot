@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 import re
 
 import aiohttp
 
+from utils.logsafe import log_http
+
 logger = logging.getLogger("zrbot.otp")
+
+
+def _summarize_otp(payload):
+    """Purchase responses carry the coupon codes themselves: log how many and their track id, not the codes."""
+    if isinstance(payload, dict) and isinstance(payload.get("accounts"), list):
+        out = {k: v for k, v in payload.items() if k != "accounts"}
+        out["accounts"] = f"{len(payload['accounts'])} item(s)"
+        return out
+    return payload
 
 DEFAULT_BASE_URL = "https://dev.oh-my-otp.com"
 MAX_QTY_PER_REQUEST = 20
@@ -156,6 +168,7 @@ class OTPClient:
         url = f"{self.base_url}{path}"
         attempt = 0
         while True:
+            started = time.monotonic()
             try:
                 session = await self._get_session()
                 async with session.post(url, json=body, headers=headers) as resp:
@@ -163,10 +176,14 @@ class OTPClient:
                         payload = await resp.json(content_type=None)
                     except Exception:
                         payload = {"detail": (await resp.text())[:300]}
+                    log_http(logger, "otp", "POST", path, resp.status, started, body=body,
+                             payload=_summarize_otp(payload), attempt=attempt)
                     if resp.status >= 400 or (isinstance(payload, dict) and payload.get("status") == "error"):
                         raise OTPError(resp.status, _error_message(payload), payload if isinstance(payload, dict) else None)
                     return payload if isinstance(payload, dict) else {"data": payload}
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                log_http(logger, "otp", "POST", path, f"NETWORK {exc.__class__.__name__}", started, body=body,
+                         attempt=attempt)
                 if attempt >= retries:
                     raise OTPError(0, f"network error: {exc.__class__.__name__}") from exc
                 attempt += 1

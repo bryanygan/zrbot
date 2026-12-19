@@ -170,10 +170,16 @@ class NovaShop:
                                                     description="This usually takes a few seconds.",
                                                     color=shop_mod.COLOR_INFO))
         idem = f"zr-{self.shop.install_id}-{interaction.user.id}-{secrets.token_hex(6)}"
+        self.shop.trace("cart_submitted", user_id=interaction.user.id, source="nova", service=key, cart_code=code,
+                        idempotency_key=idem)
         try:
             o = await self.client.start_order(key, code, idem, wait=60)
             o = await self.client.settle(key, o, START_WAIT_SECONDS - 60)
+            self.shop.trace("cart_result", user_id=interaction.user.id, source="nova", service=key, cart_code=code,
+                            nova_order=o)
         except NovaError as exc:
+            self.shop.trace("cart_failed", user_id=interaction.user.id, source="nova", level=logging.WARNING,
+                            service=key, cart_code=code, status=exc.status, code=exc.code, message=exc.message)
             await self._api_problem(exc)
             return await self._edit(interaction, self._error(self._customer_message(exc.code, exc.message)))
         if o["status"] != "review" or not o.get("review"):
@@ -283,6 +289,15 @@ class NovaShop:
     # ═══════════════════════════════════════════════════════════════════
 
     async def place(self, user, review: Review) -> NovaOutcome:
+        self.shop.trace("purchase_requested", user_id=user.id, source="nova", service=review.service_key,
+                        cart_code=review.cart_code, nova_id=review.nova_id, store=review.store, items=review.items,
+                        total_cents=review.total_cents, fee_cents=review.fee_cents, price_cents=review.price_cents,
+                        pickup_name=review.pickup_name, wallet_cents=self.shop.db.get_balance(user.id))
+        out = await self._place(user, review)
+        self.shop.trace_outcome(out, user.id, "nova")
+        return out
+
+    async def _place(self, user, review: Review) -> NovaOutcome:
         why = self._available(review.service_key)
         if why:
             return NovaOutcome(False, "Unavailable", why if "charged" in why else why + NOT_CHARGED)
@@ -306,6 +321,8 @@ class NovaShop:
             except NovaError as exc:
                 await self._api_problem(exc)
                 return NovaOutcome(False, "Temporarily unavailable", "Please try again in a minute." + NOT_CHARGED)
+            self.shop.trace("nova_balance", user_id=user.id, source="nova", balance_cents=nova_balance,
+                            needed_cents=review.fee_cents)
             if nova_balance < review.fee_cents:
                 await self.shop.alert_owner("nova-low-blocked", f"\U0001f6a8 **Shop:** Nova Labs balance is "
                                             f"**{fmt(nova_balance)}** but an order needs **{fmt(review.fee_cents)}** "
@@ -326,9 +343,14 @@ class NovaShop:
                 review.done = True
                 self._active.add(order["id"])
                 try:
+                    self.shop.trace("supplier_submit", order_id=order["id"], user_id=user.id, source="nova",
+                                    action="confirm", nova_id=review.nova_id)
                     try:
                         o = await self.client.confirm(review.service_key, review.nova_id, wait=CRITICAL_CONFIRM_WAIT)
+                        self.shop.trace("supplier_response", order_id=order["id"], source="nova", nova_order=o)
                     except NovaError as exc:
+                        self.shop.trace("supplier_rejected", order_id=order["id"], source="nova", level=logging.WARNING,
+                                        status=exc.status, code=exc.code, message=exc.message, refused=exc.refused)
                         # Only a refusal of the confirm itself proves nothing was placed (balance_required,
                         # review_expired, plan_limit...). A 404 or anything else is unclear: the reconciler decides.
                         if exc.refused and exc.status != 404:
@@ -343,7 +365,10 @@ class NovaShop:
                     if o["status"] in WORKING and "id" in o:
                         try:
                             o = await self.client.settle(review.service_key, o, LIVE_PLACE_SECONDS)
+                            self.shop.trace("supplier_result", order_id=order["id"], source="nova", nova_order=o)
                         except NovaError as exc:     # the confirm went through: never refund on a polling error
+                            self.shop.trace("supplier_poll_error", order_id=order["id"], source="nova",
+                                            level=logging.WARNING, status=exc.status, code=exc.code, message=exc.message)
                             logger.warning("Polling Nova order %s failed: %s", order["id"], exc)
                             o = {"status": "placing"}
                 finally:
@@ -374,6 +399,7 @@ class NovaShop:
         name = svc["name"] if svc else order["service"]
         meta = self._load_meta(order_id)
         uid = order["user_id"]
+        self.shop.trace("settling", order_id=order_id, user_id=uid, source="nova", nova_order=o, meta=meta)
         if o["status"] == "placed":
             placed = dict(o.get("order") or {})
             if not placed.get("pickup_name"):      # restaurant orders don't echo it back; it came with the review
@@ -386,7 +412,10 @@ class NovaShop:
                                       track_ids=order["track_ids"],
                                       cost_cents=fee if fee is not None else int(meta.get("fee_cents") or 0),
                                       refund_cents=0, error=None)
-            await self.shop.log(f"\U0001f354 Nova order #{order_id}: <@{uid}> {name} for {fmt(order['total_cents'])} (placed)")
+            cost = fee if fee is not None else int(meta.get("fee_cents") or 0)
+            await self.shop.log(f"\U0001f354 Nova order #{order_id}: <@{uid}> {name} for {fmt(order['total_cents'])} (placed)"
+                                f" · cost {fmt(cost)} · profit {fmt(order['total_cents'] - cost)} · "
+                                f"{(meta.get('store') or '?')[:60]} · nova `{meta.get('nova_id', '?')}`")
             self.shop.spawn(self._check_low_balance())
             return NovaOutcome(True, "✅ Order placed", f"Your **{name}** order is in. Your receipt is in your DMs.",
                                order=self.shop.db.get_order(order_id))
@@ -448,6 +477,8 @@ class NovaShop:
         key, nova_id = order["service"], order["track_ids"][0]
         try:
             o = await self.client.get_order(key, nova_id)
+            self.shop.trace("reconcile_poll", order_id=order["id"], source="nova", level=logging.DEBUG,
+                            age_s=int(age), status=o.get("status"))
             if o["status"] == "review":      # charged but the confirm never arrived: the customer already said yes
                 try:
                     o = await self.client.confirm(key, nova_id, wait=0)

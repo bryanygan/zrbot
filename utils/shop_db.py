@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import secrets
 import sqlite3
 import threading
@@ -49,6 +50,7 @@ ORDER_DELIVERED = "delivered"
 ORDER_PARTIAL = "partial"
 ORDER_FAILED = "failed"
 ORDER_REFUNDED = "refunded"
+EVENT_RETENTION_SECONDS = 365 * 86400
 ORDER_HELD = "held"          # charged, outcome unknown: staff decides (/refund, or deliver by hand)
 
 
@@ -290,6 +292,19 @@ class ShopDB:
                     used_at REAL
                 );
                 CREATE INDEX IF NOT EXISTS card_pool_status ON card_pool(status, id);
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    order_id INTEGER,
+                    payment_id INTEGER,
+                    user_id INTEGER,
+                    source TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS events_order ON events(order_id, id);
+                CREATE INDEX IF NOT EXISTS events_payment ON events(payment_id, id);
+                CREATE INDEX IF NOT EXISTS events_user ON events(user_id, id);
                 CREATE TABLE IF NOT EXISTS processed_emails (
                     message_id TEXT PRIMARY KEY,
                     payment_id INTEGER,
@@ -303,6 +318,51 @@ class ShopDB:
                                ("request_id", "INTEGER")):
                 if name not in cols:
                     self._conn.execute(f"ALTER TABLE payments ADD COLUMN {name} {decl}")
+            # The timeline is for support: a year is plenty, and it keeps the database small.
+            self._conn.execute("DELETE FROM events WHERE ts < ?", (_now() - EVENT_RETENTION_SECONDS,))
+
+    # ── event timeline (support / debugging) ────────────────────────────
+
+    def _event(self, c: sqlite3.Connection, event: str, *, order_id: int | None = None,
+               payment_id: int | None = None, user_id: int | None = None, source: str = "db", **detail: Any) -> None:
+        from utils.logsafe import redact, scrub
+        try:
+            text = redact(json.dumps(scrub(detail), default=str, ensure_ascii=False))
+            c.execute("INSERT INTO events(ts, order_id, payment_id, user_id, source, event, detail) "
+                      "VALUES(?, ?, ?, ?, ?, ?, ?)", (_now(), order_id, payment_id, user_id, source, event, text))
+        except Exception:     # the timeline must never break a payment or an order
+            logging.getLogger("zrbot.shop.db").exception("Couldn't record event %s", event)
+
+    def add_event(self, event: str, *, order_id: int | None = None, payment_id: int | None = None,
+                  user_id: int | None = None, source: str = "shop", **detail: Any) -> None:
+        try:
+            with self._tx() as c:
+                self._event(c, event, order_id=order_id, payment_id=payment_id, user_id=user_id, source=source,
+                            **detail)
+        except Exception:
+            logging.getLogger("zrbot.shop.db").exception("Couldn't record event %s", event)
+
+    def events_for(self, *, order_id: int | None = None, payment_id: int | None = None,
+                   user_id: int | None = None, limit: int = 1000) -> list[dict]:
+        """Oldest first. For a user: their own events plus every event on their orders and payments."""
+        if order_id is not None:
+            rows = self._query("SELECT * FROM events WHERE order_id = ? ORDER BY id DESC LIMIT ?", (order_id, limit))
+        elif payment_id is not None:
+            rows = self._query("SELECT * FROM events WHERE payment_id = ? ORDER BY id DESC LIMIT ?", (payment_id, limit))
+        else:
+            rows = self._query(
+                "SELECT * FROM events WHERE user_id = ? OR order_id IN (SELECT id FROM orders WHERE user_id = ?) "
+                "OR payment_id IN (SELECT id FROM payments WHERE user_id = ?) ORDER BY id DESC LIMIT ?",
+                (user_id, user_id, user_id, limit))
+        out = []
+        for r in reversed(rows):
+            d = dict(r)
+            try:
+                d["detail"] = json.loads(d["detail"] or "{}")
+            except ValueError:
+                d["detail"] = {"raw": d["detail"]}
+            out.append(d)
+        return out
 
     # ── settings / key-value ────────────────────────────────────────────
 
@@ -364,6 +424,10 @@ class ShopDB:
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
             (user_id, delta, new, kind, ref, note, actor_id, now),
         )
+        oid = int(ref.split(":", 1)[1]) if ref and ref.startswith("order:") and ref[6:].isdigit() else None
+        pid = int(ref.split(":", 1)[1]) if ref and ref.startswith("payment:") and ref[8:].isdigit() else None
+        self._event(c, "wallet", order_id=oid, payment_id=pid, user_id=user_id, kind=kind, delta_cents=delta,
+                    balance_before_cents=current, balance_after_cents=new, ref=ref, note=note, actor_id=actor_id)
         return new
 
     def adjust_balance(self, user_id: int, delta: int, kind: str, *, ref: str | None = None,
@@ -412,6 +476,9 @@ class ShopDB:
                  json.dumps(intent) if intent else None, kind, handle, request_id),
             )
             pid = cur.lastrowid
+            self._event(c, "payment_created", payment_id=pid, user_id=user_id, code=code, method=method,
+                        amount_cents=amount_cents, charge_cents=charge_cents, kind=kind, handle=handle,
+                        request_id=request_id, expires_in_s=int(expires_at - now), intent=intent)
         return self.get_payment(pid)
 
     @staticmethod
@@ -436,6 +503,8 @@ class ShopDB:
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._tx() as c:
             c.execute(f"UPDATE payments SET {cols} WHERE id = ?", (*fields.values(), payment_id))
+            self._event(c, "payment_updated", payment_id=payment_id,
+                        **{k: v for k, v in fields.items() if k not in ("intent", "email_summary")})
 
     def transition_payment(self, payment_id: int, from_statuses: Iterable[str], to_status: str, **fields: Any) -> bool:
         """Atomically move a payment between statuses. Returns False if it wasn't in ``from_statuses``."""
@@ -448,6 +517,9 @@ class ShopDB:
                 f"UPDATE payments SET {cols} WHERE id = ? AND status IN ({placeholders})",
                 (*fields.values(), payment_id, *from_statuses),
             )
+            self._event(c, "payment_status" if cur.rowcount == 1 else "payment_status_skipped", payment_id=payment_id,
+                        from_statuses=list(from_statuses), to_status=to_status,
+                        **{k: v for k, v in fields.items() if k not in ("status", "intent", "email_summary")})
             return cur.rowcount == 1
 
     def payments_with_status(self, statuses: Iterable[str], since: float | None = None) -> list[dict]:
@@ -528,6 +600,10 @@ class ShopDB:
                 "email_summary = COALESCE(?, email_summary) WHERE id = ?",
                 (COMPLETED, _now(), credited_cents, resolved_by, note, email_message_id, email_summary, payment_id),
             )
+            self._event(c, "payment_completed", payment_id=payment_id, user_id=row["user_id"], method=row["method"],
+                        code=row["code"], credited_cents=credited_cents, charge_cents=row["charge_cents"],
+                        previous_status=row["status"], resolved_by=resolved_by, note=note,
+                        email_message_id=email_message_id, email_summary=email_summary)
             if credited_cents <= 0 or row["kind"] == KIND_DIRECT:
                 row2 = c.execute("SELECT balance_cents FROM wallets WHERE user_id = ?", (row["user_id"],)).fetchone()
                 return row2["balance_cents"] if row2 else 0
@@ -563,6 +639,8 @@ class ShopDB:
                 if self._apply_delta(c, user_id, -total, "purchase", f"order:{oid}",
                                      f"{qty}x {service} {offer}", None) is None:
                     raise _Insufficient()  # rolls back the order row too
+                self._event(c, "order_created", order_id=oid, user_id=user_id, service=service, offer=str(offer),
+                            qty=qty, unit_price_cents=unit_price_cents, total_cents=total)
         except _Insufficient:
             return None
         return self.get_order(oid)
@@ -580,6 +658,10 @@ class ShopDB:
                 (status, delivered_qty, json.dumps(items), json.dumps(track_ids), cost_cents,
                  refund_cents, error, _now(), order_id),
             )
+            self._event(c, "order_finished", order_id=order_id, user_id=row["user_id"], status=status,
+                        previous_status=row["status"], delivered_qty=delivered_qty, qty=row["qty"],
+                        cost_cents=cost_cents, refund_cents=refund_cents, error=error, track_ids=track_ids,
+                        items_count=len(items))
             if refund_cents > 0:
                 return self._apply_delta(c, row["user_id"], refund_cents, "refund", f"order:{order_id}",
                                          "automatic refund for undelivered items", None)
@@ -600,6 +682,8 @@ class ShopDB:
                 "UPDATE orders SET refunded_cents = refunded_cents + ?, status = ?, updated_at = ? WHERE id = ?",
                 (amount, ORDER_REFUNDED if fully else row["status"], _now(), order_id),
             )
+            self._event(c, "order_refunded", order_id=order_id, user_id=row["user_id"], amount_cents=amount,
+                        full=fully, previous_status=row["status"], actor_id=actor_id, note=note)
             new = self._apply_delta(c, row["user_id"], amount, "refund", f"order:{order_id}", note, actor_id)
             return (amount, new)
 
@@ -609,6 +693,8 @@ class ShopDB:
             cur = c.execute(
                 "UPDATE orders SET status = ?, error = ?, updated_at = ? WHERE id = ? AND status = ?",
                 (ORDER_HELD, reason[:300], _now(), order_id, ORDER_PROCESSING))
+            self._event(c, "order_held" if cur.rowcount == 1 else "order_hold_skipped", order_id=order_id,
+                        reason=reason[:500])
             return cur.rowcount == 1
 
     def set_order_tracking(self, order_id: int, track_ids: list) -> None:
@@ -616,6 +702,7 @@ class ShopDB:
         with self._tx() as c:
             c.execute("UPDATE orders SET track_ids = ?, updated_at = ? WHERE id = ?",
                       (json.dumps(track_ids), _now(), order_id))
+            self._event(c, "supplier_ids_saved", order_id=order_id, track_ids=track_ids)
 
     def orders_with_status(self, status: str, services: Iterable[str] | None = None) -> list[dict]:
         rows = self._query("SELECT * FROM orders WHERE status = ? ORDER BY id", (status,))

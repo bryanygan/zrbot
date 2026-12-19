@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 
 import aiohttp
+
+from utils.logsafe import log_http
 
 logger = logging.getLogger("zrbot.stripe")
 
@@ -38,14 +41,20 @@ class StripeClient:
     async def _request(self, method: str, path: str, data: dict | None = None) -> dict:
         headers = {"Authorization": f"Bearer {self.secret_key}"}
         session = await self._session_get()
+        started = time.monotonic()
         try:
             async with session.request(method, f"{API_BASE}{path}", data=data, headers=headers) as resp:
                 payload = await resp.json(content_type=None)
+                summary = ({k: payload.get(k) for k in ("id", "object", "status", "payment_status", "amount_total",
+                                                        "currency", "client_reference_id", "error")}
+                           if isinstance(payload, dict) else payload)
+                log_http(logger, "stripe", method, path.split("?")[0], resp.status, started, payload=summary)
                 if resp.status >= 400:
                     msg = (payload.get("error") or {}).get("message", str(payload)) if isinstance(payload, dict) else str(payload)
                     raise StripeError(f"Stripe HTTP {resp.status}: {msg}")
                 return payload
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            log_http(logger, "stripe", method, path.split("?")[0], f"NETWORK {exc.__class__.__name__}", started)
             raise StripeError(f"Stripe network error: {exc.__class__.__name__}") from exc
 
     async def create_checkout(self, *, amount_cents: int, product_name: str, reference: str,
