@@ -176,8 +176,9 @@ class OTPClient:
                         payload = await resp.json(content_type=None)
                     except Exception:
                         payload = {"detail": (await resp.text())[:300]}
+                    # Everything at oh-my-otp is a POST; only purchases matter in detail (stock/balance poll a lot).
                     log_http(logger, "otp", "POST", path, resp.status, started, body=body,
-                             payload=_summarize_otp(payload), attempt=attempt)
+                             payload=_summarize_otp(payload), attempt=attempt, orderish=path.startswith("/purchase"))
                     if resp.status >= 400 or (isinstance(payload, dict) and payload.get("status") == "error"):
                         raise OTPError(resp.status, _error_message(payload), payload if isinstance(payload, dict) else None)
                     return payload if isinstance(payload, dict) else {"data": payload}

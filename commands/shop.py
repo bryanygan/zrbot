@@ -52,6 +52,7 @@ from utils.shop_utils import (
 from utils.stripe_client import StripeClient, StripeError
 
 logger = logging.getLogger("zrbot.shop")
+UNMATCHED_TRACE_WINDOW = 2 * 3600   # seconds
 
 DATA_DIR = Path(os.environ.get("DATA_PATH", Path(__file__).resolve().parent.parent / "data"))
 
@@ -826,7 +827,7 @@ class Shop:
         info = {"method": em.method, "from": em.from_addr, "from_name": em.from_name, "subject": em.subject,
                 "amount_cents": em.amount_cents, "verified_amount_cents": em.verified_amount_cents,
                 "amounts": em.amounts, "authentic": em.authentic, "dkim": em.dkim_verified, "incoming": em.incoming,
-                "to": em.to_addrs, "to_signed": em.to_signed, "note": em.note, "message_id": em.message_id,
+                "to_signed": em.to_signed, "note": em.note, "message_id": em.message_id,
                 "received_at": str(em.received_at)}
         if not em.authentic:
             logger.warning("Ignoring unauthenticated email claiming to be %s: from=%s subject=%r",
@@ -840,9 +841,11 @@ class Shop:
             return
         code = em.find_code(list(by_code))
         if not code:
-            if em.message_id not in self._traced_unmatched:
+            # Most are unrelated payments to you. Trace each fresh one once (not old inbox mail after a restart).
+            fresh = em.received_at is None or time.time() - em.received_at.timestamp() < UNMATCHED_TRACE_WINDOW
+            if fresh and em.message_id not in self._traced_unmatched:
                 self._traced_unmatched.add(em.message_id)
-                self.trace("payment_email_unmatched", source="payments", level=logging.WARNING,
+                self.trace("payment_email_unmatched", source="payments",
                            reason="no open payment code found in the email", **info)
             self.recent_unmatched.append(em)
             return

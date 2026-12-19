@@ -162,12 +162,14 @@ _ORDERISH = re.compile(r"/(orders?|cart|preview|purchase|checkin|links|confirm)"
 
 
 def log_http(log: logging.Logger, supplier: str, method: str, path: str, status: int | str, started: float, *,
-             params: dict | None = None, body=None, payload=None, attempt: int = 0) -> None:
+             params: dict | None = None, body=None, payload=None, attempt: int = 0,
+             orderish: bool | None = None) -> None:
     """One line per supplier API call. Order-related calls carry the (redacted) request and response; lookups
     (stores, menus) carry their response only at DEBUG, since those are large and harmless."""
     import time as _time
     ms = int((_time.monotonic() - started) * 1000)
-    orderish = method.upper() != "GET" or bool(_ORDERISH.search(path))
+    if orderish is None:
+        orderish = method.upper() != "GET" or bool(_ORDERISH.search(path))
     head = f"{supplier} {method.upper()} {path} -> {status} in {ms}ms" + (f" (retry {attempt})" if attempt else "")
     if params:
         head += f" params={safe_json(params, 300)}"

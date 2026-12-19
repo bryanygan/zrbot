@@ -111,6 +111,20 @@ def _items(rows) -> list[dict]:
     return out[:25]
 
 
+def _loggable(payload):
+    """What of a Nova response goes in a log line: orders only as sanitize_order sees them (no customer details),
+    errors and balances as they are. Anything else is reduced to its keys."""
+    if not isinstance(payload, dict):
+        return payload
+    if "status" in payload and ("id" in payload or "review" in payload or "order" in payload):
+        return sanitize_order(payload)
+    if "error" in payload or set(payload) <= {"balance", "balance_cents", "currency", "ok"}:
+        return payload
+    if isinstance(payload.get("orders"), list):
+        return {"orders": [sanitize_order(o) for o in payload["orders"][:20]]}
+    return {"keys": sorted(payload)[:30]}
+
+
 def sanitize_order(o: dict) -> dict:
     """Only the fields the bot uses, scrubbed. Customer email, cards and accounts never come through."""
     if not isinstance(o, dict):
@@ -198,7 +212,7 @@ class NovaClient:
                     except Exception:
                         payload = None
                     log_http(logger, "nova", method, path, resp.status, started, params=params or None, body=body,
-                             payload=payload, attempt=attempt)
+                             payload=_loggable(payload), attempt=attempt)
                     if resp.status == 429 and attempt < retries:
                         attempt += 1
                         await asyncio.sleep(min(float(resp.headers.get("Retry-After") or 2), 10))
