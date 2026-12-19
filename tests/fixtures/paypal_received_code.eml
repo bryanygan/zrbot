@@ -14,8 +14,10 @@ Content-Transfer-Encoding: quoted-printable
 MIME-Version: 1.0
 
 <html><body><p>Shop Owner, here are the details.</p><p>Hello, Shop Owner</p><=
-p>Alex Payer sent you $45.00=C2=A0USD</p><p>ZR-PAY234</p><table><tr><td>Amoun=
-t</td><td>$45.00=C2=A0USD</td></tr><tr><td>Transaction date</td><td>November =
+p>Alex Payer sent you $45.00=C2=A0USD</p><table><tr><td>Amount</td><td>$45.00=
+=C2=A0USD</td></tr><tr><td><p><b>Note from Alex Payer</b></p></td></tr></ta=
+ble><table><tr><td><p><span>ZR-PAY234</span></p></td></tr></table><table><t=
+r><td>Transaction date</td><td>November =
 29, 2026</td></tr><tr><td>Transaction ID</td><td>0TEST000000000001</td></tr><=
 /table><p><a href=3D'https://example.com/x'>Help &amp; Contact</a></p></body>=
 </html>

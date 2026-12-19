@@ -796,6 +796,10 @@ class Shop:
         p = self.db.get_payment(by_code[code]["id"])
         status = p["status"]
         found = em.amount_cents
+        if em.verified_amount_cents is not None and not em.code_in_note(code):
+            # e.g. a PayPal email whose code is in the payer's name, not the note: a person decides.
+            logger.warning("Payment %s: code found outside the %s note; sending to review", p["code"], em.method)
+            em.verified_amount_cents = None
 
         if status == sdb.COMPLETED:
             if p.get("email_message_id") == em.message_id:
