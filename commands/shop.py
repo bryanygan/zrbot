@@ -478,7 +478,7 @@ class Shop:
         for key, off in sorted_offers(svc):
             if not off.get("enabled"):
                 continue
-            n = stock.get(key) if stock is not None else None
+            n = stock.get(key, 0) if stock is not None else None  # not in the list = not sold
             if hide_sold_out and n is not None and n <= 0:
                 continue
             if n is None:
@@ -1501,7 +1501,7 @@ class Shop:
         for key, off in sorted_offers(svc):
             if not off.get("enabled"):
                 continue
-            n = stock.get(key) if stock is not None else None
+            n = stock.get(key, 0) if stock is not None else None  # not in the list = not sold
             if n is not None and n <= 0:
                 continue
             options.append(discord.SelectOption(
@@ -1858,7 +1858,7 @@ class OfferPicker(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         offer = self.values[0]
-        available = self.stock.get(offer) if self.stock is not None else None
+        available = self.stock.get(offer, 0) if self.stock is not None else None
         await interaction.response.send_modal(QuantityModal(self.service_key, offer, available))
 
 

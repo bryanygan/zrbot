@@ -150,6 +150,25 @@ class TestOTPClientErrors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await client.stock("cvs"), {"4": 86})
 
 
+class TestCvsDenominations(unittest.TestCase):
+    def test_every_oh_my_otp_denomination_is_listed_and_priced_above_cost(self):
+        from utils.shop_db import DEFAULT_SETTINGS
+        offers = DEFAULT_SETTINGS["services"]["cvs"]["offers"]
+        self.assertEqual(sorted(offers, key=int), [str(d) for d in range(1, 21)])
+        for key, off in offers.items():
+            self.assertGreater(off["price_cents"], off["cost_cents"], key)
+        self.assertEqual((offers["11"]["cost_cents"], offers["12"]["cost_cents"]), (75, 85))
+
+    def test_amount_missing_from_stock_is_treated_as_sold_out(self):
+        from commands.shop import Shop
+        from unittest.mock import MagicMock
+        svc = {"offers": {"1": {"label": "$1 off", "price_cents": 15, "enabled": True},
+                          "21": {"label": "$21 off", "price_cents": 400, "enabled": True}}}
+        text = Shop.catalog_text(MagicMock(), svc, {"1": 5}, hide_sold_out=True)
+        self.assertIn("$1 off", text)
+        self.assertNotIn("$21 off", text)
+
+
 class TestShopDB(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -160,7 +179,7 @@ class TestShopDB(unittest.TestCase):
 
     def test_settings_defaults_and_update(self):
         s = self.db.get_settings()
-        self.assertEqual(s["services"]["cvs"]["offers"]["8"]["price_cents"], 150)
+        self.assertEqual(s["services"]["cvs"]["offers"]["8"]["price_cents"], 110)
         self.db.update_settings(lambda st: st["services"]["cvs"]["offers"]["8"].__setitem__("price_cents", 175))
         s = self.db.get_settings()
         self.assertEqual(s["services"]["cvs"]["offers"]["8"]["price_cents"], 175)
@@ -392,7 +411,7 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.db.adjust_balance(42, 1000, "topup")
         out = await self.shop.purchase(self.user, "cvs", "8", 3)
         self.assertTrue(out.ok, out.message)
-        self.assertEqual(self.db.get_balance(42), 550)
+        self.assertEqual(self.db.get_balance(42), 1000 - 3 * 110)   # $8 off is $1.10
         self.assertEqual(out.order["delivered_qty"], 3)
         self.assertEqual(out.order["cost_cents"], 150)
         self.assertEqual(await self.shop.deliver(self.user, out.order), "dm")
@@ -402,7 +421,7 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.db.adjust_balance(42, 100, "topup")
         out = await self.shop.purchase(self.user, "cvs", "8", 2)
         self.assertTrue(out.insufficient)
-        self.assertEqual(out.shortfall_cents, 200)
+        self.assertEqual(out.shortfall_cents, 2 * 110 - 100)
         self.assertEqual(self.purchase_calls, [])
 
     async def test_out_of_stock_does_not_charge(self):
