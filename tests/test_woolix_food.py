@@ -187,6 +187,48 @@ class TestFoodFlow(FoodCase):
         self.assertIn("FG-1", str(receipt))
         self.assertIn("Sam Lee", str(receipt))
 
+    async def test_cart_changed_after_quote_is_refused_without_charge(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.db.adjust_balance(42, 1000, "topup")
+        self.food.quote["subtotal_cents"], self.food.quote["total_cents"] = 5400, 5800   # cart grew after the quote
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertFalse(out.ok)
+        self.assertIn("changed", out.message)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.assertEqual(self.fake.placed, [])
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)   # the old quote is void now
+        self.assertFalse(out.ok)
+        self.assertEqual(self.fake.placed, [])
+
+    async def test_new_code_failing_to_price_voids_the_old_quote(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.food.cart_error = WoolixError(404, "Cart code not found or expired.")
+        await self.shop.woolix.food_review(it, self.sess, code="bbbbbb", first="Sam", last="Lee", slot="")
+        self.assertEqual(self.sess.cart_code, "3f9a2c")          # the unpriced code never entered the session
+        self.food.cart_error = None
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.fake.placed, [])
+
+    async def test_never_quoted_session_cannot_order(self):
+        self.db.adjust_balance(42, 1000, "topup")
+        self.sess.total_cents = self.sess.subtotal_cents = 100   # forged numbers without a review
+        out = await self.shop.woolix.place(self.user, self.sess)
+        self.assertFalse(out.ok)
+        self.assertEqual(self.fake.placed, [])
+
+    async def test_billing_more_than_quoted_alerts_owner(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.snap["credit_used"] = 48
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertTrue(out.ok)
+        self.assertTrue(any("more than" in str(c) for c in self.shop.alert_owner.call_args_list))
+
     async def test_over_limit_wrong_restaurant_and_expired(self):
         it = self.interaction()
         self.food.quote["total_cents"] = 6200

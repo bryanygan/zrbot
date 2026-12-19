@@ -107,6 +107,7 @@ class Session:
     variant_label: str = ""         # 7 Brew: size / style
     pickup_method: str = ""         # Whataburger: take-out etc.
     cart_code: str = ""             # Food Pickup
+    quoted_code: str = ""           # the cart code the current quote is for (set only once pricing succeeded)
     items: list = field(default_factory=list)       # Food Pickup: what's in the cart
     subtotal_cents: int = 0
     total_cents: int = 0
@@ -254,15 +255,20 @@ class WoolixShop:
         view.add_item(_shop_mod().NavButton("Back", "shop", emoji="⬅️"))
         await self._edit(interaction, e, view)
 
-    async def food_review(self, interaction: discord.Interaction, sess: Session) -> None:
-        """Price a cart code (free) and show the confirm screen."""
+    async def food_review(self, interaction: discord.Interaction, sess: Session, *, code: str | None = None,
+                          first: str = "", last: str = "", slot: str | None = None) -> None:
+        """Price a cart code (free) and show the confirm screen. The session takes the new code, name and time
+        only after the quote succeeds; until then any earlier quote is voided."""
+        code = code if code is not None else sess.cart_code
+        slot = slot if slot is not None else sess.slot_at
+        sess.quoted_code = ""          # whatever happens below, the old quote no longer stands
         ok, why = self._available(sess.service_key)
         if not ok:
             return await self._edit(interaction, *self._error_screen(why, None))
         svc, off = self._service(sess.service_key)
         try:
-            cart = await self.client.food_cart(sess.service_key, sess.cart_code)
-            quote = await self.client.food_preview(sess.cart_code, sess.slot_at)
+            cart = await self.client.food_cart(sess.service_key, code)
+            quote = await self.client.food_preview(code, slot)
         except WoolixError as exc:
             logger.info("Woolix food quote failed (%s): %s", sess.service_key, exc)
             await self._api_problem(exc)
@@ -284,13 +290,36 @@ class WoolixShop:
         if not quote["open"] and not sess.slot_at:
             return await self._edit(interaction, *self._error_screen(
                 "That store isn't taking pickup orders right now. Try a pickup time later today." + NOT_CHARGED, None))
+        sess.cart_code, sess.slot_at, sess.slot_label = code, slot, slot
+        if first:
+            sess.first_name, sess.last_name = first, last
         sess.items = cart["items"]
         sess.store_label = quote["store"] or "—"
         sess.subtotal_cents, sess.total_cents = quote["subtotal_cents"], quote["total_cents"]
         sess.fee_cents = food_cost_cents(sess.subtotal_cents)
         sess.ready = quote["ready"]
         sess.item_name = ", ".join(f"{i['quantity']}× {i['name']}" for i in sess.items)[:300] or "Your cart"
+        sess.quoted_code = code
         await self.show_confirm(interaction, sess)
+
+    async def requote_food(self, sess: Session) -> str | None:
+        """Right before charging: the cart must still be the one that was priced. Returns why not, or None.
+        (A storefront cart could in principle be edited after its code was quoted.)"""
+        if not sess.cart_code or sess.cart_code != sess.quoted_code or sess.total_cents is None:
+            return "Please enter your cart code again so we can price it."
+        try:
+            quote = await self.client.food_preview(sess.cart_code, sess.slot_at)
+        except WoolixError as exc:
+            logger.info("Woolix food re-quote failed (%s): %s", sess.service_key, exc)
+            return ("That cart code has expired. Build the cart again and enter the new code." if exc.status == 404
+                    else "Couldn't re-check that cart right now. Please try again in a minute.")
+        if quote["total_cents"] is None or quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
+            return f"That cart is now over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit."
+        if quote["total_cents"] != sess.total_cents or quote["subtotal_cents"] != sess.subtotal_cents:
+            sess.quoted_code = ""
+            return (f"That cart's total changed from {fmt(sess.total_cents)} to {fmt(quote['total_cents'])}. "
+                    "Please enter the code again to see the new price.")
+        return None
 
     async def _edit(self, interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View | None) -> None:
         await interaction.edit_original_response(embed=embed, view=view)
@@ -597,6 +626,10 @@ class WoolixShop:
         if self.shop.draining:
             return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
         svc, off = self._service(sess.service_key, offer)
+        if sess.is_food:
+            problem = await self.requote_food(sess)
+            if problem:
+                return Outcome(False, "Cart changed", problem + NOT_CHARGED)
         price = self.price_for(sess, off)
         if expected_price is not None and price != expected_price:
             return Outcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please review your order again."
@@ -755,6 +788,11 @@ class WoolixShop:
             # The real cost: what Woolix says it billed, else the Food Pickup estimate, else the offer's cost.
             if isinstance(snap.get("credit_used"), int):
                 cost = credits_cost_cents(snap["credit_used"])
+                if meta.get("fee_cents") and cost > int(meta["fee_cents"]) + 50:
+                    await self.shop.alert_owner(
+                        f"woolix-overrun-{order['id']}",
+                        f"⚠️ **Shop:** Woolix billed {snap['credit_used']} credits ({fmt(cost)}) for Food Pickup "
+                        f"order #{order['id']}, more than the {fmt(int(meta['fee_cents']))} quoted. Check the cart.")
             elif meta.get("fee_cents"):
                 cost = int(meta["fee_cents"])
             else:
@@ -1247,13 +1285,15 @@ class FoodCodeModal(discord.ui.Modal):
         if when and not re.fullmatch(r"[\w :/-]{1,30}", when):
             return await interaction.response.send_message("Enter a pickup time like `5:30 PM`, or leave it blank.",
                                                            ephemeral=True)
-        self.sess.cart_code = code
-        self.sess.first_name, self.sess.last_name = parts[0][:30], " ".join(parts[1:])[:30]
-        self.sess.slot_at = self.sess.slot_label = "" if when.upper() in ("", "ASAP") else when
+        # The session only changes once the new code has been priced (food_review), so an old quote can
+        # never sit next to a new, unpriced cart code.
+        first, last = parts[0][:30], " ".join(parts[1:])[:30]
+        slot = "" if when.upper() in ("", "ASAP") else when
         await interaction.response.defer()
         await interaction.edit_original_response(
             embed=discord.Embed(title="⏳ Pricing your cart…", color=_shop_mod().COLOR_INFO), view=None)
-        await _run(interaction, _flow().food_review(interaction, self.sess))
+        await _run(interaction, _flow().food_review(interaction, self.sess, code=code, first=first, last=last,
+                                                    slot=slot))
 
 
 class FoodCodeButton(discord.ui.Button):
