@@ -1,0 +1,575 @@
+"""Nova Labs orders inside the shop: pickup restaurants and Black Rock Coffee, from a cart code.
+
+Customer flow (ephemeral, edited in place)::
+
+    press Order -> paste the cart code -> Nova prices it (nothing charged anywhere)
+    -> review with our price -> Confirm -> wallet charged -> Nova confirms -> receipt DMed (or wallet refunded)
+
+Safety rules
+------------
+* Nothing is charged until the customer presses Confirm on a review that shows the price.
+* Our price is never below Nova's fee for that order, and Nova's balance is checked before the wallet is charged.
+* The Nova order id is saved on our order in the same step as the charge, so the reconciler can finish an order
+  that outlives the screen or the bot: a review we charged for is confirmed (idempotent on Nova's side), a
+  failure is refunded, and an unclear placement (``placement_unknown``) is held for staff, never refunded blindly.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import discord
+
+from config import NOVA_API_BASE, NOVA_API_KEY, NOVA_CART_SITE
+from utils import shop_db as sdb
+from utils.nova_client import (
+    FINAL, SERVICES, UNCLEAR_CODES, WORKING, NovaClient, NovaError, normalize_cart_code,
+)
+from utils.shop_utils import fmt
+
+if TYPE_CHECKING:
+    from commands.shop import Shop
+
+logger = logging.getLogger("zrbot.shop.nova")
+
+OFFER_KEY = "1"
+REVIEW_SECONDS = 270            # Nova holds a review for 5 minutes; our buttons stop a little earlier
+START_WAIT_SECONDS = 100        # how long the customer's screen waits for a review
+CRITICAL_CONFIRM_WAIT = 25      # a deploy waits this long for a confirm before leaving it to the reconciler
+LIVE_PLACE_SECONDS = 100        # how long the customer's screen waits for "placed"
+HOLD_AFTER_SECONDS = 3600       # still not final after this long: staff decide
+LOW_BALANCE_CENTS = 500
+
+NOT_CHARGED = " You have **not** been charged."
+BUSY_CODES = {"too_many_open_orders", "rate_limited"}
+
+
+def _shop_mod():
+    from commands import shop as shop_mod
+    return shop_mod
+
+
+def is_nova(svc: dict | None) -> bool:
+    return bool(svc) and svc.get("provider") == "nova"
+
+
+def price_for(off: dict, total_cents: int, fee_cents: int) -> int:
+    """What the customer pays: a percent of the food total (pickup) or the flat price, never below Nova's fee."""
+    if off.get("percent") is not None:
+        price = max(int(off.get("price_cents") or 0), math.ceil(total_cents * float(off["percent"]) / 100))
+    else:
+        price = int(off["price_cents"])
+    return max(price, fee_cents, 1)
+
+
+def price_text(svc: dict) -> str:
+    off = (svc.get("offers") or {}).get(OFFER_KEY) or {}
+    if off.get("percent") is not None:
+        pct = f"{float(off['percent']):g}"
+        return f"pay **{pct}%** of the menu price (min {fmt(off.get('price_cents') or 0)})"
+    return f"**{fmt(off.get('price_cents') or 0)}** per drink"
+
+
+@dataclass
+class Review:
+    service_key: str
+    user_id: int
+    cart_code: str
+    nova_id: str
+    store: str
+    items: list
+    total_cents: int
+    fee_cents: int
+    pickup_name: str
+    price_cents: int
+    created: float = field(default_factory=time.time)
+    done: bool = False          # confirmed or cancelled: the timeout must not cancel it at Nova
+
+
+@dataclass
+class NovaOutcome:
+    ok: bool
+    title: str
+    message: str
+    order: dict | None = None
+    pending: bool = False
+    reconfirm: bool = False
+
+
+class NovaShop:
+    def __init__(self, shop: "Shop", client: NovaClient | None = None):
+        self.shop = shop
+        self.client = client or NovaClient(NOVA_API_KEY, NOVA_API_BASE)
+        self._active: set[int] = set()
+
+    @property
+    def configured(self) -> bool:
+        return self.client.configured
+
+    @property
+    def service_keys(self) -> list[str]:
+        return list(SERVICES)
+
+    def service_ready(self, key: str) -> bool:
+        return key in SERVICES and self.configured
+
+    def _service(self, key: str) -> tuple[dict | None, dict | None]:
+        svc = self.shop.settings()["services"].get(key)
+        return svc, (svc or {}).get("offers", {}).get(OFFER_KEY)
+
+    def _available(self, key: str) -> str | None:
+        s = self.shop.settings()
+        svc, off = self._service(key)
+        if not s["shop_open"]:
+            return "The shop is temporarily closed. Please try again later."
+        if self.shop.draining:
+            return _shop_mod().UPDATING_MESSAGE
+        if not is_nova(svc) or not svc.get("enabled") or not off or not off.get("enabled"):
+            return "That isn't available right now."
+        if not self.service_ready(key):
+            return "This is temporarily unavailable. Please let staff know." + NOT_CHARGED
+        return None
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Customer screens
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def start(self, interaction: discord.Interaction, key: str) -> None:
+        why = self._available(key)
+        if why:
+            if self.shop.settings()["services"].get(key, {}).get("enabled") and not self.configured:
+                await self.shop.alert_owner("nova-missing", "⚠️ **Shop:** a customer tried a Nova service but `NOVA_API` is not set.")
+            return await interaction.response.send_message(why, ephemeral=True)
+        await interaction.response.send_modal(CartCodeModal(key))
+
+    def how_to_text(self, key: str) -> str:
+        spec = SERVICES[key]
+        what = "your drink (one drink per order)" if spec["kind"] == "drink" else "your order"
+        return (f"**1.** Build {what} at **{spec['name']}** on the [cart site]({NOVA_CART_SITE}) and copy the cart code\n"
+                "**2.** Press **Order** here and paste the code\n"
+                "**3.** Check the price and press **Confirm**. Your order number arrives in your DMs")
+
+    async def begin(self, interaction: discord.Interaction, key: str, raw_code: str) -> None:
+        shop_mod = _shop_mod()
+        code = normalize_cart_code(raw_code)
+        if not code:
+            return await interaction.response.send_message(
+                "That doesn't look like a cart code. It's 6 letters and numbers, like `TG443E`.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        why = self._available(key)
+        if why:
+            return await self._edit(interaction, self._error(why))
+        svc, off = self._service(key)
+        await self._edit(interaction, discord.Embed(title=f"⏳ Checking your {svc['name']} cart…",
+                                                    description="This usually takes a few seconds.",
+                                                    color=shop_mod.COLOR_INFO))
+        idem = f"zr-{self.shop.install_id}-{interaction.user.id}-{secrets.token_hex(6)}"
+        try:
+            o = await self.client.start_order(key, code, idem, wait=60)
+            o = await self.client.settle(key, o, START_WAIT_SECONDS - 60)
+        except NovaError as exc:
+            await self._api_problem(exc)
+            return await self._edit(interaction, self._error(self._customer_message(exc.code, exc.message)))
+        if o["status"] != "review" or not o.get("review"):
+            if o["status"] in WORKING:      # still preparing: let it go rather than hold a review nobody sees
+                self.shop.spawn(self._cancel_quietly(key, o["id"]))
+                return await self._edit(interaction, self._error("That took too long. Please try again." + NOT_CHARGED))
+            err = o.get("error") or {}
+            return await self._edit(interaction, self._error(self._customer_message(err.get("code"), err.get("message"))))
+        rv = o["review"]
+        total, fee = rv.get("total_cents"), rv.get("fee_cents")
+        if total is None or fee is None:
+            self.shop.spawn(self._cancel_quietly(key, o["id"]))
+            return await self._edit(interaction, self._error("Couldn't price that cart. Please try again." + NOT_CHARGED))
+        review = Review(key, interaction.user.id, code, o["id"], rv["store"], rv["items"], total, fee,
+                        rv["pickup_name"], price_for(off, total, fee))
+        await self._show_review(interaction, review)
+
+    def review_screen(self, review: Review, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
+        shop_mod = _shop_mod()
+        svc, _off = self._service(review.service_key)
+        balance = self.shop.db.get_balance(review.user_id)
+        e = discord.Embed(title=f"\U0001f9fe Confirm your {svc['name']} order", color=shop_mod.COLOR_SHOP)
+        e.description = note or ""
+        e.add_field(name="Store", value=review.store or "—", inline=False)
+        e.add_field(name="Items", value=items_text(review.items)[:1024] or "—", inline=False)
+        e.add_field(name="Name for pickup", value=review.pickup_name or "—", inline=True)
+        if svc.get("offers", {}).get(OFFER_KEY, {}).get("percent") is not None:
+            e.add_field(name="Menu price", value=f"~~{fmt(review.total_cents)}~~", inline=True)
+        e.add_field(name="You pay", value=f"**{fmt(review.price_cents)}**", inline=True)
+        e.add_field(name="Wallet", value=fmt(balance), inline=True)
+        view = NovaReviewView(review)
+        if balance >= review.price_cents:
+            e.add_field(name="After purchase", value=fmt(balance - review.price_cents), inline=True)
+            view.add_item(ConfirmButton(review))
+        else:
+            e.color = shop_mod.COLOR_WARN
+            e.add_field(name="You need", value=f"**{fmt(review.price_cents - balance)}** more", inline=True)
+            view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕", style=discord.ButtonStyle.primary))
+            e.set_footer(text="After topping up, paste the same cart code again.")
+        view.add_item(CancelButton(review))
+        if not e.footer.text:
+            e.set_footer(text="Nothing is charged until you press Confirm. This review expires in about 4 minutes.")
+        return e, view
+
+    async def _show_review(self, interaction: discord.Interaction, review: Review, note: str | None = None) -> None:
+        embed, view = self.review_screen(review, note)
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    async def _edit(self, interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View | None = None):
+        await interaction.edit_original_response(embed=embed, view=view)
+
+    def _error(self, text: str) -> discord.Embed:
+        return discord.Embed(title="❌ Couldn't continue", description=text, color=_shop_mod().COLOR_ERR)
+
+    def _customer_message(self, code: str | None, message: str | None) -> str:
+        if code in BUSY_CODES:
+            return "We're busy placing other orders. Please try again in a minute." + NOT_CHARGED
+        if code in ("invalid_cart", "not_found"):
+            return "That cart code wasn't found or has expired (codes last 48 hours). Build the cart again." + NOT_CHARGED
+        if code in ("unauthorized", "forbidden", "plan_required", "plan_no_api", "plan_limit", "balance_required",
+                    "network", "internal_error") or (code or "").startswith("http_"):
+            return "This is temporarily unavailable. Please try again later." + NOT_CHARGED
+        text = (message or "That order couldn't be placed.").strip()
+        return text if "charged" in text.lower() else text + NOT_CHARGED
+
+    async def _api_problem(self, exc: NovaError) -> None:
+        if exc.is_auth:
+            await self.shop.alert_owner("nova-auth", f"\U0001f6a8 **Shop:** Nova Labs refused the API key (`{exc.code}`: "
+                                        f"{exc.message}). Check `NOVA_API` and your Nova plan.", cooldown=3600)
+        elif exc.code in ("balance_required", "plan_limit"):
+            await self.shop.alert_owner(f"nova-{exc.code}", f"\U0001f6a8 **Shop:** Nova Labs: {exc.message}", cooldown=900)
+
+    async def _cancel_quietly(self, key: str, nova_id: str) -> None:
+        try:
+            await self.client.cancel(key, nova_id)
+        except NovaError as exc:
+            logger.info("Nova cancel %s failed: %s", nova_id, exc)
+
+    async def cancel_review(self, interaction: discord.Interaction, review: Review) -> None:
+        review.done = True
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="Cancelled", description="Nothing was ordered or charged.", color=_shop_mod().COLOR_INFO),
+            view=None)
+        await self._cancel_quietly(review.service_key, review.nova_id)
+
+    async def confirm_review(self, interaction: discord.Interaction, review: Review) -> None:
+        shop_mod = _shop_mod()
+        await interaction.response.defer()
+        await self._edit(interaction, discord.Embed(title="⏳ Placing your order…", color=shop_mod.COLOR_INFO))
+        outcome = await self.place(interaction.user, review)
+        if outcome.reconfirm:
+            review.done = False
+            return await self._show_review(interaction, review, note=f"⚠️ {outcome.message}")
+        color = shop_mod.COLOR_OK if outcome.ok else shop_mod.COLOR_ERR
+        e = discord.Embed(title=outcome.title, description=outcome.message, color=color)
+        view = shop_mod.ShopView()
+        view.add_item(shop_mod.NavButton("Wallet", "wallet", emoji="\U0001f45b"))
+        await self._edit(interaction, e, view)
+        if outcome.ok and outcome.order and outcome.order["status"] == sdb.ORDER_DELIVERED:
+            where = await self.shop.deliver(interaction.user, outcome.order, fallback=interaction.followup)
+            if where == "failed":
+                await interaction.followup.send("Your DMs are closed, so press **Wallet** to see your receipt.",
+                                                ephemeral=True)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Placing the order
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def place(self, user, review: Review) -> NovaOutcome:
+        why = self._available(review.service_key)
+        if why:
+            return NovaOutcome(False, "Unavailable", why if "charged" in why else why + NOT_CHARGED)
+        if time.time() - review.created > REVIEW_SECONDS + 20:
+            return NovaOutcome(False, "Review expired", "This review expired. Paste the cart code again." + NOT_CHARGED)
+        svc, off = self._service(review.service_key)
+        price = price_for(off, review.total_cents, review.fee_cents)
+        if price != review.price_cents:
+            review.price_cents = price
+            return NovaOutcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please check it again.",
+                               reconfirm=True)
+        lock = self.shop.user_locks[user.id]
+        if lock.locked():
+            return NovaOutcome(False, "Please wait", "You already have a purchase in progress.")
+        async with lock:
+            if self.shop.db.get_balance(user.id) < price:
+                return NovaOutcome(False, "Not enough funds", f"This costs **{fmt(price)}**. Top up and try again.",
+                                   reconfirm=True)
+            try:
+                nova_balance = await self.client.balance_cents()
+            except NovaError as exc:
+                await self._api_problem(exc)
+                return NovaOutcome(False, "Temporarily unavailable", "Please try again in a minute." + NOT_CHARGED)
+            if nova_balance < review.fee_cents:
+                await self.shop.alert_owner("nova-low-blocked", f"\U0001f6a8 **Shop:** Nova Labs balance is "
+                                            f"**{fmt(nova_balance)}** but an order needs **{fmt(review.fee_cents)}** "
+                                            f"({svc['name']} for {user} `{user.id}`). Top up your Nova balance.", cooldown=900)
+                return NovaOutcome(False, "Temporarily unavailable",
+                                   "This is temporarily unavailable. Please let staff know." + NOT_CHARGED)
+            release = self.shop.enter_critical()
+            try:
+                if self.shop.draining:
+                    return NovaOutcome(False, "Updating", _shop_mod().UPDATING_MESSAGE)
+                order = self.shop.db.create_order_and_charge(user.id, review.service_key, OFFER_KEY, 1, price)
+                if order is None:
+                    return NovaOutcome(False, "Not enough funds", "Your wallet changed. Please check again.", reconfirm=True)
+                self.shop.db.set_order_tracking(order["id"], [review.nova_id])
+                self._remember_meta(order["id"], {"cart_code": review.cart_code, "nova_id": review.nova_id,
+                                                  "store": review.store, "items": review.items,
+                                                  "pickup_name": review.pickup_name, "fee_cents": review.fee_cents})
+                review.done = True
+                self._active.add(order["id"])
+                try:
+                    try:
+                        o = await self.client.confirm(review.service_key, review.nova_id, wait=CRITICAL_CONFIRM_WAIT)
+                    finally:
+                        release()   # from here the reconciler can always finish it
+                    if o["status"] in WORKING:
+                        o = await self.client.settle(review.service_key, o, LIVE_PLACE_SECONDS)
+                except NovaError as exc:
+                    if exc.refused:      # e.g. balance_required, review_expired, plan_limit: nothing was placed
+                        await self._api_problem(exc)
+                        return await self._settle(order["id"], {"status": "failed", "error": {
+                            "code": exc.code, "message": self._customer_message(exc.code, exc.message)
+                            .replace(NOT_CHARGED, "")}})
+                    logger.warning("Nova confirm for order %s inconclusive: %s", order["id"], exc)
+                    o = {"status": "placing"}
+                finally:
+                    self._active.discard(order["id"])
+                if o["status"] not in FINAL:
+                    await self.shop.log(f"⏳ Nova order #{order['id']}: <@{user.id}> {svc['name']} still placing; the "
+                                        "reconciler will finish it")
+                    return NovaOutcome(True, "⏳ Still placing",
+                                       "The store is taking a little longer. **Nothing more to do:** you'll get a DM "
+                                       "with your order number, or your wallet will be refunded if it doesn't go through.",
+                                       order=self.shop.db.get_order(order["id"]), pending=True)
+                return await self._settle(order["id"], o)
+            finally:
+                release()
+
+    def _remember_meta(self, order_id: int, meta: dict) -> None:
+        self.shop.db.kv_set(f"nova_meta:{order_id}", meta)
+
+    def _load_meta(self, order_id: int) -> dict:
+        return self.shop.db.kv_get(f"nova_meta:{order_id}") or {}
+
+    async def _settle(self, order_id: int, o: dict) -> NovaOutcome:
+        """Settle our order from Nova's final state. Safe to call twice: only the first call acts."""
+        order = self.shop.db.get_order(order_id)
+        if order is None or order["status"] != sdb.ORDER_PROCESSING:
+            return NovaOutcome(False, "Already settled", "This order was already settled.", order=order)
+        svc, _off = self._service(order["service"])
+        name = svc["name"] if svc else order["service"]
+        meta = self._load_meta(order_id)
+        uid = order["user_id"]
+        if o["status"] == "placed":
+            placed = dict(o.get("order") or {})
+            if not placed.get("pickup_name"):      # restaurant orders don't echo it back; it came with the review
+                placed["pickup_name"] = meta.get("pickup_name", "")
+            if not placed.get("store"):
+                placed["store"] = meta.get("store", "")
+            fee = placed.get("fee_cents")
+            item = {"receipt": placed, "cart_code": meta.get("cart_code", ""), "nova_id": meta.get("nova_id", "")}
+            self.shop.db.finish_order(order_id, status=sdb.ORDER_DELIVERED, delivered_qty=1, items=[item],
+                                      track_ids=order["track_ids"],
+                                      cost_cents=fee if fee is not None else int(meta.get("fee_cents") or 0),
+                                      refund_cents=0, error=None)
+            await self.shop.log(f"\U0001f354 Nova order #{order_id}: <@{uid}> {name} for {fmt(order['total_cents'])} (placed)")
+            self.shop.spawn(self._check_low_balance())
+            return NovaOutcome(True, "✅ Order placed", f"Your **{name}** order is in. Your receipt is in your DMs.",
+                               order=self.shop.db.get_order(order_id))
+        err = o.get("error") or {}
+        code, message = err.get("code") or o["status"], err.get("message") or ""
+        if code in UNCLEAR_CODES:
+            self.shop.db.hold_order(order_id, f"Nova: {code}: {message}")
+            await self.shop.alert_owner(f"nova-held:{order_id}",
+                                        f"\U0001f6a8 **Shop:** Nova order **#{order_id}** ({name}) for <@{uid}> may have been "
+                                        f"placed (`{code}`). It is **held** (charged {fmt(order['total_cents'])}). Check "
+                                        f"`GET /placed` or the Nova bot, then `/refund order_id:{order_id}` if it didn't go "
+                                        "through.", cooldown=0)
+            return NovaOutcome(False, "⏳ Checking with the store",
+                               "The store didn't confirm whether this went through. Staff have been told and will either "
+                               "send your order details or refund you.", order=self.shop.db.get_order(order_id))
+        text = message or ("This review expired." if o["status"] == "expired" else "The store didn't accept this order.")
+        self.shop.db.finish_order(order_id, status=sdb.ORDER_FAILED, delivered_qty=0, items=[],
+                                  track_ids=order["track_ids"], cost_cents=0, refund_cents=order["total_cents"],
+                                  error=f"{code}: {text}"[:300])
+        await self.shop.log(f"❌ Nova order #{order_id}: <@{uid}> {name} failed ({code}); refunded {fmt(order['total_cents'])}")
+        return NovaOutcome(False, "Order not placed", f"{text}\nYou were **not** charged (refunded {fmt(order['total_cents'])}).",
+                           order=self.shop.db.get_order(order_id))
+
+    async def _check_low_balance(self) -> None:
+        try:
+            cents = await self.client.balance_cents()
+        except NovaError:
+            return
+        if cents < LOW_BALANCE_CENTS:
+            await self.shop.alert_owner("nova-low", f"⚠️ **Shop:** Nova Labs balance is down to **{fmt(cents)}**. Top up soon.",
+                                        cooldown=6 * 3600)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Recovery
+    # ═══════════════════════════════════════════════════════════════════
+
+    async def reconcile(self) -> None:
+        """Revisit every Nova order still ``processing`` (every 30 s with the payment checker)."""
+        if not self.configured:
+            return
+        now = time.time()
+        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
+            oid = order["id"]
+            if oid in self._active:
+                continue
+            age = now - order["created_at"]
+            if not order["track_ids"]:
+                await self._hold(order, "the bot stopped before the Nova order id was saved")
+                continue
+            self._active.add(oid)
+            try:
+                await self._reconcile_one(order, age)
+            except Exception:
+                logger.exception("Reconciling Nova order %s failed", oid)
+            finally:
+                self._active.discard(oid)
+
+    async def _reconcile_one(self, order: dict, age: float) -> None:
+        key, nova_id = order["service"], order["track_ids"][0]
+        try:
+            o = await self.client.get_order(key, nova_id)
+            if o["status"] == "review":      # charged but the confirm never arrived: the customer already said yes
+                try:
+                    o = await self.client.confirm(key, nova_id, wait=0)
+                except NovaError as exc:
+                    if not exc.refused:
+                        raise
+                    await self._api_problem(exc)
+                    o = {"status": "failed", "error": {"code": exc.code, "message": exc.message}}
+        except NovaError as exc:
+            if exc.status == 404:
+                return await self._hold(order, "Nova no longer has this order (finished over an hour ago, or lost)")
+            if age > HOLD_AFTER_SECONDS:
+                await self._hold(order, f"Nova kept failing to answer ({exc.code})")
+            return
+        if o["status"] in FINAL:
+            outcome = await self._settle(order["id"], o)
+            await self._notify(order, outcome)
+        elif age > HOLD_AFTER_SECONDS:
+            await self._hold(order, f"still `{o['status']}` after {int(age // 60)} min")
+
+    async def _notify(self, order: dict, outcome: NovaOutcome) -> None:
+        if outcome.order is None or outcome.title == "Already settled":
+            return
+        user = await self.shop.fetch_user(order["user_id"])
+        if user is None:
+            return
+        if outcome.ok:
+            await self.shop.deliver(user, outcome.order)
+        elif outcome.order["status"] == sdb.ORDER_FAILED:
+            await self.shop.dm(user.id, content=f"❌ Your order #{order['id']} wasn't placed. "
+                                                f"{fmt(order['total_cents'])} was refunded to your wallet.")
+
+    async def _hold(self, order: dict, reason: str) -> None:
+        if self.shop.db.hold_order(order["id"], reason):
+            await self.shop.alert_owner(f"nova-held:{order['id']}",
+                                        f"\U0001f6a8 **Shop:** Nova order **#{order['id']}** for <@{order['user_id']}> is "
+                                        f"**held**: {reason}. They were charged {fmt(order['total_cents'])}. Check the "
+                                        f"Nova bot's placed orders, then `/refund order_id:{order['id']}` or send the "
+                                        "details yourself.", cooldown=0)
+
+    # ═══════════════════════════════════════════════════════════════════
+    # Receipts
+    # ═══════════════════════════════════════════════════════════════════
+
+    def receipt_header(self, order: dict) -> discord.Embed:
+        svc, _ = self._service(order["service"])
+        name = svc["name"] if svc else order["service"]
+        return discord.Embed(title=f"\U0001f389 Your {name} order #{order['id']}",
+                             description="Your order has been placed. Give the pickup name below at the counter, "
+                                         "and save this message.",
+                             color=_shop_mod().COLOR_OK)
+
+    def receipt_embeds(self, order: dict) -> list[discord.Embed]:
+        svc, _ = self._service(order["service"])
+        name = svc["name"] if svc else order["service"]
+        embeds = []
+        for item in order["items"]:
+            r = item.get("receipt") or {}
+            e = discord.Embed(title=f"{(svc or {}).get('emoji', '')} {name} receipt".strip(), color=_shop_mod().COLOR_OK)
+            for label, value, inline in (("Store", r.get("store"), False), ("Name for pickup", r.get("pickup_name"), True),
+                                         ("Ready", r.get("ready"), True), ("Order number", r.get("reference"), True),
+                                         ("Items", items_text(r.get("items") or []), False)):
+                if value:
+                    e.add_field(name=label, value=str(value)[:1024], inline=inline)
+            if r.get("track_url"):
+                e.description = f"[Track your order]({r['track_url']})"
+            e.set_footer(text=f"Order #{order['id']}")
+            embeds.append(e)
+        return embeds
+
+
+def items_text(items: list) -> str:
+    lines = []
+    for i in items:
+        opts = f" ({', '.join(i['options'])})" if i.get("options") else ""
+        lines.append(f"{i.get('quantity', 1)}× {i.get('name', 'Item')}{opts}")
+    return "\n".join(lines)
+
+
+def _flow() -> NovaShop:
+    return _shop_mod().get_shop().nova
+
+
+class CartCodeModal(discord.ui.Modal):
+    def __init__(self, key: str):
+        super().__init__(title=f"{SERVICES[key]['name']} order"[:45])
+        self.key = key
+        self.code = discord.ui.TextInput(label="Cart code", placeholder="e.g. TG443E", min_length=4, max_length=80)
+        self.add_item(self.code)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await _shop_mod().run_safely(interaction, _flow().begin(interaction, self.key, self.code.value))
+
+
+class NovaReviewView(discord.ui.View):
+    def __init__(self, review: Review):
+        super().__init__(timeout=REVIEW_SECONDS)
+        self.review = review
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.review.user_id
+
+    async def on_timeout(self) -> None:
+        if not self.review.done:       # frees Nova's hold right away instead of after 5 minutes
+            await _flow()._cancel_quietly(self.review.service_key, self.review.nova_id)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        logger.exception("Nova review view error", exc_info=error)
+        await _shop_mod()._safe_respond(interaction, "⚠️ Something went wrong. Please try again.")
+
+
+class ConfirmButton(discord.ui.Button):
+    def __init__(self, review: Review):
+        super().__init__(label=f"Confirm · {fmt(review.price_cents)}", emoji="✅", style=discord.ButtonStyle.success)
+        self.review = review
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.review.done:
+            return await interaction.response.send_message("This order was already confirmed or cancelled.", ephemeral=True)
+        self.review.done = True
+        await _shop_mod().run_safely(interaction, _flow().confirm_review(interaction, self.review))
+
+
+class CancelButton(discord.ui.Button):
+    def __init__(self, review: Review):
+        super().__init__(label="Cancel", style=discord.ButtonStyle.secondary)
+        self.review = review
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.review.done:
+            return await interaction.response.send_message("This order was already confirmed or cancelled.", ephemeral=True)
+        await _shop_mod().run_safely(interaction, _flow().cancel_review(interaction, self.review))

@@ -87,3 +87,10 @@ SHOP_LOG_CHANNEL_ID = os.getenv('SHOP_LOG_CHANNEL_ID', '')
 SHOP_ADMIN_IDS = {OWNER_ID} | {
     int(x) for x in os.getenv('SHOP_ADMIN_IDS', '').replace(' ', '').split(',') if x.isdigit()
 }
+
+# Nova Labs API (https://novalabs.solutions/docs): restaurant pickup orders from a cart code (Five Guys, Wingstop,
+# Smoothie King, Red Robin, Carl's Jr., Hardee's, Cold Stone, Raising Cane's) and Black Rock Coffee drinks.
+# Customers build the cart on NOVA_CART_SITE and paste the code. The services stay hidden until NOVA_API is set.
+NOVA_API_KEY = os.getenv('NOVA_API', '')
+NOVA_API_BASE = os.getenv('NOVA_API_BASE', 'https://api.novalabs.solutions/v1')
+NOVA_CART_SITE = os.getenv('NOVA_CART_SITE', 'https://pickup-cart-production.up.railway.app/')
