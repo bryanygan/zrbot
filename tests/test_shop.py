@@ -879,6 +879,33 @@ class TestPayPal(TestWalletExploits):
                 await self._assert_not_credited(self._paypal(subject, body.format(code=p["code"])), p)
                 self.db.update_payment(p["id"], status=sdb.CANCELLED)
 
+    async def test_paypal_code_must_be_in_the_note(self):
+        """Layout of a real PayPal "sent you" email: the code counts only inside "Note from <payer>"."""
+        tx = "Transaction date December 18, 2026 Transaction ID 4JJ0TEST0000000D"
+        p = self.db.create_payment(42, "paypal", 100, 100, time.time() + 600)
+        ok = self._paypal("Sam Payer sent you $1.00 USD",
+                          f"Sam Payer sent you $1.00 USD Amount $1.00 USD Note from Sam Payer {p['code']} {tx}")
+        await self.shop._handle_email(parse_email(ok), {p["code"]: p})
+        self.assertEqual(self.db.get_balance(42), 100)
+        # Code outside the note (e.g. stuffed into the payer's display name / elsewhere): review, never auto-credit.
+        q = self.db.create_payment(43, "paypal", 100, 100, time.time() + 600)
+        outside = self._paypal("Sam Payer sent you $1.00 USD",
+                               f"Sam Payer sent you $1.00 USD {q['code']} Amount $1.00 USD Note from Sam Payer thanks {tx}")
+        await self.shop._handle_email(parse_email(outside), {q["code"]: q})
+        self.assertEqual(self.db.get_balance(43), 0)
+        self.assertEqual(self.db.get_payment(q["id"])["status"], sdb.REVIEW)
+        r = self.db.create_payment(44, "paypal", 100, 100, time.time() + 600)
+        no_note = self._paypal("Sam Payer sent you $1.00 USD", f"Sam Payer sent you $1.00 USD Amount $1.00 USD {r['code']} {tx}")
+        await self.shop._handle_email(parse_email(no_note), {r["code"]: r})
+        self.assertEqual(self.db.get_balance(44), 0)
+
+    def test_extract_note(self):
+        from utils.payment_verifier import extract_note
+        text = "Hello Sam Payer sent you $1.00 USD Amount $1.00 USD Note from Sam Payer ZR-ABC234 Transaction date Dec 18"
+        self.assertEqual(extract_note("paypal", "Sam Payer sent you $1.00\xa0USD", text), "ZR-ABC234")
+        self.assertIsNone(extract_note("paypal", "Sam Payer sent you $1.00 USD", "no note here Transaction ID 1"))
+        self.assertIsNone(extract_note("venmo", "Sam paid you $1.00", text))
+
     async def test_paypal_from_other_address_needs_review(self):
         p = self.db.create_payment(42, "paypal", 5000, 5000, time.time() + 600)
         raw = make_email(from_addr="member@paypal.com", subject="Mallory sent you $50.00 USD",

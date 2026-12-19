@@ -111,6 +111,26 @@ STRICT_RULES: dict[str, list[dict]] = {
 }
 
 
+# Where the payer's note sits in a provider's "money received" email. When a provider is listed here, a code
+# auto-credits only if it's inside that note: the rest of the email (including the payer's display name in the
+# subject) is ignored for matching, and a code found elsewhere goes to review.
+#   PayPal: "<Name> sent you $1.00 USD Amount $1.00 USD Note from <Name> <note> Transaction date ..."
+def extract_note(method: str | None, subject: str, text: str) -> str | None:
+    """The payer's note, if this provider has a known note position and the email has one; else None."""
+    if method != "paypal":
+        return None
+    m = re.match(r"^\s*(" + _NAME + r") sent you ", subject, re.IGNORECASE)
+    if not m:
+        return None
+    flat = re.sub(r"\s+", " ", text)
+    note = re.search(r"\bNote from " + re.escape(m.group(1).strip()) + r" (.*?) Transaction (?:date|ID)\b", flat,
+                     re.IGNORECASE)
+    return note.group(1).strip() if note else None
+
+
+NOTE_PROVIDERS = {"paypal"}
+
+
 def is_incoming(method: str | None, subject: str, text: str) -> bool:
     pattern = INCOMING_PATTERNS.get(method or "")
     return bool(pattern and pattern.search(subject + "\n" + text))
@@ -375,6 +395,7 @@ class PaymentEmail:
     to_addrs: list[str] = field(default_factory=list)  # normalized addresses of the single To: header
     to_signed: bool = False  # exactly one To: header, covered by the verified provider DKIM signature
     dkim_verified: bool = False  # a provider-domain DKIM signature verified locally
+    note: str | None = None  # the payer's note, where the provider has a known note position (PayPal)
 
     def addressed_to(self, recipients) -> bool:
         """True if this email was (provably) sent only to ``recipients``."""
@@ -392,6 +413,12 @@ class PaymentEmail:
             if normalize(code) in norm:
                 return code
         return None
+
+    def code_in_note(self, code: str) -> bool:
+        """For providers with a known note position, the code must be inside the payer's note."""
+        if self.method not in NOTE_PROVIDERS:
+            return True
+        return self.note is not None and normalize(code) in normalize(self.note)
 
     def snippet(self, length: int = 300) -> str:
         body = re.sub(r"\s+", " ", self.text).strip()
@@ -456,6 +483,7 @@ def parse_email(raw: bytes, uid: str = "") -> PaymentEmail:
         verified_amount_cents=strict_amount(method, from_addr, subject, text, amounts),
         to_addrs=to_addrs,
         dkim_verified=signed is not None,
+        note=extract_note(method, subject, text),
         # DKIM signs only the bottom-most To: header, so an extra (unsigned) To:
         # could be added above it. Require exactly one, covered by a verified signature.
         to_signed=len(to_headers) == 1 and signed is not None and "to" in signed,
