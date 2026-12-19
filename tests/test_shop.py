@@ -366,6 +366,53 @@ class TestGmailWatcher(unittest.TestCase):
         self.assertIn('"venmo.com"', criteria)
         self.assertEqual(w.fetch_new(since), [])  # already seen
 
+    def test_failed_login_logs_out_half_open_connection(self):
+        import imaplib
+        from unittest.mock import patch
+        from utils.payment_verifier import GmailWatcher
+        conn = MagicMock()
+        conn.login.side_effect = imaplib.IMAP4.error("[ALERT] Too many simultaneous connections. (Failure)")
+        w = GmailWatcher("me@gmail.com", "pw")
+        with patch("utils.payment_verifier.imaplib.IMAP4_SSL", return_value=conn) as ctor:
+            with self.assertRaises(imaplib.IMAP4.error):
+                w.fetch_new(datetime.now(timezone.utc))
+        conn.logout.assert_called()
+        self.assertEqual(ctor.call_count, 1)   # no instant retry against the connection limit
+        self.assertIsNone(w._imap)
+
+    def test_check_login_reuses_healthy_connection(self):
+        from unittest.mock import patch
+        from utils.payment_verifier import GmailWatcher
+        w = GmailWatcher("me@gmail.com", "pw")
+        existing = MagicMock()
+        w._imap = existing
+        with patch("utils.payment_verifier.imaplib.IMAP4_SSL") as ctor:
+            w.check_login()
+        ctor.assert_not_called()
+        existing.noop.assert_called_once()
+        w.close()
+        existing.logout.assert_called_once()
+        self.assertIsNone(w._imap)
+
+    def test_reconnect_logs_out_previous_connection(self):
+        from unittest.mock import patch
+        from utils.payment_verifier import GmailWatcher
+        w = GmailWatcher("me@gmail.com", "pw")
+        old = MagicMock()
+        w._imap = old
+        new = MagicMock()
+        new.select.return_value = ("OK", [b"1"])
+        new.response.return_value = ("OK", [b"1"])
+        with patch("utils.payment_verifier.imaplib.IMAP4_SSL", return_value=new):
+            w._connect()
+        old.logout.assert_called_once()
+        self.assertIs(w._imap, new)
+
+    def test_connection_limit_detection(self):
+        from utils.payment_verifier import is_connection_limit
+        self.assertTrue(is_connection_limit("[ALERT] Too many simultaneous connections. (Failure)"))
+        self.assertFalse(is_connection_limit("[AUTHENTICATIONFAILED] Invalid credentials"))
+
 
 class FakeUser:
     def __init__(self, uid):
@@ -416,6 +463,24 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out.order["cost_cents"], 150)
         self.assertEqual(await self.shop.deliver(self.user, out.order), "dm")
         self.assertEqual(len(self.user.sent[0]["embeds"]), 4)  # header + 3 coupons
+
+    async def test_gmail_connection_limit_alerts_only_if_it_persists(self):
+        import imaplib
+        from commands import shop as shop_mod
+        self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
+        self.shop.gmail = MagicMock()
+        self.shop.gmail.configured = True
+        self.shop.gmail.fetch_new.side_effect = imaplib.IMAP4.error("[ALERT] Too many simultaneous connections. (Failure)")
+        await self.shop._check_emails()
+        self.shop.alert_owner.assert_not_called()          # brief: likely a deploy's old connection
+        self.shop.gmail_failing_since -= shop_mod.GMAIL_LIMIT_ALERT_AFTER_SECONDS + 1
+        await self.shop._check_emails()
+        self.shop.alert_owner.assert_called_once()         # still failing: tell the owner
+        self.shop.gmail.fetch_new.side_effect = None
+        self.shop.gmail.fetch_new.return_value = []
+        await self.shop._check_emails()
+        self.assertIsNone(self.shop.gmail_failing_since)
+        self.assertIsNone(self.shop.gmail_error)
 
     async def test_insufficient_funds_reports_shortfall(self):
         self.db.adjust_balance(42, 100, "topup")
