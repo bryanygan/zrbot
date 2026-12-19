@@ -327,18 +327,24 @@ class NovaShop:
                 try:
                     try:
                         o = await self.client.confirm(review.service_key, review.nova_id, wait=CRITICAL_CONFIRM_WAIT)
+                    except NovaError as exc:
+                        # Only a refusal of the confirm itself proves nothing was placed (balance_required,
+                        # review_expired, plan_limit...). A 404 or anything else is unclear: the reconciler decides.
+                        if exc.refused and exc.status != 404:
+                            await self._api_problem(exc)
+                            return await self._settle(order["id"], {"status": "failed", "error": {
+                                "code": exc.code, "message": self._customer_message(exc.code, exc.message)
+                                .replace(NOT_CHARGED, "")}})
+                        logger.warning("Nova confirm for order %s inconclusive: %s", order["id"], exc)
+                        o = {"status": "placing"}
                     finally:
                         release()   # from here the reconciler can always finish it
-                    if o["status"] in WORKING:
-                        o = await self.client.settle(review.service_key, o, LIVE_PLACE_SECONDS)
-                except NovaError as exc:
-                    if exc.refused:      # e.g. balance_required, review_expired, plan_limit: nothing was placed
-                        await self._api_problem(exc)
-                        return await self._settle(order["id"], {"status": "failed", "error": {
-                            "code": exc.code, "message": self._customer_message(exc.code, exc.message)
-                            .replace(NOT_CHARGED, "")}})
-                    logger.warning("Nova confirm for order %s inconclusive: %s", order["id"], exc)
-                    o = {"status": "placing"}
+                    if o["status"] in WORKING and "id" in o:
+                        try:
+                            o = await self.client.settle(review.service_key, o, LIVE_PLACE_SECONDS)
+                        except NovaError as exc:     # the confirm went through: never refund on a polling error
+                            logger.warning("Polling Nova order %s failed: %s", order["id"], exc)
+                            o = {"status": "placing"}
                 finally:
                     self._active.discard(order["id"])
                 if o["status"] not in FINAL:
@@ -445,7 +451,7 @@ class NovaShop:
                 try:
                     o = await self.client.confirm(key, nova_id, wait=0)
                 except NovaError as exc:
-                    if not exc.refused:
+                    if not exc.refused or exc.status == 404:   # unclear: held below, never refunded
                         raise
                     await self._api_problem(exc)
                     o = {"status": "failed", "error": {"code": exc.code, "message": exc.message}}

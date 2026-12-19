@@ -201,6 +201,27 @@ class TestPlace(NovaCase):
         self.assertEqual(order["status"], sdb.ORDER_DELIVERED)
         self.assertTrue(self.user.sent)              # receipt DMed
 
+    async def test_polling_error_after_confirm_never_refunds(self):
+        self.fund()
+        self.client.confirm = AsyncMock(return_value={"id": "fgo_1", "status": "placing"})
+
+        async def settle(service, order, timeout):
+            raise NovaError(404, "not_found", "gone")
+        self.client.settle = settle
+        out = await self.shop.nova.place(self.user, self.review())
+        self.assertTrue(out.pending)
+        self.assertEqual(out.order["status"], sdb.ORDER_PROCESSING)
+        self.assertEqual(self.db.get_balance(42), 2000 - 739)
+
+    async def test_confirm_404_is_not_a_refusal(self):
+        self.fund()
+        self.client.confirm = AsyncMock(side_effect=NovaError(404, "not_found", "gone"))
+        out = await self.shop.nova.place(self.user, self.review())
+        self.assertEqual(out.order["status"], sdb.ORDER_PROCESSING)
+        self.client.get_order = AsyncMock(side_effect=NovaError(404, "not_found", "gone"))
+        await self.shop.nova.reconcile()
+        self.assertEqual(self.db.get_order(out.order["id"])["status"], sdb.ORDER_HELD)   # staff decide
+
     async def test_low_nova_balance_blocks_before_charging(self):
         self.fund()
         self.client.balance_cents = AsyncMock(return_value=100)
