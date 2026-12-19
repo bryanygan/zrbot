@@ -68,7 +68,8 @@ def price_for(off: dict, total_cents: int, fee_cents: int) -> int:
 
 
 def price_text(svc: dict) -> str:
-    off = (svc.get("offers") or {}).get(OFFER_KEY) or {}
+    offers = svc.get("offers") or {}
+    off = offers.get(OFFER_KEY) or next(iter(offers.values()), {})
     if off.get("percent") is not None:
         pct = f"{float(off['percent']):g}"
         return f"pay **{pct}%** of the menu price (min {fmt(off.get('price_cents') or 0)})"

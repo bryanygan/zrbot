@@ -321,10 +321,12 @@ class ShopDB:
         settings = _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
         # Woolix display fields aren't editable in /shopadmin, so the code is the source of truth:
         # a rename (e.g. "Taco" -> "Taco Bell") reaches databases that saved the old name.
+        # The provider too: a service that moves supplier (Five Guys: Nova -> Woolix) follows the code.
         for key, spec in {**WOOLIX_SERVICES, **NOVA_SERVICES}.items():
             svc = settings["services"].get(key)
             if svc is not None:
-                svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"])
+                svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"],
+                           provider="woolix" if key in WOOLIX_SERVICES else "nova")
         return settings
 
     def update_settings(self, mutate: Callable[[dict], None]) -> dict:

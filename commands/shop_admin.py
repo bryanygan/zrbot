@@ -73,7 +73,7 @@ def offers_table(shop: "Shop", stock_by_service: dict[str, dict | None]) -> str:
             status = "✅" if off.get("enabled") else "\U0001f6ab"
             if off.get("percent") is not None:
                 lines.append(f"{status} `{off['label']:>7}` **{float(off['percent']):g}%** of the menu total "
-                             f"(min {fmt(off['price_cents'])}) · Nova fee 20%")
+                             f"(min {fmt(off['price_cents'])}) · supplier takes ~20%")
                 continue
             lines.append(
                 f"{status} `{off['label']:>7}` sell **{fmt(off['price_cents'])}** · cost {fmt(off['cost_cents'])} "
@@ -365,10 +365,11 @@ class PriceModal(discord.ui.Modal):
                 percent = float(self.percent.value.strip().rstrip("%"))
             except ValueError:
                 percent = -1
-            # Nova's fee is 20% of the total, and the order is refused if our price is below that fee anyway.
+            # The supplier takes about 20% of the total (Nova 20% incl. tax, Woolix ~18.5% of the subtotal); the bot
+            # never charges below the real fee of an order anyway.
             if price is None or price <= 0 or not 20 <= percent <= 100:
                 return await interaction.response.send_message(
-                    "Enter a percent from 20 to 100 (Nova's own fee is 20%) and a minimum above $0.", ephemeral=True)
+                    "Enter a percent from 20 to 100 (the supplier takes about 20%) and a minimum above $0.", ephemeral=True)
 
             def mutate(st):
                 st["services"][self.service]["offers"][self.offer]["price_cents"] = price
@@ -440,34 +441,40 @@ def _service_status(shop: "Shop", key: str, svc: dict) -> str:
 async def services_screen(shop: "Shop", interaction: discord.Interaction) -> None:
     # A fixed number of components however many services exist: Discord allows 5 rows per message,
     # so one-button-plus-one-select per service overflowed once the Woolix services were added.
+    # Selects hold 25 options each: up to 50 services fit (two on/off menus, two offer menus, buttons).
     s = shop.settings()
-    services = list(s["services"].items())[:25]
+    services = list(s["services"].items())[:50]
     embed = discord.Embed(title="\U0001f9e9 Services", color=COLOR_ADMIN,
-                          description="Pick which services are on with the first menu. "
-                                      "Use the second menu to turn individual offers on or off.")
+                          description="Pick which services are on with the **Services that are on** menu. "
+                                      "Use **Edit offers** to turn individual offers on or off.")
     not_ready = False
+    lines = []
     for key, svc in services:
         status = _service_status(shop, key, svc)
         not_ready |= status not in (ON, OFF)
         enabled_offers = [off["label"] for _, off in _shop_mod().sorted_offers(svc) if off.get("enabled")]
-        embed.add_field(name=f"{status} {svc.get('emoji', '')} {svc['name']}".replace("  ", " "),
-                        value="Offers on: " + (", ".join(enabled_offers) or "none"), inline=True)
+        lines.append(f"{status} {svc.get('emoji', '')} **{svc['name']}** · ".replace("  ", " ")
+                     + (", ".join(enabled_offers) or "no offers on"))
+    add_chunked_field(embed, "Services", "\n".join(lines))
     if not_ready:
-        embed.set_footer(text="\u26a0\ufe0f = on, but hidden from customers until its Woolix key/card is set up.")
+        embed.set_footer(text="\u26a0\ufe0f = on, but hidden from customers until its key/card is set up.")
     view = AdminView(shop)
-    view.add_item(ServiceToggleSelect(shop, services))
-    view.add_item(ServiceOffersPicker(shop, services))
+    chunks = [services[i:i + 25] for i in range(0, len(services), 25)]
+    for n, chunk in enumerate(chunks):
+        view.add_item(ServiceToggleSelect(shop, chunk, row=n, part=n + 1 if len(chunks) > 1 else 0))
+    for n, chunk in enumerate(chunks):
+        view.add_item(ServiceOffersPicker(shop, chunk, row=len(chunks) + n, part=n + 1 if len(chunks) > 1 else 0))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
 
 
 class ServiceToggleSelect(discord.ui.Select):
-    def __init__(self, shop: "Shop", services: list[tuple[str, dict]]):
+    def __init__(self, shop: "Shop", services: list[tuple[str, dict]], row: int = 0, part: int = 0):
         options = [discord.SelectOption(label=svc["name"][:100], value=key, emoji=svc.get("emoji") or None,
                                         default=bool(svc.get("enabled")))
                    for key, svc in services]
-        super().__init__(placeholder="Services that are on…", options=options,
-                         min_values=0, max_values=len(options), row=0)
+        super().__init__(placeholder="Services that are on…" + (f" ({part})" if part else ""), options=options,
+                         min_values=0, max_values=len(options), row=row)
         self.shop = shop
         self.keys = [key for key, _ in services]
 
@@ -484,10 +491,11 @@ class ServiceToggleSelect(discord.ui.Select):
 
 
 class ServiceOffersPicker(discord.ui.Select):
-    def __init__(self, shop: "Shop", services: list[tuple[str, dict]]):
+    def __init__(self, shop: "Shop", services: list[tuple[str, dict]], row: int = 1, part: int = 0):
         options = [discord.SelectOption(label=f"{svc['name']} offers"[:100], value=key, emoji=svc.get("emoji") or None)
                    for key, svc in services]
-        super().__init__(placeholder="Edit offers for a service…", options=options, row=1)
+        super().__init__(placeholder="Edit offers for a service…" + (f" ({part})" if part else ""), options=options,
+                         row=row)
         self.shop = shop
 
     async def callback(self, interaction: discord.Interaction):

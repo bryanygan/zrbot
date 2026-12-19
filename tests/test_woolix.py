@@ -1046,9 +1046,27 @@ class TestAdminServicesScreen(WoolixFlowCase):
         inter = self.interaction()
         await shop_admin.services_screen(self.shop, inter)
         embed, view = self.rendered(inter)
-        self.assertEqual(len(embed.fields), len(self.shop.settings()["services"]))
-        toggle = next(c for c in view.children if isinstance(c, shop_admin.ServiceToggleSelect))
-        self.assertEqual({o.value for o in toggle.options if o.default}, {"cvs", "taco"})
+        listed = "\n".join(f.value for f in embed.fields)
+        for svc in self.shop.settings()["services"].values():
+            self.assertIn(svc["name"], listed)
+        toggles = [c for c in view.children if isinstance(c, shop_admin.ServiceToggleSelect)]
+        self.assertEqual({o.value for t in toggles for o in t.options if o.default}, {"cvs", "taco"})
+
+    async def test_more_than_25_services_split_into_two_menus(self):
+        from commands import shop_admin
+
+        def add(st):
+            for n in range(10):
+                st["services"][f"extra{n}"] = {"name": f"Extra {n}", "enabled": False,
+                                               "offers": {"1": {"label": "x", "price_cents": 100, "cost_cents": 0}}}
+        self.db.update_settings(add)
+        self.assertGreater(len(self.shop.settings()["services"]), 25)
+        inter = self.interaction()
+        await shop_admin.services_screen(self.shop, inter)
+        _, view = self.rendered(inter)
+        toggles = [c for c in view.children if isinstance(c, shop_admin.ServiceToggleSelect)]
+        self.assertEqual(len(toggles), 2)
+        self.assertTrue(all(len(t.options) <= 25 for t in toggles))
 
     async def test_toggle_select_sets_enabled_services(self):
         from commands import shop_admin

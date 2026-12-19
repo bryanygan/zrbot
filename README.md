@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food orders via Woolix, restaurant pickup and Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food and restaurant pickup orders via Woolix, Wingstop / Raising Cane's / Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
 
 ## Features
 
@@ -126,7 +126,7 @@ Shop admins are `OWNER_ID` plus anyone in `SHOP_ADMIN_IDS`. Wallets, orders and 
 
 #### Free food orders (Woolix)
 
-With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco Bell, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, KFC, Panda Express and Burger King**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
+With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the [Woolix Order API](https://woolixdoc.com): **Taco Bell, Dutch Bros, Insomnia Cookies, Bojangles, Ellianos, KFC, Panda Express, Burger King, Whataburger, 7 Brew, Pizza Hut, Nothing Bundt Cakes and Chick-fil-A**. The customer picks the service, enters a ZIP, then picks a store, an item and (where offered) a pickup time. The wallet is charged, the order is placed, and the receipt (pickup number, ready time, store) arrives by DM.
 
 - All start **disabled**; turn them on in `/shopadmin` → Services. The five free services are priced at $1.00 (Dutch Bros $1.10) with a 46 cent cost, which is 2 credits at $185 per 800. Edit price or cost in `/shopadmin` → Pricing if your rate changes.
 - **KFC**: 18 rewards items for carry-out, priced in four tiers by their Woolix credit cost: Small item (2 credits, e.g. 5pc Nuggets, a side or a drink) $1.00, Regular item (4 credits, e.g. Pot Pie, 8pc Nuggets, Kids Meal) $1.85, Combo (8 credits, e.g. 3pc Tenders Combo) $3.50, Big combo (12 credits, e.g. Big Box) $5.25. Each tier can be priced or switched off on its own; an item whose reported credit cost doesn't match its documented tier is hidden rather than sold at the wrong price. No card needed. Starts **disabled**.
@@ -145,15 +145,28 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
   - The card is only sent with real orders (never dry runs), never logged, and the full number is only decrypted at the moment an order is placed. Discord keeps uploaded attachments, so delete the file from your device afterwards.
   - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
   - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
+- **Whataburger** (free sandwich, 2 credits, $1.00), **7 Brew** (free Large drink, any flavor, 2 credits, $1.00), **Pizza Hut** (1-topping Personal Pan Pizza, 4 credits, $1.85), **Nothing Bundt Cakes** (Bundtlet, ready at the bakery's next pickup window, 4 credits, $1.85). No card needed. Start **disabled**.
+- **Chick-fil-A**: today's catalog (it changes daily), priced in two tiers by Woolix's credit cost: Item (up to 4 credits) $1.85, Meal (5–8 credits) $3.50; pricier items are hidden. The receipt DM has the pickup QR code and an **I'm here** button the customer presses on arrival so the kitchen starts the order. 7 Brew receipts include a QR code too.
+- Every Woolix order records its real cost from the credits Woolix reports it used.
 - Optional `WOOLIX_OWNER_ID`: the `owner_id` Woolix bills real orders to. Leave it unset unless the dry run or a first real order shows it's needed.
 
-#### Restaurant pickup and Black Rock Coffee (Nova Labs)
+#### Restaurant pickup (Woolix Food Pickup)
 
-With `NOVA_API` set, the shop sells pickup orders through the [Nova Labs API](https://novalabs.solutions/docs): **Five Guys, Wingstop, Smoothie King, Red Robin, Carl's Jr., Hardee's, Cold Stone, Raising Cane's** and **Black Rock Coffee**. All start **disabled**; turn them on in `/shopadmin` → Services.
+**Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin** and **Cold Stone** go through Woolix (about 15% cheaper than Nova, and a $60 limit instead of $40). Start **disabled**.
 
-- The customer builds their order on the [pickup cart site](https://pickup-cart-production.up.railway.app/) (store, items, pickup name), presses **Order** in Discord and pastes the cart code. Nova prices it and the bot shows a review (store, items, pickup name, price). **Nothing is charged until they press Confirm.** The receipt (order number, ready time, tracking link) arrives by DM.
+- The customer presses **Order** and gets a link to Woolix's order page for that restaurant, picks a store and items, presses **Get Cart Code**, and pastes the 6-character code in Discord with the pickup name (and optionally a pickup time like `5:30 PM`). The bot gets a free quote and shows the review; **nothing is charged until Confirm**. The receipt (order number, ready time, confirmation page) arrives by DM.
+- **Pricing**: the customer pays a percent of the store's total including tax (default **40%**, minimum $2.00). Woolix bills `max(2, round(subtotal × 0.80))` credits, about 18.5% of the subtotal; the bot never charges less than that, and records the real cost from the credits used. Change it in `/shopadmin` → Pricing.
+- **Order page links**: Woolix allows 10 new links an hour per key, each lasting an hour and holding 10 cart codes, so the bot shares one link per restaurant and makes a new one when it's nearly used up or about to expire. If the limit is hit, customers are asked to try again later and you get a DM.
+- Woolix cart codes and Nova cart codes are different and not interchangeable.
+- There's no free dry run for Food Pickup (`/woolixcheck` only checks stores); place one small real order to test. A placement that fails clearly is refunded; an unclear one (network error) is held for you, since the API has no idempotency key.
+
+#### Wingstop, Raising Cane's and Black Rock Coffee (Nova Labs)
+
+With `NOVA_API` set, the shop sells **Wingstop, Raising Cane's** and **Black Rock Coffee** through the [Nova Labs API](https://novalabs.solutions/docs). All start **disabled**; turn them on in `/shopadmin` → Services.
+
+- The customer builds their order on the [Nova pickup cart site](https://pickup-cart-production.up.railway.app/) (store, items, pickup name), presses **Order** in Discord and pastes the cart code. Nova prices it and the bot shows a review (store, items, pickup name, price). **Nothing is charged until they press Confirm.** The receipt (order number, ready time, tracking link) arrives by DM.
 - **Pricing.** Restaurants: the customer pays a **percent of the menu total** (default **40%**, minimum charge $2.00); Nova's own fee is 20% of the total, so the default keeps half. Black Rock is one drink per order at a flat price (default **$3.00**; Nova's fee is $1.50). Change both in `/shopadmin` → Pricing. The bot never charges less than Nova's fee for that order.
-- Limits from Nova: $40 food subtotal per restaurant order (`over_limit`), 3 orders in progress at once, and a review expires after 5 minutes (the bot cancels it at Nova when the customer walks away).
+- Limits from Nova: $40 food subtotal per Wingstop / Raising Cane's order (`over_limit`), 3 orders in progress at once, and a review expires after 5 minutes (the bot cancels it at Nova when the customer walks away).
 - **Balance.** Before charging a customer, the bot checks that your Nova balance covers the fee; if not, the customer isn't charged and you get a DM. You're also warned when the balance drops under $5.
 - **Safety.** The Nova order id is saved with the charge. If the confirm times out, the bot restarts, or a deploy interrupts it, the reconciler (every 30s) finishes it: a charged review is confirmed, a failure is refunded, and `placement_unknown` / `placement_unconfirmed` (may have gone through) are **held** for you instead of refunded. Check the Nova bot's placed orders, then `/refund` if it didn't go through.
 - `NOVA_CART_SITE` overrides the cart site link; `NOVA_API_BASE` the API base URL.
@@ -162,7 +175,7 @@ With `NOVA_API` set, the shop sells pickup orders through the [Nova Labs API](ht
 
 Give each service its own channel with its own message and buttons:
 
-- `/shopchannels setup category_id:<id>` creates a read-only channel under that category for every **enabled** oh-my-otp and Nova service (CVS, Chevron, Five Guys, Black Rock…), each with a service message (price, live stock or how to order, payment methods) and **Buy / Order**, **Top Up** and **Wallet** buttons. Options: `include_food:True` adds the Woolix services, `include_disabled:True` adds services that are off. Run it again after turning on more services: existing channels are reused, new ones added. The bot needs **Manage Channels** and **Manage Permissions** on the category. To copy a category ID, turn on Developer Mode in Discord, then right-click the category → **Copy Category ID**.
+- `/shopchannels setup category_id:<id>` creates a read-only channel under that category for every **enabled** oh-my-otp, Nova and pickup-restaurant service (CVS, Chevron, Five Guys, Wingstop, Black Rock…), each with a service message (price, live stock or how to order, payment methods) and **Buy / Order**, **Top Up** and **Wallet** buttons. Options: `include_food:True` adds the free Woolix items (Taco Bell, KFC, Chick-fil-A…), `include_disabled:True` adds services that are off. Run it again after turning on more services: existing channels are reused, new ones added. The bot needs **Manage Channels** and **Manage Permissions** on the category. To copy a category ID, turn on Developer Mode in Discord, then right-click the category → **Copy Category ID**.
 - The messages refresh with the main shop message. A service that's turned off (or the shop closing) greys out its button and says it's unavailable.
 - The main shop message lists services that have their own channel as links instead of full sections; **Shop** still offers everything.
 - `/shopchannels refresh` re-posts or updates every message now; `/shopchannels remove [service]` deletes the channels (asks first).
@@ -229,11 +242,11 @@ DATA_PATH=/path/to/persistent/data
 # Shop: oh-my-otp API key (required for purchases)
 OTP_API_KEY=your_oh_my_otp_key
 
-# Shop: Woolix API key for the free food services (Taco Bell, Dutch Bros, Insomnia, Bojangles, Ellianos)
+# Shop: Woolix API key for the food services (free items + Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Cold Stone)
 WOOLIX_API_KEY=your_woolix_key
 # WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
 
-# Shop: Nova Labs API key for restaurant pickup + Black Rock Coffee (hidden if unset)
+# Shop: Nova Labs API key for Wingstop, Raising Cane's + Black Rock Coffee (hidden if unset)
 NOVA_API=your_nova_key
 # NOVA_CART_SITE=https://pickup-cart-production.up.railway.app/   (optional) NOVA_API_BASE=https://api.novalabs.solutions/v1
 
@@ -329,6 +342,7 @@ zrbot/
 │   ├── test_woolix.py        # Woolix flow, card pool, admin services screen and dashboard tests
 │   ├── test_services_and_shutdown.py  # Chevron, KFC, graceful shutdown and the SIGTERM runner
 │   ├── test_nova.py          # Nova orders (charge, refund, hold, reconcile) and service channels
+│   ├── test_woolix_food.py   # Woolix Food Pickup (cart codes) and the Dec 2026 free items
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums

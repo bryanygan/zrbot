@@ -1,11 +1,16 @@
 """Client for the Woolix Order API (https://woolixdoc.com, served from https://woolix.net).
 
 Wrapped here: the free "welcome reward" services (Taco Bell, Dutch Bros, Insomnia Cookies,
-Bojangles, Ellianos), KFC's rewards catalog, and the card-backed birthday gifts (Panda Express,
-Burger King). Each one has the same lifecycle:
+Bojangles, Ellianos, Whataburger, 7 Brew, Pizza Hut, Nothing Bundt Cakes), the KFC and Chick-fil-A
+catalogs, the card-backed birthday gifts (Panda Express, Burger King), and Food Pickup (Five Guys,
+Carl's Jr., Hardee's, Smoothie King, Red Robin, Cold Stone: a cart code from a Woolix storefront link,
+priced at 80% off). Each one has the same lifecycle:
 
     find stores -> pick an item (and a pickup time) -> POST order (202 + job_id)
     -> poll the job until it is ``confirmed`` / ``dry_run`` / ``failed``
+
+Food Pickup skips the store/item steps: the customer builds the cart on a storefront link, the
+bot prices it with ``/food/api/v1/preview`` (free), then places it with the cart code.
 
 ``submit: false`` is a free dry run; ``submit: true`` places a real order and
 spends Woolix credits. A real order is **never** retried automatically, because
@@ -34,6 +39,12 @@ FINAL_STATUSES = ("confirmed", "dry_run", "failed")
 #   dbros  : zip -> store -> drink category -> drink, no pickup time
 #   simple : zip -> store -> /options?store -> /slots?zip pickup time
 #   kfc    : zip -> store -> /rewards?store_number (items priced in 4 credit tiers), carry-out, no pickup time
+#   wb     : zip -> store -> sandwich (Whataburger / Whatachick'n), take-out
+#   7brew  : zip -> stand -> category -> drink -> size/style, drive-thru / walk-up
+#   phut   : zip -> store -> topping (Personal Pan Pizza), carry-out
+#   nbc    : zip -> bakery -> flavor (Bundtlet), next pickup window
+#   cfa    : zip -> store -> daily catalog item (priced in 2 credit tiers), carry-out
+#   food   : cart code from a storefront link -> preview -> order (priced as a share of the total)
 SERVICES: dict[str, dict] = {
     "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco Bell", "emoji": "\U0001f32e",
              "description": "A free welcome-reward taco, ready for pickup."},
@@ -61,12 +72,74 @@ SERVICES: dict[str, dict] = {
                        "4": {"label": "Regular item", "price_cents": 185, "cost_cents": 93},
                        "8": {"label": "Combo", "price_cents": 350, "cost_cents": 185},
                        "12": {"label": "Big combo", "price_cents": 525, "cost_cents": 278}}},
+    # Free items added Dec 2026: no card, flat credits (Whataburger / 7 Brew 2, Pizza Hut / Bundtlet 4).
+    "wb": {"prefix": "/wb/api/v1", "kind": "wb", "name": "Whataburger", "emoji": "\U0001f354",
+           "description": "A free Whataburger\u00ae or Whatachick'n\u00ae sandwich, ready for pickup."},
+    "sevenbrew": {"prefix": "/7brew/api/v1", "kind": "7brew", "name": "7 Brew", "emoji": "\U0001f9cb",
+                  "description": "A free Large 7 Brew drink, any flavor, for drive-thru or walk-up pickup."},
+    "phut": {"prefix": "/phut/api/v1", "kind": "phut", "name": "Pizza Hut", "emoji": "\U0001f355",
+             "description": "A free 1-topping Personal Pan Pizza, ready for carry-out.",
+             "offers": {"1": {"label": "Personal Pan Pizza", "price_cents": 185, "cost_cents": 93}}},
+    "nbc": {"prefix": "/nbc/api/v1", "kind": "nbc", "name": "Nothing Bundt Cakes", "emoji": "\U0001f9c1",
+            "description": "A free Bundtlet in a classic flavor, ready for pickup.",
+            "offers": {"1": {"label": "Bundtlet", "price_cents": 185, "cost_cents": 93}}},
+    # Chick-fil-A's daily catalog costs round(retail x 0.80) credits per item: up to 4 credits is an "Item",
+    # 5-8 a "Meal". Anything pricier is hidden. Offer keys are the tier's credit cap.
+    "cfa": {"prefix": "/cfa/api/v1", "kind": "cfa", "name": "Chick-fil-A", "emoji": "\U0001f95a",
+            "description": "A free Chick-fil-A item from today's catalog, for carry-out.",
+            "offers": {"4": {"label": "Item", "price_cents": 185, "cost_cents": 93},
+                       "8": {"label": "Meal", "price_cents": 350, "cost_cents": 185}}},
     "bk": {"prefix": "/bk/api/v1", "kind": "simple", "name": "Burger King", "emoji": "\U0001f354",
            "description": "A free sandwich, burger or soft serve, ready for pickup.",
            "store_slots": True, "card": True,
            "offers": {"burger": {"label": "Burger / sandwich", "price_cents": 275, "cost_cents": 139},
                       "ss": {"label": "Soft serve", "price_cents": 185, "cost_cents": 93}}},
 }
+
+# Food Pickup (cart code). The customer pays a share of the store's total (incl. tax) with a minimum; Woolix bills
+# max(2, round(subtotal x 0.80)) credits (about 18.5% of the subtotal at $0.23125 a credit). Max $60 total.
+FOOD_BRANDS: dict[str, dict] = {
+    "fiveguys": {"brand": "fg", "name": "Five Guys", "emoji": "\U0001f354",
+                 "description": "Burgers, fries and shakes for pickup."},
+    "carlsjr": {"brand": "cj", "name": "Carl's Jr.", "emoji": "\u2b50",
+                "description": "Burgers, combos and sides for pickup."},
+    "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
+                "description": "Burgers, chicken and breakfast for pickup."},
+    "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
+                     "description": "Smoothies and bowls for pickup."},
+    "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
+                 "description": "Burgers and sides for pickup."},
+    "coldstone": {"brand": "cs", "name": "Cold Stone", "emoji": "\U0001f366",
+                  "description": "Ice cream creations, shakes and cakes for pickup."},
+}
+FOOD_PERCENT = 40
+FOOD_MAX_TOTAL_CENTS = 6000
+for _key, _b in FOOD_BRANDS.items():
+    SERVICES[_key] = {"prefix": "/food/api/v1", "kind": "food", "brand": _b["brand"], "name": _b["name"],
+                      "emoji": _b["emoji"], "description": _b["description"],
+                      "offers": {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": FOOD_PERCENT}}}
+
+CART_CODE_RE = re.compile(r"^[0-9a-f]{6}$")
+
+
+def normalize_food_code(raw: str) -> str | None:
+    """A Woolix cart code: 6 hex characters (case-insensitive, spaces ignored)."""
+    code = re.sub(r"\s+", "", raw or "").lower()
+    return code if CART_CODE_RE.match(code) else None
+
+
+def food_credits(subtotal_cents: int) -> int:
+    """What Woolix bills for a Food Pickup order of this subtotal."""
+    return max(2, round(subtotal_cents * 0.80 / 100))
+
+
+def food_cost_cents(subtotal_cents: int) -> int:
+    return -(-food_credits(subtotal_cents) * CREDIT_COST_MILLICENTS // 1000)
+
+
+def credits_cost_cents(credits: int) -> int:
+    return -(-int(credits) * CREDIT_COST_MILLICENTS // 1000)
+
 
 # Panda: paid extras above this price are hidden (the extra is charged to the owner's card).
 MAX_EXTRA_CENTS = 250
@@ -78,16 +151,27 @@ KFC_TIER_BY_KEY = {**{str(k): "12" for k in range(1, 5)}, **{str(k): "8" for k i
 KFC_TIERS = ("2", "4", "8", "12")
 
 
-def offer_key(service: str, item_id: str) -> str:
-    """Which price tier an item belongs to: Burger King (soft serve 4 credits, burgers 6) and KFC (credit tiers)."""
+def offer_key(service: str, item_id: str, tier: str = "") -> str:
+    """Which price tier an item belongs to: Burger King (soft serve 4 credits, burgers 6), KFC and Chick-fil-A
+    (credit tiers; Chick-fil-A's comes with the item since its catalog changes daily)."""
     if service == "bk":
         return "ss" if item_id == "ss" else "burger"
     if service == "kfc":
         return KFC_TIER_BY_KEY.get(str(item_id), "12")   # unknown key: charge the top tier, never undercharge
+    if service == "cfa":
+        return tier if tier in CFA_TIERS else "8"
     return "1"
 
 # $185 / 800 credits = $0.23125 per credit, so a 2-credit order costs 46 cents.
 CREDIT_COST_CENTS_PER_ORDER = 46
+CREDIT_COST_MILLICENTS = 23125
+CFA_TIERS = ("4", "8")
+
+
+def cfa_tier(credits) -> str | None:
+    if not isinstance(credits, int) or isinstance(credits, bool) or credits < 1:
+        return None
+    return "4" if credits <= 4 else "8" if credits <= 8 else None
 DEFAULT_PRICE_CENTS = 100
 
 # Taco Bell welcome-reward items (fixed by the API docs; not every store carries all of them).
@@ -191,6 +275,25 @@ def normalize_stores(service: str, data: dict) -> list[dict]:
             dist = row.get("distance")
             where = ", ".join(str(x) for x in (row.get("addr"), row.get("city"), row.get("state")) if x)
             detail = " · ".join(x for x in ((f"{dist:g} mi" if isinstance(dist, (int, float)) else ""), where) if x)
+        elif kind in ("wb", "7brew", "phut", "nbc", "cfa"):
+            if row.get("is_open_now") is False and kind != "nbc":     # bakeries take orders for their next window
+                continue
+            if row.get("can_pickup") is False or row.get("pickup_available") is False \
+                    or row.get("accepting_online_orders") is False or row.get("carryout_enabled") is False \
+                    or row.get("mobile_ordering_enabled") is False:
+                continue
+            sid = row.get("location_code") if kind == "nbc" else (row.get("store_id") or row.get("id"))
+            name = row.get("name") or f"Store {sid}"
+            if kind == "wb" and row.get("nick_name"):
+                name = f"{name} ({row['nick_name']})"
+            if kind == "7brew":
+                name = f"7 Brew {', '.join(str(x) for x in (row.get('city'), row.get('state')) if x)}".strip()
+            label = name
+            dist = row.get("distance")
+            where = ", ".join(str(x) for x in (row.get("addr"), row.get("city")) if x)
+            extra = (f"next pickup {row.get('next_pickup_date', '')} {row.get('next_pickup_time', '')}".strip()
+                     if kind == "nbc" else row.get("hours_summary") or "")
+            detail = " · ".join(x for x in ((f"{dist:g} mi" if isinstance(dist, (int, float)) else ""), where, extra) if x)
         else:
             sid = row.get("id")
             label = row.get("name") or f"Store {sid}"
@@ -244,6 +347,89 @@ def normalize_kfc_rewards(data: dict) -> list[dict]:
     return sorted(out, key=lambda i: (int(i["tier"]), int(i["id"])))
 
 
+def normalize_wb_menu(data: dict) -> list[dict]:
+    """Whataburger: the free sandwiches on offer at this store."""
+    out = []
+    for r in _as_list(data, "items"):
+        if isinstance(r, dict) and r.get("product_id") not in (None, ""):
+            out.append({"id": str(r["product_id"]), "name": str(r.get("name") or r["product_id"])[:100]})
+    return out
+
+
+def wb_pickup_method(data: dict) -> str:
+    """Take-out at the counter if the store offers it, else the first method it supports."""
+    keys = [str(m.get("key")) for m in _as_list(data, "pickup_methods") if isinstance(m, dict) and m.get("key")]
+    return "takeout" if "takeout" in keys or not keys else keys[0]
+
+
+def normalize_7brew_menu(data: dict) -> list[dict]:
+    """7 Brew: [{"id": category key, "name", "drinks": [{"id", "name", "variants": [{"id", "label"}]}]}].
+    Only Large sizes are offered (any size is free; Large is the best value), falling back to all sizes."""
+    cats = []
+    for c in _as_list(data, "categories"):
+        if not isinstance(c, dict):
+            continue
+        drinks = []
+        for d in c.get("drinks") or []:
+            if not isinstance(d, dict):
+                continue
+            variants = [{"id": str(v["product_id"]), "label": str(v.get("label") or v.get("name") or "")[:80]}
+                        for v in d.get("variants") or [] if isinstance(v, dict) and v.get("product_id")]
+            large = [v for v in variants if v["label"].lower().startswith("large")]
+            if variants:
+                drinks.append({"id": str(d.get("key") or d.get("name")), "name": str(d.get("name") or "Drink")[:90],
+                               "variants": (large or variants)[:25]})
+        if drinks:
+            cats.append({"id": str(c.get("key") or c.get("name")), "name": str(c.get("name") or "Drinks")[:90],
+                         "drinks": drinks})
+    return cats
+
+
+def normalize_phut_combos(data: dict) -> list[dict]:
+    return [{"id": str(r["key"]), "name": str(r.get("short_name") or r.get("title") or r["key"])[:100]}
+            for r in _as_list(data, "combos") if isinstance(r, dict) and r.get("key")]
+
+
+def normalize_nbc_menu(data: dict) -> list[dict]:
+    """Nothing Bundt Cakes: classic flavors that are free and in stock."""
+    if isinstance(data, dict) and data.get("in_stock") is False:
+        return []
+    return [{"id": str(r["product_id"]), "name": str(r.get("name") or r["product_id"])[:100]}
+            for r in _as_list(data, "flavors")
+            if isinstance(r, dict) and r.get("product_id") and r.get("is_free_eligible") is not False
+            and r.get("in_stock") is not False and not r.get("upcharge")]
+
+
+def normalize_cfa_rewards(data: dict) -> list[dict]:
+    """Chick-fil-A daily catalog -> [{"id": formatted reward, "name", "tier", "daypart"}], cheapest first.
+    An item without a credit cost, or above the top tier, is hidden rather than sold at the wrong price."""
+    out = []
+    for r in _as_list(data, "details"):
+        if not isinstance(r, dict) or not r.get("formatted"):
+            continue
+        tier = cfa_tier(r.get("credits"))
+        if tier is None:
+            continue
+        daypart = str(r.get("daypart") or "")
+        out.append({"id": str(r["formatted"])[:100], "name": str(r.get("reward") or r["formatted"])[:90],
+                    "tier": tier, "credits": r["credits"],
+                    "desc": {"breakfast": "Breakfast hours only", "lunch": "Lunch & dinner"}.get(daypart)})
+    return sorted(out, key=lambda i: (i["credits"], i["name"]))
+
+
+def normalize_food_preview(data: dict) -> dict:
+    """Food Pickup quote -> cents and the store's own wording."""
+    def cents(v):
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            return round(float(v) * 100)
+        return _price_cents(v)
+    return {"store": scrub(data.get("store_name") or "", 120), "ready": scrub(data.get("ready_time") or "", 40),
+            "subtotal_cents": cents(data.get("subtotal")), "tax_cents": cents(data.get("tax")),
+            "total_cents": cents(data.get("total")), "open": data.get("pickup_open_now") is not False}
+
+
 def normalize_slots(data: dict) -> list[dict]:
     return [{"at": str(r["at"]), "label": str(r.get("label") or r["at"])}
             for r in _as_list(data, "slots") if isinstance(r, dict) and r.get("at")]
@@ -261,6 +447,31 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
         body = {"vendor_id": str(sel["store"]), "product_id": int(sel["product_id"]), "name": sel["item_name"]}
         if sel.get("option_id"):
             body["option_id"] = sel["option_id"]
+    elif kind == "wb":
+        body = {"store_id": str(sel["store"]), "product_id": str(sel["item_id"]), "zip": sel["zip"]}
+        if sel.get("pickup_method"):
+            body["pickup_method"] = sel["pickup_method"]
+    elif kind == "7brew":
+        body = {"store_id": str(sel["store"]), "product_id": str(sel["option_id"] or sel["item_id"]),
+                "drink_name": sel["item_name"], "zip": sel["zip"]}
+        if sel.get("variant_label"):
+            body["variant_label"] = sel["variant_label"]
+    elif kind == "phut":
+        body = {"store_number": str(sel["store"]), "combo_key": str(sel["item_id"])}
+    elif kind == "nbc":
+        body = {"store_id": str(sel["store"]), "flavor_id": str(sel["item_id"]), "zip": sel["zip"]}
+    elif kind == "cfa":
+        body = {"location_number": str(sel["store"]), "reward_name": str(sel["item_id"]), "fulfillment_method": 1}
+    elif kind == "food":
+        # No dry-run flag on this endpoint, and nothing but the cart (plus name / time) is needed.
+        body = {"cart_code": str(sel["cart_code"])}
+        if sel.get("slot_at"):
+            body["pickup_time"] = sel["slot_at"]
+        if first_name and last_name:
+            body["pickup_name"] = f"{first_name} {last_name}"
+        if owner_id:
+            body["owner_id"] = str(owner_id)
+        return body
     else:
         body = {"zip": sel["zip"], "store": sel["store"], "flavor": sel["item_id"]}
         if sel.get("slot_at"):
@@ -372,6 +583,79 @@ class WoolixClient:
                                    params={"store_number": store}, retries=1)
         return normalize_kfc_rewards(data)
 
+    async def wb_menu(self, store: str) -> tuple[list[dict], str]:
+        data = await self._request("GET", f"{SERVICES['wb']['prefix']}/menu", params={"store_id": store}, retries=1)
+        return normalize_wb_menu(data), wb_pickup_method(data)
+
+    async def sevenbrew_menu(self, store: str) -> list[dict]:
+        data = await self._request("GET", f"{SERVICES['sevenbrew']['prefix']}/menu", params={"store_id": store}, retries=1)
+        return normalize_7brew_menu(data)
+
+    async def phut_combos(self) -> list[dict]:
+        return normalize_phut_combos(await self._request("GET", f"{SERVICES['phut']['prefix']}/combos", retries=1))
+
+    async def nbc_menu(self, store: str) -> list[dict]:
+        data = await self._request("GET", f"{SERVICES['nbc']['prefix']}/menu", params={"store_id": store}, retries=1)
+        return normalize_nbc_menu(data)
+
+    async def cfa_rewards(self) -> list[dict]:
+        return normalize_cfa_rewards(await self._request("GET", f"{SERVICES['cfa']['prefix']}/rewards", retries=1))
+
+    async def cfa_checkin(self, job_id: str) -> dict:
+        """Chick-fil-A "I'm here": the kitchen starts the order. Safe to repeat."""
+        return await self._request("POST", f"{SERVICES['cfa']['prefix']}/orders/{job_id}/checkin", retries=1)
+
+    async def qr_png(self, service: str, job_id: str) -> bytes | None:
+        """The pickup QR code (Chick-fil-A, 7 Brew) as PNG bytes, or None."""
+        spec = service_spec(service)
+        if not self.configured:
+            return None
+        try:
+            session = await self._get_session()
+            async with session.get(f"{self.base_url}{spec['prefix']}/orders/{job_id}/qrcode.png",
+                                   headers={"Authorization": f"Bearer {self.api_key}"}, allow_redirects=False) as resp:
+                if resp.status != 200 or resp.content_type != "image/png":
+                    return None
+                data = await resp.read()
+                return data if 0 < len(data) <= 2_000_000 else None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+
+    # ── Food Pickup (cart codes) ────────────────────────────────────────
+
+    async def storefront_link(self, service: str) -> dict:
+        """A new 1-hour storefront link (up to 10 cart codes; Woolix allows 10 links an hour per key)."""
+        spec = service_spec(service)
+        data = await self._request("POST", "/cart/api/v1/links", body={"shop": spec["brand"]}, retries=0)
+        url = data.get("url")
+        if not isinstance(url, str) or urlparse(url).scheme != "https":
+            raise WoolixError(0, "no storefront url in the response")
+        return {"url": url[:300], "expires_in": int(data.get("expires_in_seconds") or 3600),
+                "max_codes": int(data.get("max_codes") or 10)}
+
+    async def food_cart(self, service: str, code: str) -> dict:
+        """What's in a cart code. Raises 400 if it belongs to another restaurant, 404 if unknown/expired."""
+        spec = service_spec(service)
+        data = await self._request("GET", "/food/api/v1/cart-code", params={"code": code, "brand": spec["brand"]},
+                                   retries=1)
+        items = []
+        for it in _as_list(data, "items"):
+            if isinstance(it, dict):
+                qty = it.get("quantity") if isinstance(it.get("quantity"), int) else 1
+                items.append({"name": scrub(it.get("name") or "Item", 100), "quantity": qty})
+        return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40)}
+
+    async def food_preview(self, code: str, pickup_time: str = "") -> dict:
+        body = {"cart_code": code}
+        if pickup_time:
+            body["pickup_time"] = pickup_time
+        return normalize_food_preview(await self._request("POST", "/food/api/v1/preview", body=body, retries=1))
+
+    async def food_stores(self, service: str, zip_code: str) -> int:
+        spec = service_spec(service)
+        data = await self._request("GET", f"/{spec['brand']}/api/v1/stores", params={"zip": zip_code}, retries=1)
+        return len(_as_list(data, "stores"))
+
     async def menu(self, service: str, store: str) -> dict:
         """-> {"options": [{id, name}], "extras": [{id, name, price_cents}]} (extras only for Panda)."""
         spec = service_spec(service)
@@ -451,8 +735,10 @@ class WoolixClient:
 _KNOWN_RECEIPT_KEYS = {
     "pickup_number", "order_id", "order_code", "name", "customer_name", "ready_at", "ready_time", "store_number",
     "store_name", "vendor_name", "address", "items", "total", "reward_label", "email", "password",
+    "store_address", "receipt_url", "phone", "loyalty_id", "order_ref", "pos_reference",
 }
-_DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion", "olo_id"}   # internals
+_DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion", "olo_id",   # internals
+                         "qr_code", "order_uuid", "arrival_status", "time_placed", "subtotal", "discount", "tax"}
 _STATUSES = {"queued", "running", "confirmed", "dry_run", "failed"}
 
 
@@ -488,6 +774,11 @@ def sanitize_snapshot(snap: dict) -> dict:
         clean["error"] = scrub(snap["error"], 300)
     if snap.get("receipt"):
         clean["receipt"] = sanitize_receipt(snap["receipt"])
+    used = snap.get("credit_used")
+    if used is None and isinstance(snap.get("receipt"), dict):
+        used = snap["receipt"].get("credit_used")
+    if isinstance(used, int) and not isinstance(used, bool) and 0 <= used <= 1000:
+        clean["credit_used"] = used
     return clean
 
 
@@ -497,10 +788,12 @@ _RECEIPT_LABELS = [
     ("name", "Name"), ("customer_name", "Name"),
     ("ready_at", "Ready"), ("ready_time", "Ready"), ("store_number", "Store"), ("vendor_name", "Store"),
     ("store_name", "Store"), ("email", "Account email"), ("password", "Account password"),
-    ("address", "Address"), ("items", "Items"), ("total", "Total"), ("reward_label", "Reward"),
+    ("address", "Address"), ("store_address", "Address"), ("items", "Items"), ("total", "Total"),
+    ("reward_label", "Reward"), ("phone", "Account phone"), ("receipt_url", "Confirmation page"),
+    ("pos_reference", "Order number"),
 ]
 # Internal billing fields that customers don't need to see.
-_RECEIPT_HIDDEN = {"credit_remaining", "credit_used", "vendor_id", "occasion"}
+_RECEIPT_HIDDEN = {"credit_remaining", "credit_used", "vendor_id", "occasion", "loyalty_id", "order_ref"}
 
 
 def receipt_fields(receipt: dict) -> list[tuple[str, str]]:
