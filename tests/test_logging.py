@@ -65,6 +65,22 @@ class TestRedaction(unittest.TestCase):
         self.assertIn("78201", cm.output[1])
 
 
+class TestNovaLogLines(unittest.TestCase):
+    def test_nova_responses_are_sanitized_before_logging(self):
+        from utils.nova_client import _loggable
+        raw = {"id": "n1", "status": "review", "customer_email": "x@y.z",
+               "review": {"store": "Wingstop", "customer": {"first_name": "Sam", "last_name": "Lee",
+                                                            "email": "sam@example.com", "phone": "5551234567"},
+                          "total": 12.5, "nova_fee": 2.5, "items": []}}
+        text = str(_loggable(raw))
+        self.assertNotIn("sam@example.com", text)
+        self.assertNotIn("5551234567", text)
+        self.assertNotIn("x@y.z", text)
+        self.assertIn("Wingstop", text)
+        self.assertEqual(_loggable({"balance_cents": 700}), {"balance_cents": 700})
+        self.assertEqual(_loggable({"weird": {"phone": "5551234567"}}), {"keys": ["weird"]})
+
+
 class TestTimeline(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
