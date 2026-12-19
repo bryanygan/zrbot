@@ -1,0 +1,321 @@
+"""Woolix Food Pickup (cart codes) and the free items added in Dec 2026: Whataburger, 7 Brew, Pizza Hut,
+Nothing Bundt Cakes, Chick-fil-A."""
+
+import time
+import unittest
+from unittest.mock import AsyncMock
+
+
+from commands.woolix_shop import CheckInButton, Session
+from utils import shop_db as sdb
+from utils.woolix_client import (
+    SERVICES, WoolixError, build_order_body, food_cost_cents, food_credits, normalize_7brew_menu,
+    normalize_cfa_rewards, normalize_food_code, normalize_food_preview, normalize_nbc_menu, normalize_stores,
+    normalize_wb_menu, offer_key, sanitize_snapshot, wb_pickup_method,
+)
+from tests.test_woolix import FakeUser, WoolixFlowCase
+
+MOVED = ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin", "coldstone")
+
+
+class TestParsing(unittest.TestCase):
+    def test_food_codes_and_credits(self):
+        self.assertEqual(normalize_food_code(" 3F9A2C "), "3f9a2c")
+        self.assertIsNone(normalize_food_code("TG443E"))          # a Nova code (not hex) is rejected
+        self.assertIsNone(normalize_food_code("abc12"))
+        self.assertEqual(food_credits(1000), 8)
+        self.assertEqual(food_credits(150), 2)                   # minimum 2 credits
+        self.assertEqual(food_cost_cents(2000), 370)             # 16 credits x $0.23125
+        q = normalize_food_preview({"store_name": "Five Guys X", "ready_time": "8:30 PM", "subtotal": 13.99,
+                                    "tax": 1.08, "total": 15.07, "pickup_open_now": True})
+        self.assertEqual((q["subtotal_cents"], q["total_cents"], q["open"]), (1399, 1507, True))
+        self.assertEqual(normalize_food_preview({"total": "$5.38", "subtotal": "$4.99"})["total_cents"], 538)
+
+    def test_menus(self):
+        self.assertEqual(normalize_wb_menu({"items": [{"product_id": "33", "name": "Whataburger®"}]})[0]["id"], "33")
+        self.assertEqual(wb_pickup_method({"pickup_methods": [{"key": "dinein"}, {"key": "takeout"}]}), "takeout")
+        self.assertEqual(wb_pickup_method({"pickup_methods": [{"key": "drivethru"}]}), "drivethru")
+        cats = normalize_7brew_menu({"categories": [{"key": "c", "name": "Classics", "drinks": [
+            {"key": "latte", "name": "Latte", "variants": [{"product_id": "1", "label": "Small Iced"},
+                                                          {"product_id": "2", "label": "Large Iced"},
+                                                          {"product_id": "3", "label": "Large Hot"}]},
+            {"key": "kid", "name": "Kids Only", "variants": [{"product_id": "9", "label": "Kids"}]}]}]})
+        self.assertEqual([v["label"] for v in cats[0]["drinks"][0]["variants"]], ["Large Iced", "Large Hot"])
+        self.assertEqual(cats[0]["drinks"][1]["variants"][0]["id"], "9")       # no Large: falls back to what exists
+        flavors = normalize_nbc_menu({"flavors": [
+            {"product_id": "1", "name": "Red Velvet", "is_free_eligible": True, "in_stock": True, "upcharge": 0},
+            {"product_id": "2", "name": "Seasonal", "is_free_eligible": False},
+            {"product_id": "3", "name": "Gone", "in_stock": False},
+            {"product_id": "4", "name": "Fancy", "upcharge": 1.5}]})
+        self.assertEqual([f["id"] for f in flavors], ["1"])
+        self.assertEqual(normalize_nbc_menu({"in_stock": False, "flavors": [{"product_id": "1"}]}), [])
+
+    def test_cfa_tiers_hide_unpriced_and_expensive(self):
+        items = normalize_cfa_rewards({"details": [
+            {"formatted": "Sandwich:2026-12-19", "reward": "Sandwich", "credits": 4, "daypart": "lunch"},
+            {"formatted": "Strips:2026-12-18", "reward": "Strips", "credits": 3},
+            {"formatted": "Meal:2026-12-18", "reward": "Meal", "credits": 7, "daypart": "breakfast"},
+            {"formatted": "Tray:2026-12-18", "reward": "Tray", "credits": 20},
+            {"formatted": "Mystery:2026-12-18", "reward": "Mystery"}]})
+        self.assertEqual([(i["name"], i["tier"]) for i in items], [("Strips", "4"), ("Sandwich", "4"), ("Meal", "8")])
+        self.assertEqual(items[2]["desc"], "Breakfast hours only")
+        self.assertEqual(offer_key("cfa", "x", "4"), "4")
+        self.assertEqual(offer_key("cfa", "x", ""), "8")          # unknown tier: never undercharge
+
+    def test_stores_skip_closed_and_use_the_right_id(self):
+        nbc = normalize_stores("nbc", {"stores": [{"id": "6", "location_code": "0189", "name": "NBC", "is_open_now": False,
+                                                   "pickup_available": True, "next_pickup_date": "12/19/2026"}]})
+        self.assertEqual(nbc[0]["id"], "0189")                    # bakeries take orders for their next window
+        wb = normalize_stores("wb", {"stores": [{"id": 393, "name": "Whataburger #367", "nick_name": "West",
+                                                 "is_open_now": True}, {"id": 5, "is_open_now": False}]})
+        self.assertEqual([(s["id"], s["label"]) for s in wb], [("393", "Whataburger #367 (West)")])
+        ph = normalize_stores("phut", {"stores": [{"id": "1", "carryout_enabled": False}, {"id": "2", "name": "P"}]})
+        self.assertEqual([s["id"] for s in ph], ["2"])
+
+    def test_order_bodies(self):
+        sel = {"zip": "78201", "store": "393", "item_id": "33", "item_name": "Whataburger", "option_id": "",
+               "pickup_method": "takeout", "variant_label": "", "cart_code": "", "slot_at": "", "extra_id": ""}
+        self.assertEqual(build_order_body("wb", sel, submit=False)["pickup_method"], "takeout")
+        b = build_order_body("sevenbrew", {**sel, "store": "s1", "item_id": "latte", "option_id": "100031",
+                                           "variant_label": "Large Iced"}, submit=True)
+        self.assertEqual((b["product_id"], b["variant_label"], b["submit"]), ("100031", "Large Iced", True))
+        self.assertEqual(build_order_body("phut", {**sel, "item_id": "pepperoni"}, submit=True)["combo_key"], "pepperoni")
+        self.assertEqual(build_order_body("cfa", {**sel, "item_id": "Strips:2026-12-18"}, submit=True)
+                         ["reward_name"], "Strips:2026-12-18")
+        food = build_order_body("fiveguys", {**sel, "cart_code": "3f9a2c", "slot_at": "5:30 PM"}, submit=True,
+                                first_name="Sam", last_name="Lee")
+        self.assertEqual(food, {"cart_code": "3f9a2c", "pickup_time": "5:30 PM", "pickup_name": "Sam Lee"})
+
+    def test_snapshot_keeps_credit_used(self):
+        self.assertEqual(sanitize_snapshot({"status": "confirmed", "credit_used": 16})["credit_used"], 16)
+        self.assertEqual(sanitize_snapshot({"status": "confirmed", "receipt": {"credit_used": 2}})["credit_used"], 2)
+        self.assertNotIn("credit_used", sanitize_snapshot({"status": "confirmed", "credit_used": "lots"}))
+
+
+class TestSettings(unittest.TestCase):
+    def test_moved_restaurants_are_woolix_and_nova_keeps_three(self):
+        from utils.nova_client import SERVICES as NOVA
+        from utils.shop_db import DEFAULT_SETTINGS
+        self.assertEqual(set(NOVA), {"wingstop", "canes", "blackrock"})
+        for key in MOVED:
+            svc = DEFAULT_SETTINGS["services"][key]
+            self.assertEqual((svc["provider"], svc["enabled"], svc["offers"]["1"]["percent"]), ("woolix", False, 40))
+        for key in ("wb", "sevenbrew", "phut", "nbc", "cfa"):
+            self.assertFalse(DEFAULT_SETTINGS["services"][key]["enabled"])
+            self.assertEqual(DEFAULT_SETTINGS["services"][key]["provider"], "woolix")
+
+    def test_saved_provider_follows_code(self):
+        import os
+        import tempfile
+        from utils.shop_db import ShopDB
+        with tempfile.TemporaryDirectory() as d:
+            db = ShopDB(os.path.join(d, "s.db"))
+            db.update_settings(lambda st: st["services"]["fiveguys"].update(provider="nova", enabled=True))
+            self.assertEqual(db.get_settings()["services"]["fiveguys"]["provider"], "woolix")
+            self.assertTrue(db.get_settings()["services"]["fiveguys"]["enabled"])
+            db._conn.close()
+
+
+class FoodFake:
+    """Food Pickup half of the Woolix client."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.links = 0
+        self.link_error = None
+        self.quote = {"store": "Five Guys Rancho", "ready": "8:30 PM", "subtotal_cents": 1399, "tax_cents": 108,
+                      "total_cents": 1507, "open": True}
+        self.cart_error = None
+
+    async def storefront_link(self, service):
+        if self.link_error:
+            raise self.link_error
+        self.links += 1
+        return {"url": f"https://grabfoodcart.com/fg/link{self.links}", "expires_in": 3600, "max_codes": 10}
+
+    async def food_cart(self, service, code):
+        if self.cart_error:
+            raise self.cart_error
+        return {"items": [{"name": "Little Fries", "quantity": 1}, {"name": "Cheeseburger", "quantity": 1}],
+                "store_id": "2315"}
+
+    async def food_preview(self, code, pickup_time=""):
+        return dict(self.quote)
+
+
+class FoodCase(WoolixFlowCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.food = FoodFake(self.fake)
+        for name in ("storefront_link", "food_cart", "food_preview"):
+            setattr(self.fake, name, getattr(self.food, name))
+        self.fake.snap = {"status": "confirmed", "credit_used": 11,
+                          "receipt": {"order_id": "FG-1", "vendor_name": "Five Guys Rancho", "ready_time": "8:30 PM",
+                                      "receipt_url": "https://grabfoodcart.com/r/x"}}
+        self.db.update_settings(lambda st: st["services"]["fiveguys"].update(enabled=True))
+        self.sess = Session("fiveguys", user_id=42, cart_code="3f9a2c", first_name="Sam", last_name="Lee")
+
+    def interaction(self):
+        it = AsyncMock()
+        it.user = self.user
+        it.edits = []
+
+        async def edit(**kw):
+            it.edits.append(kw)
+        it.edit_original_response = edit
+        return it
+
+
+class TestFoodFlow(FoodCase):
+    async def test_review_prices_as_share_of_total_and_places_with_cart_code(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertEqual(self.sess.total_cents, 1507)
+        self.assertEqual(self.sess.fee_cents, food_cost_cents(1399))
+        price = self.shop.woolix.price_for(self.sess, self.shop.settings()["services"]["fiveguys"]["offers"]["1"])
+        self.assertEqual(price, 603)                              # 40% of $15.07, rounded up
+        self.assertIn("$6.03", str(it.edits[-1]["embed"].to_dict()))
+        self.db.adjust_balance(42, 1000, "topup")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertTrue(out.ok, out.message)
+        service, sel, submit = self.fake.placed[0]
+        self.assertEqual((service, sel["cart_code"]), ("fiveguys", "3f9a2c"))
+        self.assertEqual(out.order["total_cents"], 603)
+        self.assertEqual(out.order["cost_cents"], 255)            # 11 credits actually billed
+        self.assertEqual(self.db.get_balance(42), 1000 - 603)
+        receipt = self.shop.coupon_embeds(out.order)[0].to_dict()
+        self.assertIn("FG-1", str(receipt))
+        self.assertIn("Sam Lee", str(receipt))
+
+    async def test_over_limit_wrong_restaurant_and_expired(self):
+        it = self.interaction()
+        self.food.quote["total_cents"] = 6200
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertIn("over the $60.00 limit", str(it.edits[-1]["embed"].to_dict()))
+        self.food.cart_error = WoolixError(400, "cart code belongs to brand wingstop")
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertIn("different restaurant", str(it.edits[-1]["embed"].to_dict()))
+        self.food.cart_error = WoolixError(404, "Cart code not found or expired.")
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertIn("expired", str(it.edits[-1]["embed"].to_dict()))
+
+    async def test_place_failure_refunds_and_unclear_holds(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.place_error = WoolixError(400, "store closed")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertEqual(out.order["status"], sdb.ORDER_FAILED)
+        self.assertEqual(self.db.get_balance(42), 1000)
+        self.fake.place_error = WoolixError(0, "network error: TimeoutError")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertEqual(out.order["status"], sdb.ORDER_HELD)     # no idempotency key: never retried or refunded blind
+        self.assertEqual(self.db.get_balance(42), 1000 - 603)
+
+    async def test_storefront_link_is_shared_then_renewed(self):
+        ws = self.shop.woolix
+        urls = [await ws.storefront_url("fiveguys") for _ in range(8)]
+        self.assertEqual(len(set(urls)), 1)
+        self.assertEqual(self.food.links, 1)
+        self.assertNotEqual(await ws.storefront_url("fiveguys"), urls[0])   # 8 handed out: a fresh link
+        self.food.link_error = WoolixError(429, "rate limited")
+        self.assertTrue(await ws.storefront_url("fiveguys"))               # limited: keeps using the current one
+        ws._links["fiveguys"]["expires_at"] = time.time() + 30
+        with self.assertRaises(WoolixError):
+            await ws.storefront_url("fiveguys")
+
+    async def test_intro_shows_link_and_code_button(self):
+        it = self.interaction()
+        await self.shop.woolix.food_intro(it, self.sess)
+        view = it.edits[-1]["view"]
+        self.assertTrue(any(getattr(c, "url", None) == "https://grabfoodcart.com/fg/link1" for c in view.children))
+        self.assertTrue(any(getattr(c, "label", "") == "Enter cart code" for c in view.children))
+        self.assertIn("**40%** of", it.edits[-1]["embed"].fields[0].value)
+
+
+class TestFreeItems(WoolixFlowCase):
+    async def test_cfa_price_tier_and_checkin(self):
+        self.db.update_settings(lambda st: st["services"]["cfa"].update(enabled=True))
+        sess = Session("cfa", user_id=42, zip="92618", store="01961", store_label="Woodbury",
+                       item_id="Strips:2026-12-18", item_name="Strips", tier="4")
+        self.db.adjust_balance(42, 1000, "topup")
+        self.fake.snap = {"status": "confirmed", "credit_used": 3, "receipt": {"order_id": "CFA-1", "customer_name": "A B"}}
+        out = await self.shop.woolix.place(self.user, sess, expected_price=185)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(out.order["offer"], "4")
+        self.assertEqual(out.order["cost_cents"], 70)             # 3 credits
+        self.fake.qr_png = AsyncMock(return_value=b"\x89PNGfake")
+        self.fake.cfa_checkin = AsyncMock(return_value={"status": "ok"})
+        qr, view = await self.shop.woolix.receipt_attachments(out.order)
+        self.assertEqual(qr, b"\x89PNGfake")
+        self.assertEqual(view.children[0].item.custom_id, f"shop:cfa:here:{out.order['id']}")
+        user = FakeUser(42)
+        where = await self.shop.deliver(user, out.order)
+        self.assertEqual(where, "dm")
+        self.assertIn("file", user.sent[-1])
+        self.assertIn("view", user.sent[-1])
+        # check-in: only the customer, once a minute
+        it = AsyncMock()
+        it.user = FakeUser(99)
+        await self.shop.woolix.check_in(it, out.order["id"])
+        self.fake.cfa_checkin.assert_not_awaited()
+        it.user = FakeUser(42)
+        await self.shop.woolix.check_in(it, out.order["id"])
+        self.fake.cfa_checkin.assert_awaited_once()
+        await self.shop.woolix.check_in(it, out.order["id"])
+        self.fake.cfa_checkin.assert_awaited_once()
+
+    async def test_7brew_paging_and_variants(self):
+        self.db.update_settings(lambda st: st["services"]["sevenbrew"].update(enabled=True))
+        sess = Session("sevenbrew", user_id=42, zip="37216", store="s1", store_label="7 Brew Nashville")
+        sess.cats = [{"id": "c", "name": "Classics", "drinks": [
+            {"id": f"d{n}", "name": f"Drink {n}", "variants": [{"id": f"{n}a", "label": "Large Iced"},
+                                                               {"id": f"{n}b", "label": "Large Hot"}]}
+            for n in range(30)]}]
+        sess.category_id = "c"
+        it = AsyncMock()
+        it.edits = []
+
+        async def edit(**kw):
+            it.edits.append(kw)
+        it.edit_original_response = edit
+        await self.shop.woolix.show_products(it, sess)
+        labels = [getattr(c, "label", None) for c in it.edits[-1]["view"].children]
+        self.assertIn("Next", labels)
+        self.assertEqual(len(it.edits[-1]["view"].children[0].options), 25)
+        await self.shop.woolix._show_items(it, sess, sess.listing, "x", 1)
+        self.assertEqual(len(it.edits[-1]["view"].children[0].options), 5)
+        sess.item_id, sess.item_name = "d3", "Drink 3"
+        await self.shop.woolix.after_item(it, sess)
+        self.assertEqual(it.edits[-1]["view"].children[0].placeholder, "Choose size / style…")
+
+    def test_checkin_button_template(self):
+        m = CheckInButton.__discord_ui_compiled_template__.fullmatch("shop:cfa:here:123")
+        self.assertEqual(m["oid"], "123")
+
+    def test_all_new_services_registered(self):
+        for key in ("wb", "sevenbrew", "phut", "nbc", "cfa", *MOVED):
+            self.assertIn(key, SERVICES)
+        self.assertLessEqual(len(SERVICES), 25)                    # /woolixcheck choices limit
+
+
+class TestChannelsForFood(FoodCase):
+    def test_restaurants_get_channels_by_default_free_items_on_request(self):
+        self.db.update_settings(lambda st: st["services"]["cfa"].update(enabled=True))
+        keys = self.shop.channels.candidates(include_food=False, include_disabled=False)
+        self.assertIn("fiveguys", keys)
+        self.assertNotIn("cfa", keys)
+        self.assertNotIn("taco", keys)
+        self.assertIn("cfa", self.shop.channels.candidates(include_food=True, include_disabled=False))
+
+    async def test_food_channel_embed(self):
+        self.shop.woolix.service_ready = lambda k: True
+        e = await self.shop.channels.embed_for("fiveguys")
+        text = str(e.to_dict())
+        self.assertIn("40%", text)
+        self.assertIn("cart code", text)
+        self.assertEqual(self.shop.channels.view_for("fiveguys").children[0].item.label, "Order")
+
+
+if __name__ == "__main__":
+    unittest.main()

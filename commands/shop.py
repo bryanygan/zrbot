@@ -20,6 +20,7 @@ Flow
 from __future__ import annotations
 
 import asyncio
+import io
 import contextlib
 import logging
 import os
@@ -118,7 +119,7 @@ def pickup_text(services: list[dict]) -> str:
         offers = [off for _, off in sorted_offers(svc) if off.get("enabled")]
         if not offers:
             continue
-        if svc.get("provider") == "nova":
+        if any(off.get("percent") is not None for off in offers):   # Nova / Woolix Food Pickup: a share of the total
             from commands.nova_shop import price_text
             prices = price_text(svc)
         elif len(offers) == 1 and offers[0]["label"] == "Free order":
@@ -1251,16 +1252,33 @@ class Shop:
         embeds = self.coupon_embeds(order)
         header = self.order_header_embed(order)
         batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
+        # Woolix extras: a pickup QR code image and Chick-fil-A's "I'm here" button, on the last message.
+        qr, view = None, None
+        svc = self.settings()["services"].get(order["service"]) or {}
+        if svc.get("provider") == "woolix":
+            qr, view = await self.woolix.receipt_attachments(order)
+            if qr and embeds:
+                embeds[0].set_image(url="attachment://pickup-qr.png")
+
+        def extras(i: int) -> dict:
+            if i != len(batches) - 1:
+                return {}
+            kw = {}
+            if qr:
+                kw["file"] = discord.File(io.BytesIO(qr), filename="pickup-qr.png")
+            if view is not None:
+                kw["view"] = view
+            return kw
         try:
-            for batch in batches:
-                await user.send(embeds=batch)
+            for i, batch in enumerate(batches):
+                await user.send(embeds=batch, **extras(i))
             return "dm"
         except discord.HTTPException as exc:
             logger.info("DM delivery failed for order %s: %s", order["id"], exc)
         if fallback is not None:
             try:
-                for batch in batches:
-                    await fallback.send(embeds=batch, ephemeral=True)
+                for i, batch in enumerate(batches):
+                    await fallback.send(embeds=batch, ephemeral=True, **extras(i))
                 return "fallback"
             except discord.HTTPException as exc:
                 logger.warning("Fallback delivery failed for order %s: %s", order["id"], exc)

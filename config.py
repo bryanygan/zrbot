@@ -88,8 +88,8 @@ SHOP_ADMIN_IDS = {OWNER_ID} | {
     int(x) for x in os.getenv('SHOP_ADMIN_IDS', '').replace(' ', '').split(',') if x.isdigit()
 }
 
-# Nova Labs API (https://novalabs.solutions/docs): restaurant pickup orders from a cart code (Five Guys, Wingstop,
-# Smoothie King, Red Robin, Carl's Jr., Hardee's, Cold Stone, Raising Cane's) and Black Rock Coffee drinks.
+# Nova Labs API (https://novalabs.solutions/docs): Wingstop and Raising Cane's pickup orders from a cart code, and
+# Black Rock Coffee drinks. (Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Cold Stone go through Woolix.)
 # Customers build the cart on NOVA_CART_SITE and paste the code. The services stay hidden until NOVA_API is set.
 NOVA_API_KEY = os.getenv('NOVA_API', '')
 NOVA_API_BASE = os.getenv('NOVA_API_BASE', 'https://api.novalabs.solutions/v1')

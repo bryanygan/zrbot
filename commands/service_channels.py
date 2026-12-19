@@ -1,7 +1,7 @@
 """One channel per service, each with its own embed and buttons.
 
 ``/shopchannels setup category_id:<id>`` creates a read-only text channel under that category for every enabled
-oh-my-otp and Nova service (optionally Woolix ones and disabled ones too) and posts a service message with
+oh-my-otp, Nova and pickup-restaurant service (optionally the free Woolix items and disabled services too) and posts a service message with
 **Buy / Order**, **Top Up** and **Wallet** buttons. Running it again adds channels for newly enabled services and
 reuses the ones that already exist. The messages refresh with the main shop message (prices, stock, open/closed).
 
@@ -93,6 +93,14 @@ class ServiceChannels:
             e.add_field(name="\U0001f4b2 Price", value=price_text(svc)[:1024], inline=False)
             e.add_field(name="How it works", value=self.shop.nova.how_to_text(key), inline=False)
             e.add_field(name="\U0001f6d2 Cart site", value=f"[Build your cart here]({_nova_cart_site()})", inline=False)
+        elif provider == "woolix" and any(o.get("percent") is not None for o in svc["offers"].values()):
+            from commands.nova_shop import price_text   # Woolix Food Pickup: a cart code, priced as a share
+            e.description = desc
+            e.add_field(name="\U0001f4b2 Price", value=price_text(svc), inline=False)
+            e.add_field(name="How it works", value="**1.** Press **Order** to get the order page link\n"
+                                                   "**2.** Pick your store and items there, then copy the cart code\n"
+                                                   "**3.** Paste it, check the price and confirm. Your order number "
+                                                   "arrives in your DMs", inline=False)
         elif provider == "woolix":
             e.description = desc
             prices = sorted(o["price_cents"] for o in svc["offers"].values() if o.get("enabled"))
@@ -122,10 +130,16 @@ class ServiceChannels:
     # ── setup / refresh / remove ──────────────────────────────────────
 
     def candidates(self, *, include_food: bool, include_disabled: bool) -> list[str]:
+        """oh-my-otp, Nova and the pickup restaurants (cart-code services) by default; the free Woolix items too
+        with ``include_food``."""
         s = self.shop.settings()
-        wanted = {"otp", "nova"} | ({"woolix"} if include_food else set())
-        return [k for k, v in s["services"].items()
-                if provider_of(v) in wanted and (include_disabled or v.get("enabled"))]
+
+        def wanted(v: dict) -> bool:
+            p = provider_of(v)
+            if p in ("otp", "nova"):
+                return True
+            return p == "woolix" and (include_food or any(o.get("percent") is not None for o in v["offers"].values()))
+        return [k for k, v in s["services"].items() if wanted(v) and (include_disabled or v.get("enabled"))]
 
     async def setup(self, category: discord.CategoryChannel, keys: list[str]) -> list[str]:
         """Create (or reuse) a channel per service and post its message. Returns a line per service."""
@@ -308,7 +322,7 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
 
     @group.command(name="setup", description="Create a channel (with its own buy buttons) for each service")
     @app_commands.describe(category_id="ID of the category to put the channels under",
-                           include_food="Also give the Woolix free-food services channels (default: no)",
+                           include_food="Also give the free Woolix items (Taco Bell, KFC, Chick-fil-A…) channels",
                            include_disabled="Also make channels for services that are turned off (default: no)")
     async def setup_cmd(interaction: discord.Interaction, category_id: str, include_food: bool = False,
                         include_disabled: bool = False):
