@@ -28,6 +28,8 @@ from typing import Awaitable, Callable
 
 import aiohttp
 
+from utils.logsafe import log_http
+
 logger = logging.getLogger("zrbot.woolix")
 
 DEFAULT_BASE_URL = "https://woolix.net"
@@ -534,23 +536,29 @@ class WoolixClient:
         url = f"{self.base_url}{path}"
         attempt = 0
         while True:
+            started = time.monotonic()
             try:
                 session = await self._get_session()
                 # Never follow redirects: a 307/308 would resend the request body (the card) to wherever it points.
                 async with session.request(method, url, params=params, json=body, headers=headers,
                                            allow_redirects=False) as resp:
                     if 300 <= resp.status < 400:
+                        log_http(logger, "woolix", method, path, resp.status, started, params=params, attempt=attempt)
                         raise WoolixError(resp.status, "unexpected redirect from the Woolix API")
                     try:
                         payload = await resp.json(content_type=None)
                     except Exception:
                         payload = {"error": (await resp.text())[:300]}
+                    log_http(logger, "woolix", method, path, resp.status, started, params=params,
+                             body=body, payload=payload, attempt=attempt)
                     if resp.status >= 400:
                         err = payload if isinstance(payload, dict) else {}
                         raise WoolixError(resp.status, str(err.get("error") or err.get("message") or payload)[:300],
                                           err.get("code"), err)
                     return payload if isinstance(payload, dict) else {"data": payload}
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                log_http(logger, "woolix", method, path, f"NETWORK {exc.__class__.__name__}", started, params=params,
+                         body=body, attempt=attempt)
                 if attempt >= retries:
                     raise WoolixError(0, f"network error: {exc.__class__.__name__}") from exc
                 attempt += 1

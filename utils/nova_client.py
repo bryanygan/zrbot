@@ -21,6 +21,8 @@ import aiohttp
 
 from utils.woolix_client import scrub
 
+from utils.logsafe import log_http
+
 logger = logging.getLogger("zrbot.nova")
 
 DEFAULT_BASE_URL = "https://api.novalabs.solutions/v1"
@@ -186,6 +188,7 @@ class NovaClient:
         timeout = aiohttp.ClientTimeout(total=min(int(wait), MAX_WAIT) + 25)
         attempt = 0
         while True:
+            started = time.monotonic()
             try:
                 session = await self._get_session()
                 async with session.request(method, self.base_url + path, json=body, params=params or None,
@@ -194,6 +197,8 @@ class NovaClient:
                         payload = await resp.json(content_type=None)
                     except Exception:
                         payload = None
+                    log_http(logger, "nova", method, path, resp.status, started, params=params or None, body=body,
+                             payload=payload, attempt=attempt)
                     if resp.status == 429 and attempt < retries:
                         attempt += 1
                         await asyncio.sleep(min(float(resp.headers.get("Retry-After") or 2), 10))
@@ -205,6 +210,8 @@ class NovaClient:
                                         err.get("message") or f"Nova Labs returned HTTP {resp.status}.")
                     return payload
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                log_http(logger, "nova", method, path, f"NETWORK {exc.__class__.__name__}", started,
+                         params=params or None, body=body, attempt=attempt)
                 if attempt >= retries:
                     raise NovaError(0, "network", f"network error: {exc.__class__.__name__}") from exc
                 attempt += 1

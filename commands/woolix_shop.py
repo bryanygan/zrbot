@@ -132,6 +132,18 @@ class Session:
         """The price tier this order falls under (Burger King's soft serve is cheaper than its burgers)."""
         return offer_key(self.service_key, self.item_id, self.tier)
 
+    def summary(self) -> dict:
+        """The session for a log line / timeline entry."""
+        d = {"service": self.service_key, "zip": self.zip, "store": self.store, "store_label": self.store_label,
+             "item_id": self.item_id, "item": self.item_name, "option_id": self.option_id,
+             "variant": self.variant_label, "tier": self.tier, "extra": self.extra_name, "slot": self.slot_label,
+             "pickup_name": self.pickup_name, "offer": self.offer}
+        if self.is_food:
+            d.update(cart_code=self.cart_code, quoted_code=self.quoted_code, items=self.items,
+                     subtotal_cents=self.subtotal_cents, total_cents=self.total_cents, fee_cents=self.fee_cents,
+                     ready=self.ready)
+        return {k: v for k, v in d.items() if v not in ("", None, [])}
+
     @property
     def is_food(self) -> bool:
         return SERVICES[self.service_key]["kind"] == "food"
@@ -201,6 +213,7 @@ class WoolixShop:
                 await self.shop.alert_owner(f"woolix-missing:{service_key}",
                                             f"⚠️ **Shop:** a customer tried {spec['name']} but {what}.")
             return await interaction.response.send_message(why, ephemeral=True)
+        self.shop.trace("flow_start", user_id=interaction.user.id, source="woolix", service=service_key)
         if spec["kind"] == "food":
             await interaction.response.defer(ephemeral=True, thinking=True)
             return await self.food_intro(interaction, Session(service_key, user_id=interaction.user.id))
@@ -231,7 +244,11 @@ class WoolixShop:
         svc, off = self._service(sess.service_key)
         try:
             url = await self.storefront_url(sess.service_key)
+            self.shop.trace("storefront_link", user_id=sess.user_id, source="woolix", service=sess.service_key,
+                            url=url, link_state=self._links.get(sess.service_key))
         except WoolixError as exc:
+            self.shop.trace("storefront_link_failed", user_id=sess.user_id, source="woolix", level=logging.WARNING,
+                            service=sess.service_key, status=exc.status, message=exc.message)
             logger.warning("Woolix storefront link failed (%s): %s", sess.service_key, exc)
             await self._api_problem(exc)
             if exc.is_rate_limited:
@@ -270,6 +287,8 @@ class WoolixShop:
             cart = await self.client.food_cart(sess.service_key, code)
             quote = await self.client.food_preview(code, slot)
         except WoolixError as exc:
+            self.shop.trace("food_quote_failed", user_id=sess.user_id, source="woolix", level=logging.WARNING,
+                            service=sess.service_key, cart_code=code, status=exc.status, message=exc.message)
             logger.info("Woolix food quote failed (%s): %s", sess.service_key, exc)
             await self._api_problem(exc)
             if exc.status == 404:
@@ -300,6 +319,8 @@ class WoolixShop:
         sess.ready = quote["ready"]
         sess.item_name = ", ".join(f"{i['quantity']}× {i['name']}" for i in sess.items)[:300] or "Your cart"
         sess.quoted_code = code
+        self.shop.trace("food_quoted", user_id=sess.user_id, source="woolix", cart=cart, quote=quote,
+                        price_cents=self.price_for(sess, off), **sess.summary())
         await self.show_confirm(interaction, sess)
 
     async def requote_food(self, sess: Session) -> str | None:
@@ -315,6 +336,8 @@ class WoolixShop:
                     else "Couldn't re-check that cart right now. Please try again in a minute.")
         if quote["total_cents"] is None or quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
             return f"That cart is now over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit."
+        self.shop.trace("food_requote", user_id=sess.user_id, source="woolix", cart_code=sess.cart_code, quote=quote,
+                        quoted_total_cents=sess.total_cents, quoted_subtotal_cents=sess.subtotal_cents)
         if quote["total_cents"] != sess.total_cents or quote["subtotal_cents"] != sess.subtotal_cents:
             sess.quoted_code = ""
             return (f"That cart's total changed from {fmt(sess.total_cents)} to {fmt(quote['total_cents'])}. "
@@ -354,6 +377,8 @@ class WoolixShop:
         try:
             stores = await self.client.stores(sess.service_key, sess.zip)
         except WoolixError as exc:
+            self.shop.trace("stores_failed", user_id=sess.user_id, source="woolix", level=logging.WARNING,
+                            service=sess.service_key, zip=sess.zip, status=exc.status, message=exc.message)
             logger.warning("Woolix stores failed (%s): %s", sess.service_key, exc)
             if exc.status == 400:
                 text = f"**{sess.zip}** isn't a ZIP code we can search, or no store there is open for pickup."
@@ -362,6 +387,8 @@ class WoolixShop:
             return await self._edit(interaction, *self._error_screen(
                 "Couldn't look up stores right now. Please try again in a minute.", sess, retry_zip=True))
         sess.stores = stores
+        self.shop.trace("stores_listed", user_id=sess.user_id, source="woolix", service=sess.service_key, zip=sess.zip,
+                        count=len(stores), stores=[f"{st['id']} {st['label']}" for st in stores[:10]])
         if not stores:
             return await self._edit(interaction, *self._error_screen(
                 f"No open stores found near **{sess.zip}** right now.", sess, retry_zip=True))
@@ -588,6 +615,7 @@ class WoolixShop:
         return e, view
 
     async def show_confirm(self, interaction: discord.Interaction, sess: Session, note: str | None = None) -> None:
+        self.shop.trace("confirm_shown", user_id=sess.user_id, source="woolix", note=note, **sess.summary())
         embed, view = self.confirm_screen(interaction.user.id, sess, note)
         await self._edit(interaction, embed, view)
 
@@ -617,6 +645,13 @@ class WoolixShop:
         await self._show_outcome(interaction, sess, outcome)
 
     async def place(self, user, sess: Session, expected_price: int | None = None, *, on_step=None) -> "WoolixOutcome":
+        self.shop.trace("purchase_requested", user_id=user.id, source="woolix", expected_price_cents=expected_price,
+                        wallet_cents=self.shop.db.get_balance(user.id), **sess.summary())
+        out = await self._place(user, sess, expected_price, on_step=on_step)
+        self.shop.trace_outcome(out, user.id, "woolix")
+        return out
+
+    async def _place(self, user, sess: Session, expected_price: int | None = None, *, on_step=None) -> "WoolixOutcome":
         shop_mod = _shop_mod()
         Outcome = WoolixOutcome
         offer = sess.offer
@@ -677,10 +712,17 @@ class WoolixShop:
             if card is not None and left <= LOW_POOL:
                 await self.shop.alert_owner("woolix-pool-low", f"⚠️ **Shop:** only **{left}** card(s) left in the pool. "
                                             "Upload more with `/cardpool add`.", cooldown=6 * 3600)
+        self.shop.trace("supplier_submit", order_id=order["id"], user_id=user.id, source="woolix",
+                        service=sess.service_key, selection=sess.selection(), pickup_name=sess.pickup_name,
+                        card=(f"pool card #{card['id']} ending {str(card.get('number', ''))[-4:]}" if card and card.get("id")
+                              else ("fallback card" if SERVICES[sess.service_key].get("card") else None)))
         try:
             job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
                                                    first_name=sess.first_name, last_name=sess.last_name, card=card)
         except WoolixError as exc:
+            self.shop.trace("supplier_rejected", order_id=order["id"], user_id=user.id, source="woolix",
+                            level=logging.WARNING, status=exc.status, code=exc.code, message=exc.message,
+                            ambiguous=exc.is_ambiguous, payload=getattr(exc, "payload", None))
             if card is not None:
                 # Rejected before it could touch the card: reuse it. Anything else (a 400 about the card, a
                 # network error, a 5xx) is unclear, so the card is parked for the owner to inspect.
@@ -695,6 +737,7 @@ class WoolixShop:
         if card is not None:
             self.cards.mark(card["id"], cp.USED)
         self.shop.db.set_order_tracking(order["id"], [job_id])
+        self.shop.trace("supplier_accepted", order_id=order["id"], source="woolix", job_id=job_id)
         meta = {"store": sess.store_label, "item": sess.item_name + (f" ({sess.variant_label})" if sess.variant_label else ""),
                 "slot": sess.slot_label or sess.ready, "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id,
                 "pickup_name": sess.pickup_name}
@@ -702,10 +745,21 @@ class WoolixShop:
             meta.update(cart_code=sess.cart_code, fee_cents=sess.fee_cents, items=sess.items)
         self._remember_meta(order["id"], meta)   # so a restart mid-poll can still build the receipt
         release()                                # recoverable from here on: a deploy no longer has to wait
+        steps = []
+
+        async def step(text):
+            steps.append(text)
+            self.shop.trace("supplier_progress", order_id=order["id"], source="woolix", level=logging.DEBUG, step=text)
+            if on_step:
+                await on_step(text)
         try:
-            snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=on_step)
+            snap = await self.client.wait_for_order(sess.service_key, job_id, timeout=LIVE_WAIT_SECONDS, on_step=step)
         except WoolixError as exc:   # 404 for a job id we were just given is unexplained: staff decide
+            self.shop.trace("supplier_poll_error", order_id=order["id"], source="woolix", level=logging.WARNING,
+                            status=exc.status, message=exc.message, steps=steps)
             return await self._fail_order(order, user, svc, exc, hold=True)
+        self.shop.trace("supplier_result", order_id=order["id"], source="woolix", status=snap.get("status"),
+                        steps=steps, snapshot=snap)
         if snap.get("status") not in FINAL_STATUSES:
             self.shop.spawn(self.resume_order(order["id"], sess.service_key))
             await self.shop.log(f"⏳ Woolix order #{order['id']}: <@{user.id}> {svc['name']} still running, will resume in the background")
@@ -730,6 +784,9 @@ class WoolixShop:
         (network error, 5xx, missing job id, unknown job) may still have been placed and billed by Woolix, so it
         is held with the customer's wallet still charged: staff check Woolix, then ``/refund`` or hand-deliver.
         """
+        self.shop.trace("order_failed" if not (hold or exc.is_ambiguous) else "order_unclear", order_id=order["id"],
+                        user_id=user.id, source="woolix", level=logging.WARNING, status=exc.status, code=exc.code,
+                        message=exc.message, will_hold=bool(hold or exc.is_ambiguous))
         if hold or exc.is_ambiguous:
             await self._hold(order, f"unclear outcome: {exc.status} {exc.message}", user=user)
             return WoolixOutcome(
@@ -783,6 +840,8 @@ class WoolixShop:
         s = self.shop.settings()
         svc, off = self.shop.offer_info(s, order["service"], order["offer"])
         user_id = order["user_id"]
+        self.shop.trace("settling", order_id=order_id, user_id=user_id, source="woolix", status=snap.get("status"),
+                        credit_used=snap.get("credit_used"), error=snap.get("error"), meta=meta)
         if snap.get("status") == "confirmed":   # a real order that comes back as dry_run was NOT placed
             item = {"receipt": snap.get("receipt") or {}, **meta}
             # The real cost: what Woolix says it billed, else the Food Pickup estimate, else the offer's cost.
@@ -801,7 +860,9 @@ class WoolixShop:
                                       track_ids=order["track_ids"], cost_cents=cost, refund_cents=0, error=None)
             order = self.shop.db.get_order(order_id)
             await self.shop.log(f"\U0001f32e Woolix order #{order_id}: <@{user_id}> {svc['name'] if svc else order['service']} "
-                                f"for {fmt(order['total_cents'])} (confirmed)")
+                                f"for {fmt(order['total_cents'])} (confirmed) · cost {fmt(cost)} · profit "
+                                f"{fmt(order['total_cents'] - cost)} · {meta.get('store') or '?'} · "
+                                f"{(meta.get('item') or '')[:80]} · job `{(order['track_ids'] or ['?'])[0]}`")
             self.shop.spawn(self.shop.refresh_dashboard_soon())
             return WoolixOutcome(True, "✅ Order placed", f"Your **{svc['name'] if svc else order['service']}** order is in.",
                                  order=order, balance_cents=self.shop.db.get_balance(user_id))
@@ -904,8 +965,11 @@ class WoolixShop:
                                                            ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            await self.client.cfa_checkin(order["track_ids"][0])
+            resp = await self.client.cfa_checkin(order["track_ids"][0])
+            self.shop.trace("cfa_checkin", order_id=order_id, user_id=interaction.user.id, source="woolix", response=resp)
         except WoolixError as exc:
+            self.shop.trace("cfa_checkin_failed", order_id=order_id, user_id=interaction.user.id, source="woolix",
+                            level=logging.WARNING, status=exc.status, message=exc.message)
             logger.warning("Chick-fil-A check-in for order %s failed: %s", order_id, exc)
             return await interaction.followup.send("Couldn't check in right now. Give your name or show the QR code at "
                                                    "the counter instead.", ephemeral=True)

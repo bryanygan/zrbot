@@ -180,6 +180,20 @@ Give each service its own channel with its own message and buttons:
 - The main shop message lists services that have their own channel as links instead of full sections; **Shop** still offers everything.
 - `/shopchannels refresh` re-posts or updates every message now; `/shopchannels remove [service]` deletes the channels (asks first).
 
+### Logs and troubleshooting
+
+Every order and payment keeps a **timeline** in the database (kept for a year): what the customer picked, the price shown, the supplier request and answer, IDs, charges, refunds, holds and whether the DM got through. Payment emails record why they matched (or didn't). Admin commands send it as a text file you can read or paste:
+
+- `/shoplog order order_id:12`: the order, its supplier IDs, receipt, cost/profit and every step
+- `/shoplog payment code:ZR-AB12CD`: a top up or payment request, including the email match
+- `/shoplog user user:@someone`: their wallet, ledger, recent orders/payments and latest steps
+- `/shoplog search text:E-1A2B3C`: lines in the log file (customers who hit an error are shown a reference like `E-1A2B3C`)
+- `/shoplog file lines:500`: the end of the log file
+
+The log file is written to `$DATA_PATH/logs/zrbot.log` (10 × 5 MB, survives redeploys) as well as Railway's console. Every supplier API call is logged with its status and timing; order-related calls include the request and response. Set `LOG_LEVEL=DEBUG` to also log menu/store responses and order progress steps.
+
+Secrets are redacted before anything is written: the values of every secret environment variable, card numbers (`[CARD]`), Bearer tokens, Stripe keys, card/CVV/password/email fields. Coupon codes aren't written to log lines (only counts); they're on the order itself.
+
 ### Payment Methods
 
 - Displays available payment options with interactive buttons
@@ -343,6 +357,7 @@ zrbot/
 │   ├── test_services_and_shutdown.py  # Chevron, KFC, graceful shutdown and the SIGTERM runner
 │   ├── test_nova.py          # Nova orders (charge, refund, hold, reconcile) and service channels
 │   ├── test_woolix_food.py   # Woolix Food Pickup (cart codes) and the Dec 2026 free items
+│   ├── test_logging.py       # redaction, order/payment timelines, /shoplog
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums
