@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Optional
@@ -170,12 +169,15 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
     except Exception as exc:
         logger.exception("Balance check crashed")
         e.add_field(name="oh-my-otp balance", value=f"⚠️ {type(exc).__name__}: {str(exc)[:100]}", inline=True)
-    if not shop.gmail.configured:
+    if not shop.email_configured:
         gmail = "❌ not configured"
-    elif shop.gmail_error:
-        gmail = f"⚠️ {shop.gmail_error[:100]}"
     else:
-        gmail = "✅ OK"
+        lines = []
+        for w in shop.inboxes:
+            err = shop.gmail_errors.get(w.address)
+            label = "Zelle inbox" if w is shop.zelle_gmail else "Inbox"
+            lines.append(f"{label}: " + (f"⚠️ {err[:80]}" if err else "✅ OK"))
+        gmail = lines[0].split(": ", 1)[1] if len(lines) == 1 else "\n".join(lines)
     if shop.last_check_at:
         gmail += f"\nlast check <t:{int(shop.last_check_at)}:R>"
     e.add_field(name="Gmail", value=gmail, inline=True)
@@ -285,16 +287,13 @@ class AdminHomeView(AdminView):
 
     @discord.ui.button(label="Test Gmail", emoji="\U0001f4e7", style=discord.ButtonStyle.secondary, row=3)
     async def test_gmail(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self.shop.gmail.configured:
+        if not self.shop.email_configured:
             return await interaction.response.send_message("Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD first.", ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            await asyncio.to_thread(self.shop.gmail.check_login)
-            self.shop.gmail_error = None
-            await interaction.followup.send("✅ Gmail login works.", ephemeral=True)
-        except Exception as exc:
-            self.shop.gmail_error = str(exc)
-            await interaction.followup.send(f"❌ Gmail login failed: `{exc}`", ephemeral=True)
+        results = await self.shop.check_inbox_logins()
+        lines = [f"✅ `{addr}` login works." if err is None else f"❌ `{addr}` login failed: `{err[:300]}`"
+                 for addr, err in results.items()]
+        await interaction.followup.send("\n".join(lines), ephemeral=True)
 
     @discord.ui.button(label="Check payments now", emoji="\U0001f50d", style=discord.ButtonStyle.secondary, row=3)
     async def check_now(self, interaction: discord.Interaction, button: discord.ui.Button):

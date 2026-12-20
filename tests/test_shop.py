@@ -464,23 +464,79 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.shop.deliver(self.user, out.order), "dm")
         self.assertEqual(len(self.user.sent[0]["embeds"]), 4)  # header + 3 coupons
 
+    def _inbox(self, address):
+        w = MagicMock()
+        w.configured = True
+        w.address = address
+        w.fetch_new.return_value = []
+        return w
+
     async def test_gmail_connection_limit_alerts_only_if_it_persists(self):
         import imaplib
         from commands import shop as shop_mod
         self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
-        self.shop.gmail = MagicMock()
-        self.shop.gmail.configured = True
+        self.shop.gmail = self._inbox("owner@gmail.com")
         self.shop.gmail.fetch_new.side_effect = imaplib.IMAP4.error("[ALERT] Too many simultaneous connections. (Failure)")
         await self.shop._check_emails()
         self.shop.alert_owner.assert_not_called()          # brief: likely a deploy's old connection
-        self.shop.gmail_failing_since -= shop_mod.GMAIL_LIMIT_ALERT_AFTER_SECONDS + 1
+        self.shop.gmail_failing_since_by["owner@gmail.com"] -= shop_mod.GMAIL_LIMIT_ALERT_AFTER_SECONDS + 1
         await self.shop._check_emails()
         self.shop.alert_owner.assert_called_once()         # still failing: tell the owner
         self.shop.gmail.fetch_new.side_effect = None
-        self.shop.gmail.fetch_new.return_value = []
         await self.shop._check_emails()
-        self.assertIsNone(self.shop.gmail_failing_since)
+        self.assertEqual(self.shop.gmail_failing_since_by, {})
         self.assertIsNone(self.shop.gmail_error)
+
+    async def test_zelle_inbox_is_polled_and_its_emails_credit(self):
+        p = self.db.create_payment(42, "zelle", 2117, 2117, time.time() + 600)
+        raw = make_email(from_addr="alerts@notify.wellsfargo.com", subject="You received money with Zelle",
+                         body=f"SAM PAYER sent you $21.17\nMemo: {p['code']}", auth=gmail_auth("notify.wellsfargo.com"),
+                         to="zelle@gmail.com")
+        self.shop.gmail = self._inbox("owner@gmail.com")
+        self.shop.zelle_gmail = self._inbox("zelle@gmail.com")
+        self.shop.zelle_gmail.fetch_new.return_value = [parse_email(raw)]
+        self.shop.recipients.add("zelle@gmail.com")
+        await self.shop._check_emails()
+        self.shop.gmail.fetch_new.assert_called_once()
+        self.shop.zelle_gmail.fetch_new.assert_called_once()
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        self.assertEqual(self.db.get_balance(42), 2117)
+
+    async def test_one_inbox_failing_does_not_block_the_other(self):
+        import imaplib
+        p = self.db.create_payment(42, "venmo", 1000, 1000, time.time() + 600)
+        self.shop.gmail = self._inbox("owner@gmail.com")
+        self.shop.gmail.fetch_new.return_value = [self._email(p["code"], "$10.00")]
+        self.shop.zelle_gmail = self._inbox("zelle@gmail.com")
+        self.shop.zelle_gmail.fetch_new.side_effect = imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
+        await self.shop._check_emails()
+        self.assertEqual(self.db.get_payment(p["id"])["status"], sdb.COMPLETED)
+        self.shop.alert_owner.assert_called_once()
+        self.assertIn("zelle@gmail.com", self.shop.alert_owner.call_args.args[1])
+        self.assertIn("zelle@gmail.com", self.shop.gmail_error)
+        self.assertNotIn("owner@gmail.com", self.shop.gmail_errors)
+
+    def test_zelle_inbox_same_account_is_not_polled_twice(self):
+        self.shop.gmail = self._inbox("owner@gmail.com")
+        self.shop.zelle_gmail = self._inbox("OWNER@gmail.com")
+        self.assertEqual(self.shop.inboxes, [self.shop.gmail])
+        self.shop.zelle_gmail.configured = False
+        self.shop.zelle_gmail.address = "zelle@gmail.com"
+        self.assertEqual(self.shop.inboxes, [self.shop.gmail])
+
+    async def test_zelle_inbox_defaults_to_zelle_handle(self):
+        from unittest.mock import patch
+        from commands import shop as shop_mod
+        with patch.object(shop_mod, "ZELLE_GMAIL_APP_PASSWORD", "pw"), patch.object(shop_mod, "ZELLE_GMAIL_ADDRESS", ""):
+            s = shop_mod.Shop(MagicMock(), db=self.db)
+        handle = self.db.get_settings()["payment_methods"]["zelle"]["handle"].lower()
+        self.assertEqual(s.zelle_gmail.address, handle)
+        self.assertTrue(s.zelle_gmail.configured)
+        self.assertIn(handle, s.recipients)       # its emails can auto-credit
+        with patch.object(shop_mod, "ZELLE_GMAIL_APP_PASSWORD", ""):
+            s2 = shop_mod.Shop(MagicMock(), db=self.db)
+        self.assertFalse(s2.zelle_gmail.configured)
+        self.assertNotIn(handle, s2.recipients)
 
     async def test_insufficient_funds_reports_shortfall(self):
         self.db.adjust_balance(42, 100, "topup")

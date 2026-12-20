@@ -38,7 +38,7 @@ from discord.ext import commands, tasks
 
 from config import (
     GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
-    OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
+    OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, ZELLE_GMAIL_ADDRESS, ZELLE_GMAIL_APP_PASSWORD, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
 from utils.logsafe import safe_json
@@ -273,16 +273,20 @@ class Shop:
         self.channels = ServiceChannels(self)
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
+        zelle_addr = (ZELLE_GMAIL_ADDRESS or self._zelle_handle_email()).strip().lower()
+        self.zelle_gmail = GmailWatcher(zelle_addr, ZELLE_GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         # Addresses a payment email must be (DKIM-provably) sent to before it can auto-credit.
         self._traced_unmatched: set[str] = set()   # each unmatched payment email is traced once, not every poll
         self.recipients: set[str] = {a for a in {GMAIL_ADDRESS.strip().lower()} | PAYMENT_RECIPIENTS if a}
+        if self.zelle_gmail.configured:
+            self.recipients.add(zelle_addr)
+        self.gmail_errors: dict[str, str] = {}           # inbox address -> last error
+        self.gmail_failing_since_by: dict[str, float] = {}
         self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.check_lock = asyncio.Lock()
         self._stock: dict[str, tuple[float, dict[str, int]]] = {}
         self.recent_unmatched: list[PaymentEmail] = []
         self._alert_times: dict[str, float] = {}
-        self.gmail_error: str | None = None
-        self.gmail_failing_since: float | None = None
         self.stock_error: str | None = None
         self.last_check_at: float | None = None
         self._dashboard_fingerprint: str | None = None
@@ -360,12 +364,69 @@ class Shop:
                 await client.close()
             except Exception:
                 logger.debug("Closing %r failed", client, exc_info=True)
-        try:
-            await asyncio.wait_for(asyncio.to_thread(self.gmail.close), timeout=5)
-        except Exception:
-            logger.debug("Gmail logout failed", exc_info=True)
+        for w in (self.gmail, self.zelle_gmail):
+            try:
+                await asyncio.wait_for(asyncio.to_thread(w.close), timeout=5)
+            except Exception:
+                logger.debug("Gmail logout failed", exc_info=True)
         logger.info("Shutdown: shop stopped%s", "" if clean else " (some work was cut off)")
         return clean
+
+    # ── Gmail inboxes ───────────────────────────────────────────────────
+
+    def _zelle_handle_email(self) -> str:
+        try:
+            handle = (self.db.get_settings().get("payment_methods", {}).get("zelle", {}) or {}).get("handle") or ""
+        except Exception:
+            return ""
+        return handle if "@" in handle else ""
+
+    @property
+    def inboxes(self) -> list[GmailWatcher]:
+        """Every configured inbox, the main one first (a Zelle inbox that's the same account is skipped)."""
+        out = [self.gmail] if self.gmail.configured else []
+        z = self.zelle_gmail
+        if z.configured and all(z.address.lower() != w.address.lower() for w in out):
+            out.append(z)
+        return out
+
+    @property
+    def email_configured(self) -> bool:
+        return bool(self.inboxes)
+
+    @property
+    def gmail_error(self) -> str | None:
+        """All current inbox errors in one line (None when every inbox is fine)."""
+        if not self.gmail_errors:
+            return None
+        if len(self.inboxes) <= 1:
+            return next(iter(self.gmail_errors.values()))
+        return "; ".join(f"{addr}: {err}" for addr, err in self.gmail_errors.items())
+
+    def _gmail_ok(self, w: GmailWatcher) -> None:
+        since = self.gmail_failing_since_by.pop(w.address, None)
+        self.gmail_errors.pop(w.address, None)
+        if since is not None:
+            logger.info("Gmail %s reachable again after %.0fs", w.address, time.time() - since)
+
+    def _gmail_failed(self, w: GmailWatcher, exc: BaseException) -> float:
+        """Record a failure; returns how long this inbox has been failing."""
+        now = time.time()
+        self.gmail_errors[w.address] = str(exc)
+        return now - self.gmail_failing_since_by.setdefault(w.address, now)
+
+    async def check_inbox_logins(self) -> dict[str, str | None]:
+        """Log in to each inbox; address -> None if OK, else the error."""
+        results: dict[str, str | None] = {}
+        for w in self.inboxes:
+            try:
+                await asyncio.to_thread(w.check_login)
+                self._gmail_ok(w)
+                results[w.address] = None
+            except Exception as exc:
+                self._gmail_failed(w, exc)
+                results[w.address] = str(exc)
+        return results
 
     # ── settings helpers ────────────────────────────────────────────────
 
@@ -722,20 +783,20 @@ class Shop:
             await self.resume_cvs_orders()
         except Exception:
             logger.exception("Resuming interrupted orders failed")
-        if self.gmail.configured:
-            try:
-                await asyncio.to_thread(self.gmail.check_login)
-                logger.info("Gmail login OK (%s)", GMAIL_ADDRESS)
-            except Exception as exc:
-                self.gmail_error = str(exc)
-                self.gmail_failing_since = self.gmail_failing_since or time.time()
-                if is_connection_limit(exc):
+        if ZELLE_GMAIL_APP_PASSWORD and not self.zelle_gmail.configured:
+            logger.warning("ZELLE_GMAIL_APP_PASSWORD is set but there's no Zelle inbox address "
+                           "(set ZELLE_GMAIL_ADDRESS or an email Zelle handle in /shopadmin)")
+        if self.email_configured:
+            for addr, err in (await self.check_inbox_logins()).items():
+                if err is None:
+                    logger.info("Gmail login OK (%s)", addr)
+                elif is_connection_limit(err):
                     # Usually the previous container's connection hasn't timed out yet; the checker keeps
                     # retrying and alerts only if it doesn't clear.
-                    logger.warning("Gmail busy at startup (%s); will keep retrying", exc)
+                    logger.warning("Gmail %s busy at startup (%s); will keep retrying", addr, err)
                 else:
-                    await self.alert_owner("gmail-login", f"⚠️ **Shop:** Gmail login failed (`{exc}`). "
-                                           "Payments will go to manual review until this is fixed.")
+                    await self.alert_owner(f"gmail-login:{addr}", f"⚠️ **Shop:** Gmail login failed for `{addr}` "
+                                           f"(`{err}`). Payments to it will go to manual review until this is fixed.")
         else:
             logger.warning("Gmail not configured: Cash App/Venmo/Zelle/PayPal payments need manual review")
 
@@ -802,7 +863,7 @@ class Shop:
                         await self.dm(p["user_id"], embed=self.payment_embed(self.db.get_payment(p["id"])))
 
     async def _check_emails(self) -> None:
-        if not self.gmail.configured:
+        if not self.email_configured:
             return
         now = time.time()
         candidates = [
@@ -819,23 +880,21 @@ class Shop:
                    for p in candidates):
             return
         since = datetime.fromtimestamp(min(p["created_at"] for p in candidates), tz=timezone.utc)
-        try:
-            emails = await asyncio.to_thread(self.gmail.fetch_new, since)
-            if self.gmail_failing_since is not None:
-                logger.info("Gmail reachable again after %.0fs", time.time() - self.gmail_failing_since)
-            self.gmail_error = None
-            self.gmail_failing_since = None
-        except Exception as exc:
-            self.gmail_error = str(exc)
-            self.gmail_failing_since = self.gmail_failing_since or now
-            logger.warning("Gmail fetch failed: %s", exc)
-            if is_connection_limit(exc) and now - self.gmail_failing_since < GMAIL_LIMIT_ALERT_AFTER_SECONDS:
-                return
-            hint = (" Too many apps are logged in to this Gmail over IMAP: sign out of other mail apps/bots "
-                    "using it, or wait for old connections to time out." if is_connection_limit(exc) else "")
-            await self.alert_owner("gmail-fetch", f"⚠️ **Shop:** can't read Gmail (`{exc}`). "
-                                   f"Payments will go to manual review until this is fixed.{hint}", cooldown=6 * 3600)
-            return
+        emails: list[PaymentEmail] = []
+        for w in self.inboxes:   # one failing inbox doesn't stop the others being read
+            try:
+                emails += await asyncio.to_thread(w.fetch_new, since)
+                self._gmail_ok(w)
+            except Exception as exc:
+                failing_for = self._gmail_failed(w, exc)
+                logger.warning("Gmail fetch failed for %s: %s", w.address, exc)
+                if is_connection_limit(exc) and failing_for < GMAIL_LIMIT_ALERT_AFTER_SECONDS:
+                    continue
+                hint = (" Too many apps are logged in to this Gmail over IMAP: sign out of other mail apps/bots "
+                        "using it, or wait for old connections to time out." if is_connection_limit(exc) else "")
+                await self.alert_owner(f"gmail-fetch:{w.address}", f"⚠️ **Shop:** can't read Gmail `{w.address}` "
+                                       f"(`{exc}`). Payments to it will go to manual review until this is fixed.{hint}",
+                                       cooldown=6 * 3600)
 
         self.recent_unmatched = [e for e in self.recent_unmatched
                                  if e.received_at and now - e.received_at.timestamp() < UNMATCHED_KEEP_SECONDS]
@@ -955,7 +1014,7 @@ class Shop:
             elif p["status"] == sdb.CHECKING and now > (p["claimed_at"] or p["created_at"]) + verify_seconds:
                 reason = (f"No matching payment email found within {s['verify_timeout_minutes']} minutes of "
                           "the customer pressing **I've paid**.")
-                if not self.gmail.configured:
+                if not self.email_configured:
                     reason = "Gmail is not configured, so this payment can't be verified automatically."
                 elif self.gmail_error:
                     reason += f" (Gmail error: `{self.gmail_error[:200]}`)"
@@ -1086,7 +1145,7 @@ class Shop:
             if maybe:
                 lines = [f"• {e.summary()}\n> {e.snippet(140)}" for e in maybe[-5:]]
                 embed.add_field(name="Possible matches (same amount, no/incorrect code)", value="\n".join(lines)[:1024], inline=False)
-            elif self.gmail.configured:
+            elif self.email_configured:
                 embed.add_field(name="Emails", value="No payment email with this amount was found.", inline=False)
         if previous in (sdb.EXPIRED, sdb.CANCELLED, sdb.DENIED):
             embed.set_footer(text=f"Request was {previous} before this review.")
