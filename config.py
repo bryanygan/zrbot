@@ -52,6 +52,10 @@ GMAIL_FOLDER = os.getenv('GMAIL_FOLDER', '[Gmail]/All Mail')
 # Payment emails only auto-credit when addressed (in the provider-signed To:
 # header) to GMAIL_ADDRESS or one of these extra addresses (comma-separated).
 PAYMENT_RECIPIENTS = {a.strip().lower() for a in os.getenv('PAYMENT_RECIPIENTS', '').split(',') if a.strip()}
+# Optional second inbox for Zelle, when Zelle notifications go to a different Gmail account.
+# ZELLE_GMAIL_ADDRESS defaults to the shop's Zelle handle (set in /shopadmin) when that's an email.
+ZELLE_GMAIL_ADDRESS = os.getenv('ZELLE_GMAIL_ADDRESS', '')
+ZELLE_GMAIL_APP_PASSWORD = os.getenv('ZELLE_GMAIL_APP_PASSWORD', '')
 
 # Stripe secret key (sk_live_... or a restricted rk_live_... key). Card
 # top-ups are hidden when this is empty.
