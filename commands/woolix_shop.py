@@ -11,6 +11,10 @@ Food Pickup (Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Cold Sto
     Order -> storefront link (Woolix's cart site) -> paste the cart code + pickup name
     -> free price quote -> confirm (price = a share of the total) -> same charge / place / receipt path
 
+    Delivery (every Food Pickup chain but Cold Stone): on the confirm screen, "Deliver it instead" asks for the
+    address and phone, re-quotes with them (the store's delivery fee and the tip join the total, so the price
+    follows) and sends them with the order. The cart itself is always built in Pickup mode on the storefront.
+
 Safety rules
 ------------
 * The wallet is charged *before* the order is placed and refunded on any failure.
@@ -45,8 +49,10 @@ from utils.card_pool import CardPool, CardPoolError
 from utils.shop_utils import fmt
 from utils.woolix_client import (
     FINAL_STATUSES, FOOD_MAX_TOTAL_CENTS, SERVICES, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError,
-    credits_cost_cents, food_cost_cents, normalize_food_code, offer_key, receipt_fields,
+    FOOD_TIP_CHOICES_CENTS, credits_cost_cents, food_cost_cents, normalize_food_code, normalize_phone, offer_key,
+    receipt_fields,
 )
+from utils.address_parser import STATE_ABBREVS, STATE_MAP
 
 if TYPE_CHECKING:
     from commands.shop import Shop
@@ -112,6 +118,11 @@ class Session:
     subtotal_cents: int = 0
     total_cents: int = 0
     fee_cents: int = 0              # Food Pickup: what Woolix will bill (credits x rate)
+    # Food Pickup delivery: {street, building, city, state, zip, phone, tip_cents}; empty = pickup. Set only once
+    # a delivery quote succeeded, like the cart code.
+    delivery: dict = field(default_factory=dict)
+    delivery_fee_cents: int = 0     # the store's delivery + service fees in the quote (part of total_cents)
+    tip_cents: int = 0              # the driver tip in the quote (part of total_cents)
     ready: str = ""
     stores: list = field(default_factory=list)
     extras: list = field(default_factory=list)
@@ -125,7 +136,7 @@ class Session:
         return {"zip": self.zip, "store": self.store, "item_id": self.item_id, "item_name": self.item_name,
                 "product_id": self.item_id, "option_id": self.option_id, "slot_at": self.slot_at,
                 "extra_id": self.extra_id, "variant_label": self.variant_label, "pickup_method": self.pickup_method,
-                "cart_code": self.cart_code}
+                "cart_code": self.cart_code, "delivery": dict(self.delivery)}
 
     @property
     def offer(self) -> str:
@@ -142,6 +153,9 @@ class Session:
             d.update(cart_code=self.cart_code, quoted_code=self.quoted_code, items=self.items,
                      subtotal_cents=self.subtotal_cents, total_cents=self.total_cents, fee_cents=self.fee_cents,
                      ready=self.ready)
+            if self.is_delivery:     # the address for support; never the phone number
+                d.update(deliver_to=self.delivery_address, delivery_fee_cents=self.delivery_fee_cents,
+                         tip_cents=self.tip_cents)
         return {k: v for k, v in d.items() if v not in ("", None, [])}
 
     @property
@@ -151,6 +165,25 @@ class Session:
     @property
     def pickup_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+    @property
+    def can_deliver(self) -> bool:
+        return bool(SERVICES[self.service_key].get("delivery"))
+
+    @property
+    def is_delivery(self) -> bool:
+        return bool(self.delivery.get("street"))
+
+    @property
+    def delivery_address(self) -> str:
+        return format_delivery(self.delivery)
+
+
+def format_delivery(d: dict) -> str:
+    if not d or not d.get("street"):
+        return ""
+    street = d["street"] + (f", {d['building']}" if d.get("building") else "")
+    return f"{street}, {d.get('city', '')}, {d.get('state', '')} {d.get('zip', '')}".strip()
 
 
 class WoolixShop:
@@ -259,10 +292,13 @@ class WoolixShop:
                 "We can't open the order page right now. Please try again in a few minutes." + NOT_CHARGED, None))
         from commands.nova_shop import price_text
         e = self._header(sess)
-        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, pick your store and items, then press "
-                         "**Get Cart Code** and copy it\n"
-                         "**2.** Press **Enter cart code** below and paste it with the name for pickup\n"
+        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, choose **Pickup**, pick your store "
+                         "and items, then press **Get Cart Code** and copy it\n"
+                         "**2.** Press **Enter cart code** below and paste it with the name for the order\n"
                          "**3.** Check the price and confirm. Your order number arrives in your DMs")
+        if sess.can_deliver:
+            e.description += ("\n\n\U0001f697 **Want it delivered?** Still build the cart as Pickup, then press "
+                              "**Deliver it instead** on the price screen to add your address.")
         e.add_field(name="Price", value=price_text(svc), inline=True)
         e.add_field(name="Limit", value=f"{fmt(FOOD_MAX_TOTAL_CENTS)} order total (incl. tax)", inline=True)
         e.set_footer(text="The order page link works for about an hour. Nothing is charged until you confirm.")
@@ -273,22 +309,36 @@ class WoolixShop:
         await self._edit(interaction, e, view)
 
     async def food_review(self, interaction: discord.Interaction, sess: Session, *, code: str | None = None,
-                          first: str = "", last: str = "", slot: str | None = None) -> None:
-        """Price a cart code (free) and show the confirm screen. The session takes the new code, name and time
-        only after the quote succeeds; until then any earlier quote is voided."""
+                          first: str = "", last: str = "", slot: str | None = None,
+                          delivery: dict | None = None) -> None:
+        """Price a cart code (free) and show the confirm screen. The session takes the new code, name, time and
+        delivery address only after the quote succeeds; until then any earlier quote is voided.
+
+        ``delivery``: None keeps the session's choice, {} means pickup, a dict means deliver there."""
         code = code if code is not None else sess.cart_code
         slot = slot if slot is not None else sess.slot_at
+        delivery = dict(sess.delivery) if delivery is None else dict(delivery)
+        if not sess.can_deliver:
+            delivery = {}
+        pending = {"code": code, "first": first, "last": last, "slot": slot}
         sess.quoted_code = ""          # whatever happens below, the old quote no longer stands
         ok, why = self._available(sess.service_key)
         if not ok:
             return await self._edit(interaction, *self._error_screen(why, None))
         svc, off = self._service(sess.service_key)
+        wants_delivery = bool(delivery.get("street"))
         try:
             cart = await self.client.food_cart(sess.service_key, code)
-            quote = await self.client.food_preview(code, slot)
+            if cart.get("fulfillment") == "delivery" and not wants_delivery and sess.can_deliver:
+                # Built in the storefront's Delivery mode: we still need the address and phone from the customer.
+                return await self._edit(interaction, *self._delivery_error_screen(
+                    "That cart was built for **delivery**. Press **Enter delivery address** to add your address "
+                    "and phone number, or build it again as Pickup." + NOT_CHARGED, sess, pending, offer_pickup=False))
+            quote = await self.client.food_preview(code, slot, delivery=delivery or None)
         except WoolixError as exc:
             self.shop.trace("food_quote_failed", user_id=sess.user_id, source="woolix", level=logging.WARNING,
-                            service=sess.service_key, cart_code=code, status=exc.status, message=exc.message)
+                            service=sess.service_key, cart_code=code, status=exc.status, message=exc.message,
+                            delivery=wants_delivery)
             logger.info("Woolix food quote failed (%s): %s", sess.service_key, exc)
             await self._api_problem(exc)
             if exc.status == 404:
@@ -299,17 +349,34 @@ class WoolixShop:
                 text = exc.message or "The store couldn't price that cart."
             else:
                 text = "Couldn't price that cart right now. Please try again in a minute."
+            if wants_delivery and exc.status == 400:
+                return await self._edit(interaction, *self._delivery_error_screen(text + NOT_CHARGED, sess, pending))
             return await self._edit(interaction, *self._error_screen(text + NOT_CHARGED, None))
         if quote["total_cents"] is None or quote["subtotal_cents"] is None:
             return await self._edit(interaction, *self._error_screen("Couldn't price that cart." + NOT_CHARGED, None))
+        if wants_delivery and not quote.get("delivery"):
+            return await self._edit(interaction, *self._delivery_error_screen(
+                "The store didn't accept delivery for this cart. Try another address or pick it up instead."
+                + NOT_CHARGED, sess, pending))
+        if wants_delivery and quote.get("minimum_cents") and quote["subtotal_cents"] < quote["minimum_cents"]:
+            return await self._edit(interaction, *self._delivery_error_screen(
+                f"This store delivers orders of **{fmt(quote['minimum_cents'])}** or more (before tax); your cart is "
+                f"{fmt(quote['subtotal_cents'])}. Add something and copy the new code, or pick it up instead."
+                + NOT_CHARGED, sess, pending))
         if quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
+            extra = " (including the delivery fee and tip)" if wants_delivery else ""
             return await self._edit(interaction, *self._error_screen(
-                f"That cart comes to **{fmt(quote['total_cents'])}**, over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit. "
+                f"That cart comes to **{fmt(quote['total_cents'])}**{extra}, over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit. "
                 "Remove something and copy the new code." + NOT_CHARGED, None))
-        if not quote["open"] and not sess.slot_at:
+        if not quote["open"] and not slot:
+            what = "delivery" if wants_delivery else "pickup"
             return await self._edit(interaction, *self._error_screen(
-                "That store isn't taking pickup orders right now. Try a pickup time later today." + NOT_CHARGED, None))
+                f"That store isn't taking {what} orders right now. Try a time later today." + NOT_CHARGED, None))
         sess.cart_code, sess.slot_at, sess.slot_label = code, slot, slot
+        sess.delivery = delivery
+        sess.delivery_fee_cents = (quote.get("delivery_fee_cents") or 0) + (quote.get("service_fee_cents") or 0) \
+            if wants_delivery else 0
+        sess.tip_cents = (quote.get("tip_cents") or 0) if wants_delivery else 0
         if first:
             sess.first_name, sess.last_name = first, last
         sess.items = cart["items"]
@@ -329,13 +396,20 @@ class WoolixShop:
         if not sess.cart_code or sess.cart_code != sess.quoted_code or sess.total_cents is None:
             return "Please enter your cart code again so we can price it."
         try:
-            quote = await self.client.food_preview(sess.cart_code, sess.slot_at)
+            quote = await self.client.food_preview(sess.cart_code, sess.slot_at, delivery=sess.delivery or None)
         except WoolixError as exc:
             logger.info("Woolix food re-quote failed (%s): %s", sess.service_key, exc)
+            if sess.is_delivery and exc.status == 400:
+                sess.quoted_code = ""
+                return (exc.message or "The store can't deliver this order right now.") + \
+                    " Enter the code again to re-check, or pick it up instead."
             return ("That cart code has expired. Build the cart again and enter the new code." if exc.status == 404
                     else "Couldn't re-check that cart right now. Please try again in a minute.")
         if quote["total_cents"] is None or quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
             return f"That cart is now over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit."
+        if sess.is_delivery and not quote.get("delivery"):
+            sess.quoted_code = ""
+            return "The store is no longer accepting delivery for this cart. Enter the code again to re-check."
         self.shop.trace("food_requote", user_id=sess.user_id, source="woolix", cart_code=sess.cart_code, quote=quote,
                         quoted_total_cents=sess.total_cents, quoted_subtotal_cents=sess.subtotal_cents)
         if quote["total_cents"] != sess.total_cents or quote["subtotal_cents"] != sess.subtotal_cents:
@@ -370,6 +444,17 @@ class WoolixShop:
         view = _shop_mod().ShopView()
         if retry_zip and sess is not None:
             view.add_item(ChangeZipButton(sess))
+        view.add_item(_shop_mod().NavButton("Shop", "shop", emoji="\U0001f6d2"))
+        return e, view
+
+    def _delivery_error_screen(self, text: str, sess: Session, pending: dict, *,
+                               offer_pickup: bool = True) -> tuple[discord.Embed, discord.ui.View]:
+        """A delivery quote failed: try another address, or fall back to pickup with the same cart."""
+        e = discord.Embed(title="\U0001f697 Couldn't set up delivery", description=text, color=_shop_mod().COLOR_ERR)
+        view = _shop_mod().ShopView()
+        view.add_item(DeliveryButton(sess, pending, label="Enter delivery address"))
+        if offer_pickup:
+            view.add_item(PickupInsteadButton(sess, pending))
         view.add_item(_shop_mod().NavButton("Shop", "shop", emoji="\U0001f6d2"))
         return e, view
 
@@ -591,13 +676,23 @@ class WoolixShop:
         if sess.extra_name:
             e.add_field(name="Side", value=sess.extra_name, inline=True)
         e.add_field(name="Store", value=sess.store_label or "—", inline=False)
+        if sess.is_food and sess.is_delivery:
+            phone = sess.delivery.get("phone", "")
+            e.add_field(name="\U0001f697 Deliver to", value=f"{sess.delivery_address}\n\U0001f4de ···{phone[-4:]}"[:1024],
+                        inline=False)
+            e.add_field(name="Delivery fee", value=fmt(sess.delivery_fee_cents), inline=True)
+            e.add_field(name="Driver tip", value=fmt(sess.tip_cents), inline=True)
+        elif sess.is_food and sess.can_deliver:
+            e.add_field(name="Fulfillment", value="\U0001f3ea Pickup (or press **Deliver it instead**)", inline=False)
         if sess.slot_label:
-            e.add_field(name="Pickup time", value=sess.slot_label, inline=True)
+            label = "Delivery time" if sess.is_delivery else "Pickup time"
+            e.add_field(name=label, value=sess.slot_label, inline=True)
         elif sess.ready:
             e.add_field(name="Ready", value=sess.ready, inline=True)
         e.add_field(name="Name on order", value=sess.pickup_name or "Random", inline=True)
         if sess.is_food:
-            e.add_field(name="Menu price", value=f"~~{fmt(sess.total_cents)}~~", inline=True)
+            e.add_field(name="Menu price" + (" (with fees & tip)" if sess.is_delivery else ""),
+                        value=f"~~{fmt(sess.total_cents)}~~", inline=True)
         e.add_field(name="Price", value=f"**{fmt(price)}**", inline=True)
         e.add_field(name="Wallet", value=fmt(balance), inline=True)
         view = shop_mod.ShopView()
@@ -611,6 +706,12 @@ class WoolixShop:
             e.set_footer(text="After topping up, open the shop again to place this order.")
         if not sess.is_food:     # Food Pickup already asked for the name with the cart code
             view.add_item(PickupNameButton(sess))
+        elif sess.can_deliver and sess.is_delivery:
+            view.add_item(DeliveryButton(sess, label="Change address"))
+            view.add_item(PickupInsteadButton(sess))
+            view.add_item(TipPicker(sess))
+        elif sess.can_deliver:
+            view.add_item(DeliveryButton(sess))
         view.add_item(BackToStoresButton(sess))
         return e, view
 
@@ -743,6 +844,8 @@ class WoolixShop:
                 "pickup_name": sess.pickup_name}
         if sess.is_food:
             meta.update(cart_code=sess.cart_code, fee_cents=sess.fee_cents, items=sess.items)
+            if sess.is_delivery:
+                meta.update(deliver_to=sess.delivery_address)
         self._remember_meta(order["id"], meta)   # so a restart mid-poll can still build the receipt
         release()                                # recoverable from here on: a deploy no longer has to wait
         steps = []
@@ -862,6 +965,7 @@ class WoolixShop:
             await self.shop.log(f"\U0001f32e Woolix order #{order_id}: <@{user_id}> {svc['name'] if svc else order['service']} "
                                 f"for {fmt(order['total_cents'])} (confirmed) · cost {fmt(cost)} · profit "
                                 f"{fmt(order['total_cents'] - cost)} · {meta.get('store') or '?'} · "
+                                f"{'🚗 delivery · ' if meta.get('deliver_to') else ''}"
                                 f"{(meta.get('item') or '')[:80]} · job `{(order['track_ids'] or ['?'])[0]}`")
             self.shop.spawn(self.shop.refresh_dashboard_soon())
             return WoolixOutcome(True, "✅ Order placed", f"Your **{svc['name'] if svc else order['service']}** order is in.",
@@ -921,12 +1025,15 @@ class WoolixShop:
                 fields.append(("Store", item["store"]))
             if item.get("item") and "Items" not in have:
                 fields.append(("Item", item["item"] + (f" + {item['extra']}" if item.get("extra") else "")))
+            if item.get("deliver_to") and "Deliver to" not in have:
+                fields.append(("Deliver to", item["deliver_to"]))
             if item.get("slot") and "Ready" not in have:
-                fields.append(("Pickup time", item["slot"]))
+                fields.append(("Delivery time" if item.get("deliver_to") else "Pickup time", item["slot"]))
             if item.get("pickup_name") and "Name" not in have:
                 fields.append(("Name", item["pickup_name"]))
             for label, value in fields[:20]:
-                e.add_field(name=label[:256], value=value[:1024], inline=label not in ("Address", "Items", "Store"))
+                e.add_field(name=label[:256], value=value[:1024],
+                            inline=label not in ("Address", "Items", "Store", "Deliver to"))
             if not fields:
                 e.description = "Your order was placed. Check your email or the app for details."
             if order["service"] == "cfa":
@@ -980,11 +1087,13 @@ class WoolixShop:
         s = self.shop.settings()
         svc, _ = self.shop.offer_info(s, order["service"], order["offer"])
         name = svc["name"] if svc else order["service"]
-        return discord.Embed(
-            title=f"\U0001f389 Your {name} order #{order['id']}",
-            description="Your order has been placed. Bring the pickup number or name below when you collect it, "
-                        "and save this message.",
-            color=_shop_mod().COLOR_OK)
+        delivered = any(isinstance(i, dict) and i.get("deliver_to") for i in order.get("items") or [])
+        text = ("Your order has been placed and will be **delivered** to the address below. Keep your phone nearby "
+                "for the driver, and save this message." if delivered else
+                "Your order has been placed. Bring the pickup number or name below when you collect it, "
+                "and save this message.")
+        return discord.Embed(title=f"\U0001f389 Your {name} order #{order['id']}", description=text,
+                             color=_shop_mod().COLOR_OK)
 
     # ═══════════════════════════════════════════════════════════════════
     # Recovery
@@ -1329,9 +1438,9 @@ class FoodCodeModal(discord.ui.Modal):
         self.sess = sess
         self.code = discord.ui.TextInput(label="Cart code", placeholder="6 characters, e.g. 3f9a2c", min_length=6,
                                          max_length=12, default=sess.cart_code or None)
-        self.name = discord.ui.TextInput(label="Name for pickup (first and last)", placeholder="e.g. Sam Lee",
+        self.name = discord.ui.TextInput(label="Name for the order (first and last)", placeholder="e.g. Sam Lee",
                                          min_length=3, max_length=50, default=sess.pickup_name or None)
-        self.when = discord.ui.TextInput(label="Pickup time (blank = as soon as possible)", required=False,
+        self.when = discord.ui.TextInput(label="Time (blank = as soon as possible)", required=False,
                                          placeholder="e.g. 5:30 PM", max_length=30, default=sess.slot_at or None)
         self.add_item(self.code)
         self.add_item(self.name)
@@ -1345,7 +1454,7 @@ class FoodCodeModal(discord.ui.Modal):
                 ephemeral=True)
         parts = re.sub(r"[^\w .'-]", "", self.name.value).split()
         if len(parts) < 2:
-            return await interaction.response.send_message("Enter a first and last name for pickup.", ephemeral=True)
+            return await interaction.response.send_message("Enter a first and last name for the order.", ephemeral=True)
         when = self.when.value.strip()
         if when and not re.fullmatch(r"[\w :/-]{1,30}", when):
             return await interaction.response.send_message("Enter a pickup time like `5:30 PM`, or leave it blank.",
@@ -1399,6 +1508,110 @@ class ExtraPicker(discord.ui.Select):
         self.sess.extra_id, self.sess.extra_name = extra["id"], extra["name"]
         await interaction.response.defer()
         await _run(interaction, _flow().after_item(interaction, self.sess))
+
+
+STATE_ZIP_RE = re.compile(r"^([A-Za-z][A-Za-z .]*?)\s*,?\s*(\d{5})(?:-\d{4})?$")
+
+
+def parse_state_zip(raw: str) -> tuple[str, str] | None:
+    """'CA 94043', 'ca, 94043' or 'California 94043' -> ('CA', '94043')."""
+    m = STATE_ZIP_RE.match((raw or "").strip())
+    if not m:
+        return None
+    state = m.group(1).strip().rstrip(".").lower()
+    abbr = state.upper() if state.upper() in STATE_ABBREVS else STATE_MAP.get(state)
+    return (abbr, m.group(2)) if abbr else None
+
+
+def _clean(text: str, limit: int) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^\w .,#'/-]", "", text or "")).strip()[:limit]
+
+
+class DeliveryModal(discord.ui.Modal):
+    """Address and phone for a Food Pickup delivery. ``pending`` carries a cart code that hasn't been priced yet."""
+
+    def __init__(self, sess: Session, pending: dict | None = None):
+        super().__init__(title="Delivery address")
+        self.sess, self.pending = sess, pending or {}
+        d = sess.delivery
+        self.street = discord.ui.TextInput(label="Street address", placeholder="e.g. 123 Main St", min_length=5,
+                                           max_length=100, default=d.get("street") or None)
+        self.building = discord.ui.TextInput(label="Apt / suite / floor (optional)", required=False, max_length=40,
+                                             placeholder="e.g. Apt 4B", default=d.get("building") or None)
+        self.city = discord.ui.TextInput(label="City", min_length=2, max_length=50, default=d.get("city") or None)
+        self.state_zip = discord.ui.TextInput(label="State and ZIP", placeholder="e.g. CA 94043", min_length=7,
+                                              max_length=30,
+                                              default=(f"{d['state']} {d['zip']}" if d.get("state") else None))
+        self.phone = discord.ui.TextInput(label="Phone for the driver (US, 10 digits)", placeholder="e.g. 4155550123",
+                                          min_length=10, max_length=16, default=d.get("phone") or None)
+        for item in (self.street, self.building, self.city, self.state_zip, self.phone):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        street, city = _clean(self.street.value, 100), _clean(self.city.value, 50)
+        if not re.search(r"\d", street) or not re.search(r"[A-Za-z]", street):
+            return await interaction.response.send_message("Enter the street address with its number, like "
+                                                           "`123 Main St`.", ephemeral=True)
+        if not re.search(r"[A-Za-z]", city):
+            return await interaction.response.send_message("Enter the city.", ephemeral=True)
+        sz = parse_state_zip(self.state_zip.value)
+        if not sz:
+            return await interaction.response.send_message("Enter the state and ZIP like `CA 94043`.", ephemeral=True)
+        phone = normalize_phone(self.phone.value)
+        if not phone:
+            return await interaction.response.send_message("Enter a 10-digit US phone number, like `4155550123`. "
+                                                           "The driver uses it if they can't find you.", ephemeral=True)
+        delivery = {"street": street, "building": _clean(self.building.value, 40), "city": city,
+                    "state": sz[0], "zip": sz[1], "phone": phone,
+                    "tip_cents": int(self.sess.delivery.get("tip_cents") or 0)}
+        await _shop_mod().defer_flow(interaction)
+        await interaction.edit_original_response(
+            embed=discord.Embed(title="⏳ Pricing delivery…", color=_shop_mod().COLOR_INFO), view=None)
+        p = self.pending
+        await _run(interaction, _flow().food_review(interaction, self.sess, code=p.get("code"), first=p.get("first", ""),
+                                                    last=p.get("last", ""), slot=p.get("slot"), delivery=delivery))
+
+
+class DeliveryButton(discord.ui.Button):
+    def __init__(self, sess: Session, pending: dict | None = None, *, label: str = "Deliver it instead"):
+        super().__init__(label=label, emoji="\U0001f697", style=discord.ButtonStyle.primary)
+        self.sess, self.pending = sess, pending
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(DeliveryModal(self.sess, self.pending))
+
+
+class PickupInsteadButton(discord.ui.Button):
+    def __init__(self, sess: Session, pending: dict | None = None):
+        super().__init__(label="Pick it up instead", emoji="\U0001f3ea", style=discord.ButtonStyle.secondary)
+        self.sess, self.pending = sess, pending or {}
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        await interaction.edit_original_response(
+            embed=discord.Embed(title="⏳ Pricing your cart…", color=_shop_mod().COLOR_INFO), view=None)
+        p = self.pending
+        await _run(interaction, _flow().food_review(interaction, self.sess, code=p.get("code"), first=p.get("first", ""),
+                                                    last=p.get("last", ""), slot=p.get("slot"), delivery={}))
+
+
+class TipPicker(discord.ui.Select):
+    def __init__(self, sess: Session):
+        current = sess.tip_cents
+        options = [discord.SelectOption(label="No tip" if c == 0 else f"{fmt(c)} driver tip", value=str(c),
+                                        default=(c == current)) for c in FOOD_TIP_CHOICES_CENTS]
+        super().__init__(placeholder="Driver tip…", options=options)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        tip = int(self.values[0])
+        if tip not in FOOD_TIP_CHOICES_CENTS or not self.sess.is_delivery:
+            return await interaction.response.send_message("Please choose one of the listed tips.", ephemeral=True)
+        await interaction.response.defer()
+        await interaction.edit_original_response(
+            embed=discord.Embed(title="⏳ Updating the price…", color=_shop_mod().COLOR_INFO), view=None)
+        await _run(interaction, _flow().food_review(interaction, self.sess,
+                                                    delivery={**self.sess.delivery, "tip_cents": tip}))
 
 
 class SlotPicker(discord.ui.Select):

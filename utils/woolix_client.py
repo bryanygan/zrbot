@@ -100,17 +100,19 @@ SERVICES: dict[str, dict] = {
 
 # Food Pickup (cart code). The customer pays a share of the store's total (incl. tax) with a minimum; Woolix bills
 # max(2, round(subtotal x 0.80)) credits (about 18.5% of the subtotal at $0.23125 a credit). Max $60 total.
+# "delivery": the chain can also be delivered (Woolix: send delivery_address + phone with a pickup cart code; the
+# quote then includes the store's delivery fee and the tip). Cold Stone is pickup-only.
 FOOD_BRANDS: dict[str, dict] = {
     "fiveguys": {"brand": "fg", "name": "Five Guys", "emoji": "\U0001f354",
-                 "description": "Burgers, fries and shakes for pickup."},
+                 "description": "Burgers, fries and shakes for pickup or delivery.", "delivery": True},
     "carlsjr": {"brand": "cj", "name": "Carl's Jr.", "emoji": "\u2b50",
-                "description": "Burgers, combos and sides for pickup."},
+                "description": "Burgers, combos and sides for pickup or delivery.", "delivery": True},
     "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
-                "description": "Burgers, chicken and breakfast for pickup."},
+                "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True},
     "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
-                     "description": "Smoothies and bowls for pickup."},
+                     "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
-                 "description": "Burgers and sides for pickup."},
+                 "description": "Burgers and sides for pickup or delivery.", "delivery": True},
     "coldstone": {"brand": "cs", "name": "Cold Stone", "emoji": "\U0001f366",
                   "description": "Ice cream creations, shakes and cakes for pickup."},
 }
@@ -118,7 +120,7 @@ FOOD_PERCENT = 40
 FOOD_MAX_TOTAL_CENTS = 6000
 for _key, _b in FOOD_BRANDS.items():
     SERVICES[_key] = {"prefix": "/food/api/v1", "kind": "food", "brand": _b["brand"], "name": _b["name"],
-                      "emoji": _b["emoji"], "description": _b["description"],
+                      "emoji": _b["emoji"], "description": _b["description"], "delivery": bool(_b.get("delivery")),
                       "offers": {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": FOOD_PERCENT}}}
 
 CART_CODE_RE = re.compile(r"^[0-9a-f]{6}$")
@@ -137,6 +139,38 @@ def food_credits(subtotal_cents: int) -> int:
 
 def food_cost_cents(subtotal_cents: int) -> int:
     return -(-food_credits(subtotal_cents) * CREDIT_COST_MILLICENTS // 1000)
+
+
+FOOD_TIP_CHOICES_CENTS = (0, 200, 300, 500)   # driver tips offered on delivery orders
+PHONE_RE = re.compile(r"^[2-9]\d{2}[2-9]\d{6}$")
+
+
+def normalize_phone(raw: str) -> str | None:
+    """A 10-digit US phone number (punctuation and a leading +1/1 ignored), or None."""
+    digits = re.sub(r"\D", "", raw or "")
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits if PHONE_RE.match(digits) else None
+
+
+def food_delivery_fields(delivery: dict | None) -> dict:
+    """The delivery part of a Food Pickup preview/order body. Empty for pickup.
+
+    ``delivery``: {"street", "building", "city", "state", "zip", "phone", "tip_cents"}. Sending
+    ``delivery_address`` turns a pickup cart code into a delivery order; Woolix needs the phone to submit it.
+    """
+    if not delivery or not delivery.get("street"):
+        return {}
+    addr = {k: str(delivery[k]) for k in ("street", "city", "state", "zip")}
+    if delivery.get("building"):
+        addr["building"] = str(delivery["building"])
+    if delivery.get("instructions"):
+        addr["instructions"] = str(delivery["instructions"])
+    out = {"delivery_address": addr, "phone": str(delivery["phone"])}
+    tip = int(delivery.get("tip_cents") or 0)
+    if tip > 0:
+        out["delivery_tip"] = round(tip / 100, 2)
+    return out
 
 
 def credits_cost_cents(credits: int) -> int:
@@ -429,7 +463,12 @@ def normalize_food_preview(data: dict) -> dict:
         return _price_cents(v)
     return {"store": scrub(data.get("store_name") or "", 120), "ready": scrub(data.get("ready_time") or "", 40),
             "subtotal_cents": cents(data.get("subtotal")), "tax_cents": cents(data.get("tax")),
-            "total_cents": cents(data.get("total")), "open": data.get("pickup_open_now") is not False}
+            "total_cents": cents(data.get("total")), "open": data.get("pickup_open_now") is not False,
+            "delivery": str(data.get("delivery_mode") or "").lower() == "dispatch",
+            "delivery_fee_cents": cents(data.get("delivery_fee")) or 0,
+            "service_fee_cents": cents(data.get("service_fees")) or 0,
+            "tip_cents": cents(data.get("tip")) or 0,
+            "minimum_cents": cents(data.get("minimum_order"))}
 
 
 def normalize_slots(data: dict) -> list[dict]:
@@ -471,6 +510,7 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
             body["pickup_time"] = sel["slot_at"]
         if first_name and last_name:
             body["pickup_name"] = f"{first_name} {last_name}"
+        body.update(food_delivery_fields(sel.get("delivery")))
         if owner_id:
             body["owner_id"] = str(owner_id)
         return body
@@ -651,12 +691,15 @@ class WoolixClient:
             if isinstance(it, dict):
                 qty = it.get("quantity") if isinstance(it.get("quantity"), int) else 1
                 items.append({"name": scrub(it.get("name") or "Item", 100), "quantity": qty})
-        return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40)}
+        return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40),
+                "fulfillment": "delivery" if str(data.get("fulfillment_type") or "").lower() == "delivery" else "pickup"}
 
-    async def food_preview(self, code: str, pickup_time: str = "") -> dict:
+    async def food_preview(self, code: str, pickup_time: str = "", delivery: dict | None = None) -> dict:
+        """A free quote. With ``delivery`` it's priced for delivery to that address (fee and tip included)."""
         body = {"cart_code": code}
         if pickup_time:
             body["pickup_time"] = pickup_time
+        body.update(food_delivery_fields(delivery))
         return normalize_food_preview(await self._request("POST", "/food/api/v1/preview", body=body, retries=1))
 
     async def food_stores(self, service: str, zip_code: str) -> int:
@@ -743,7 +786,7 @@ class WoolixClient:
 _KNOWN_RECEIPT_KEYS = {
     "pickup_number", "order_id", "order_code", "name", "customer_name", "ready_at", "ready_time", "store_number",
     "store_name", "vendor_name", "address", "items", "total", "reward_label", "email", "password",
-    "store_address", "receipt_url", "phone", "loyalty_id", "order_ref", "pos_reference",
+    "store_address", "receipt_url", "phone", "loyalty_id", "order_ref", "pos_reference", "delivery_address",
 }
 _DROPPED_RECEIPT_KEYS = {"credit_used", "credit_remaining", "vendor_id", "occasion", "olo_id",   # internals
                          "qr_code", "order_uuid", "arrival_status", "time_placed", "subtotal", "discount", "tax"}
@@ -798,10 +841,11 @@ _RECEIPT_LABELS = [
     ("store_name", "Store"), ("email", "Account email"), ("password", "Account password"),
     ("address", "Address"), ("store_address", "Address"), ("items", "Items"), ("total", "Total"),
     ("reward_label", "Reward"), ("phone", "Account phone"), ("receipt_url", "Confirmation page"),
-    ("pos_reference", "Order number"),
+    ("pos_reference", "Order number"), ("delivery_address", "Deliver to"),
 ]
 # Internal billing fields that customers don't need to see.
-_RECEIPT_HIDDEN = {"credit_remaining", "credit_used", "vendor_id", "occasion", "loyalty_id", "order_ref"}
+_RECEIPT_HIDDEN = {"credit_remaining", "credit_used", "vendor_id", "occasion", "loyalty_id", "order_ref",
+                   "delivery_mode", "delivery_fee", "service_fees", "tip"}   # fees: not what the customer paid
 
 
 def receipt_fields(receipt: dict) -> list[tuple[str, str]]:

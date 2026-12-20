@@ -6,10 +6,13 @@ import unittest
 from unittest.mock import AsyncMock
 
 
-from commands.woolix_shop import CheckInButton, Session
+from commands.woolix_shop import (
+    CheckInButton, DeliveryButton, PickupInsteadButton, Session, TipPicker, parse_state_zip,
+)
 from utils import shop_db as sdb
 from utils.woolix_client import (
-    SERVICES, WoolixError, build_order_body, food_cost_cents, food_credits, normalize_7brew_menu,
+    SERVICES, WoolixError, build_order_body, food_cost_cents, food_credits, food_delivery_fields,
+    normalize_7brew_menu, normalize_phone,
     normalize_cfa_rewards, normalize_food_code, normalize_food_preview, normalize_nbc_menu, normalize_stores,
     normalize_wb_menu, offer_key, sanitize_snapshot, wb_pickup_method,
 )
@@ -126,6 +129,10 @@ class FoodFake:
         self.quote = {"store": "Five Guys Rancho", "ready": "8:30 PM", "subtotal_cents": 1399, "tax_cents": 108,
                       "total_cents": 1507, "open": True}
         self.cart_error = None
+        self.fulfillment = "pickup"
+        self.previews = []
+        self.delivery_error = None
+        self.minimum = 1000
 
     async def storefront_link(self, service):
         if self.link_error:
@@ -137,9 +144,18 @@ class FoodFake:
         if self.cart_error:
             raise self.cart_error
         return {"items": [{"name": "Little Fries", "quantity": 1}, {"name": "Cheeseburger", "quantity": 1}],
-                "store_id": "2315"}
+                "store_id": "2315", "fulfillment": self.fulfillment}
 
-    async def food_preview(self, code, pickup_time=""):
+    async def food_preview(self, code, pickup_time="", delivery=None):
+        self.previews.append(delivery)
+        if delivery:
+            if self.delivery_error:
+                raise self.delivery_error
+            tip = int(delivery.get("tip_cents") or 0)
+            q = dict(self.quote, delivery=True, delivery_fee_cents=850, service_fee_cents=0, tip_cents=tip,
+                     minimum_cents=self.minimum)
+            q["total_cents"] = self.quote["total_cents"] + 850 + tip
+            return q
         return dict(self.quote)
 
 
@@ -339,6 +355,135 @@ class TestFreeItems(WoolixFlowCase):
         for key in ("wb", "sevenbrew", "phut", "nbc", "cfa", *MOVED):
             self.assertIn(key, SERVICES)
         self.assertLessEqual(len(SERVICES), 25)                    # /woolixcheck choices limit
+
+
+ADDR = {"street": "1600 Amphitheatre Pkwy", "building": "Apt 2", "city": "Mountain View", "state": "CA",
+        "zip": "94043", "phone": "4155550123", "tip_cents": 0}
+
+
+class TestDeliveryParsing(unittest.TestCase):
+    def test_phone_state_zip_and_body(self):
+        self.assertEqual(normalize_phone("+1 (415) 555-0123"), "4155550123")
+        self.assertIsNone(normalize_phone("555-0123"))
+        self.assertIsNone(normalize_phone("0155550123"))            # area codes never start with 0/1
+        self.assertEqual(parse_state_zip("ca 94043"), ("CA", "94043"))
+        self.assertEqual(parse_state_zip("California, 94043-1234"), ("CA", "94043"))
+        self.assertIsNone(parse_state_zip("ZZ 94043"))
+        self.assertIsNone(parse_state_zip("CA"))
+        self.assertEqual(food_delivery_fields({}), {})
+        body = food_delivery_fields({**ADDR, "tip_cents": 300})
+        self.assertEqual(body["delivery_address"], {"street": "1600 Amphitheatre Pkwy", "city": "Mountain View",
+                                                    "state": "CA", "zip": "94043", "building": "Apt 2"})
+        self.assertEqual((body["phone"], body["delivery_tip"]), ("4155550123", 3.0))
+        self.assertNotIn("delivery_tip", food_delivery_fields(ADDR))
+        food = build_order_body("fiveguys", {"cart_code": "3f9a2c", "delivery": ADDR}, submit=True,
+                                first_name="Sam", last_name="Lee")
+        self.assertEqual(food["delivery_address"]["zip"], "94043")
+        self.assertEqual(food["phone"], "4155550123")
+        q = normalize_food_preview({"delivery_mode": "dispatch", "subtotal": 27.18, "tax": 2.65, "delivery_fee": 8.5,
+                                    "tip": 2, "minimum_order": 15, "total": 40.33, "pickup_open_now": False})
+        self.assertEqual((q["delivery"], q["delivery_fee_cents"], q["tip_cents"], q["minimum_cents"], q["total_cents"]),
+                         (True, 850, 200, 1500, 4033))
+        self.assertFalse(normalize_food_preview({"total": 5})["delivery"])
+
+    def test_only_delivery_chains_offer_it(self):
+        for key in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+            self.assertTrue(SERVICES[key]["delivery"], key)
+        self.assertFalse(SERVICES["coldstone"]["delivery"])
+        self.assertFalse(SERVICES["taco"].get("delivery"))
+
+
+class TestDeliveryFlow(FoodCase):
+    def buttons(self, it):
+        return [type(c) for c in it.edits[-1]["view"].children]
+
+    async def test_switch_to_delivery_reprices_and_places_with_address(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertIn(DeliveryButton, self.buttons(it))             # pickup quote offers delivery
+        await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
+        self.assertTrue(self.sess.is_delivery)
+        self.assertEqual((self.sess.total_cents, self.sess.delivery_fee_cents), (1507 + 850, 850))
+        off = self.shop.settings()["services"]["fiveguys"]["offers"]["1"]
+        price = self.shop.woolix.price_for(self.sess, off)
+        self.assertEqual(price, 943)                                # 40% of $23.57, rounded up
+        text = str(it.edits[-1]["embed"].to_dict())
+        self.assertIn("Mountain View", text)
+        self.assertIn("···0123", text)
+        self.assertNotIn("4155550123", text)                         # the full phone isn't echoed back
+        self.assertIn(TipPicker, self.buttons(it))
+        self.assertIn(PickupInsteadButton, self.buttons(it))
+        # a tip re-quotes and raises the price
+        await self.shop.woolix.food_review(it, self.sess, delivery={**ADDR, "tip_cents": 300})
+        self.assertEqual(self.sess.tip_cents, 300)
+        price = self.shop.woolix.price_for(self.sess, off)
+        self.assertEqual(price, 1063)
+        self.db.adjust_balance(42, 2000, "topup")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=price)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(self.food.previews[-1]["street"], "1600 Amphitheatre Pkwy")   # the re-quote was for delivery
+        _service, sel, _submit = self.fake.placed[0]
+        self.assertEqual(sel["delivery"]["phone"], "4155550123")
+        self.assertEqual(sel["delivery"]["tip_cents"], 300)
+        receipt = str(self.shop.coupon_embeds(out.order)[0].to_dict())
+        self.assertIn("Deliver to", receipt)
+        self.assertIn("1600 Amphitheatre Pkwy", receipt)
+        self.assertIn("delivered", self.shop.woolix.receipt_header(out.order).description)
+        events = str(self.db.events_for(order_id=out.order["id"]))
+        self.assertNotIn("4155550123", events)                       # the phone is redacted from the timeline
+
+    async def test_back_to_pickup(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
+        await self.shop.woolix.food_review(it, self.sess, delivery={})
+        self.assertFalse(self.sess.is_delivery)
+        self.assertEqual((self.sess.total_cents, self.sess.tip_cents, self.sess.delivery_fee_cents), (1507, 0, 0))
+        self.assertIsNone(self.food.previews[-1])
+
+    async def test_undeliverable_address_keeps_nothing_and_offers_pickup(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.food.delivery_error = WoolixError(400, "This Five Guys location cannot deliver to that address right now.")
+        await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
+        self.assertFalse(self.sess.is_delivery)
+        self.assertEqual(self.sess.quoted_code, "")                  # nothing can be ordered off the failed attempt
+        self.assertIn("cannot deliver", str(it.edits[-1]["embed"].to_dict()))
+        self.assertIn(PickupInsteadButton, self.buttons(it))
+        self.assertIn(DeliveryButton, self.buttons(it))
+
+    async def test_below_delivery_minimum(self):
+        it = self.interaction()
+        self.food.minimum = 1500
+        await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
+        self.assertFalse(self.sess.is_delivery)
+        self.assertIn("$15.00", str(it.edits[-1]["embed"].to_dict()))
+
+    async def test_cart_built_for_delivery_asks_for_the_address(self):
+        it = self.interaction()
+        self.food.fulfillment = "delivery"
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertEqual(self.sess.quoted_code, "")
+        self.assertIn(DeliveryButton, self.buttons(it))
+        self.assertEqual(self.food.previews, [])                     # not priced without the address
+
+    async def test_delivery_failing_at_checkout_refuses_without_charge(self):
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
+        self.db.adjust_balance(42, 2000, "topup")
+        self.food.delivery_error = WoolixError(400, "No drivers available right now.")
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=943)
+        self.assertFalse(out.ok)
+        self.assertIn("drivers", out.message)
+        self.assertEqual(self.db.get_balance(42), 2000)
+        self.assertEqual(self.fake.placed, [])
+
+    async def test_pickup_only_chain_ignores_delivery(self):
+        self.db.update_settings(lambda st: st["services"]["coldstone"].update(enabled=True))
+        sess = Session("coldstone", user_id=42, cart_code="3f9a2c", first_name="Sam", last_name="Lee")
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, sess, delivery=ADDR)
+        self.assertFalse(sess.is_delivery)
+        self.assertNotIn(DeliveryButton, self.buttons(it))
 
 
 class TestChannelsForFood(FoodCase):
