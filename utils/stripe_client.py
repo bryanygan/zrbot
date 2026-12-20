@@ -13,6 +13,10 @@ from utils.logsafe import log_http
 logger = logging.getLogger("zrbot.stripe")
 
 API_BASE = "https://api.stripe.com/v1"
+# Pin the API version so Stripe changing the account's default can't break checkout again
+# (2026-09-30.endive removed payment_method_types from Checkout Sessions, which broke card top ups).
+# Bump deliberately after checking https://docs.stripe.com/changelog.
+API_VERSION = "2026-09-30.endive"
 
 
 class StripeError(Exception):
@@ -39,7 +43,7 @@ class StripeClient:
             await self._session.close()
 
     async def _request(self, method: str, path: str, data: dict | None = None) -> dict:
-        headers = {"Authorization": f"Bearer {self.secret_key}"}
+        headers = {"Authorization": f"Bearer {self.secret_key}", "Stripe-Version": API_VERSION}
         session = await self._session_get()
         started = time.monotonic()
         try:
@@ -61,7 +65,7 @@ class StripeClient:
                               metadata: dict[str, str], success_url: str, expires_at: int) -> dict:
         data = {
             "mode": "payment",
-            "payment_method_types[0]": "card",
+            "allowed_payment_method_types[0]": "card",   # card only (no Cash App Pay, Link, etc.)
             "line_items[0][quantity]": "1",
             "line_items[0][price_data][currency]": "usd",
             "line_items[0][price_data][unit_amount]": str(amount_cents),
