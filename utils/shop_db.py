@@ -62,7 +62,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "emoji": "\U0001f48a",
             "api_service": "cvs",
             "enabled": True,
-            "description": "CVS ExtraCare coupons, delivered as a scannable barcode.",
+            "description": "CVS ExtraCare coupons, delivered as a scannable barcode. Valid for 2 days after purchase.",
             # Every denomination oh-my-otp sells ($1-$20). Costs are oh-my-otp's prices (Dec 2026); the real cost
             # of each order is recorded from the purchase response. Out-of-stock ones are hidden automatically.
             "offers": {
