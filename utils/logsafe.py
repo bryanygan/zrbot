@@ -31,7 +31,7 @@ _BEARER = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}")
 _STRIPE = re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}")
 _KV_SECRET = re.compile(r"""(?i)(["']?(?:cvv|cvc|card_?number|password|api_?key|secret|token)["']?\s*[:=]\s*)(["']?)[^"',\s}]+""")
 SENSITIVE_KEYS = re.compile(r"(?i)^(card|cvv|cvc|number|pan|card_?number|exp(iry)?(_month|_year)?|month|year|"
-                            r"password|secret|token|api_?key|authorization|x-api-key|email|customer_email|qr_code)$")
+                            r"password|secret|token|api_?key|authorization|x-api-key|email|customer_email|qr_code|phone)$")
 
 
 def _luhn_ok(digits: str) -> bool:
