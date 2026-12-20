@@ -1220,7 +1220,8 @@ class ZipModal(discord.ui.Modal, title="Where do you want to pick it up?"):
         if not ZIP_RE.match(zip_code):
             return await interaction.response.send_message("Please enter a 5-digit US ZIP code.", ephemeral=True)
         self.sess.zip = zip_code
-        await interaction.response.defer()
+        # Opened straight from a service channel's public Order button: reply privately, never edit that post.
+        await _shop_mod().defer_flow(interaction)
         await _run(interaction, _flow().show_stores(interaction, self.sess))
 
 
@@ -1353,7 +1354,7 @@ class FoodCodeModal(discord.ui.Modal):
         # never sit next to a new, unpriced cart code.
         first, last = parts[0][:30], " ".join(parts[1:])[:30]
         slot = "" if when.upper() in ("", "ASAP") else when
-        await interaction.response.defer()
+        await _shop_mod().defer_flow(interaction)
         await interaction.edit_original_response(
             embed=discord.Embed(title="⏳ Pricing your cart…", color=_shop_mod().COLOR_INFO), view=None)
         await _run(interaction, _flow().food_review(interaction, self.sess, code=code, first=first, last=last,
@@ -1431,7 +1432,7 @@ class PickupNameModal(discord.ui.Modal, title="Name on the order"):
             return await interaction.response.send_message("Enter both a first and last name, or leave both blank.",
                                                            ephemeral=True)
         self.sess.first_name, self.sess.last_name = first, last
-        await interaction.response.defer()
+        await _shop_mod().defer_flow(interaction)
         await _run(interaction, _flow().show_confirm(interaction, self.sess))
 
 

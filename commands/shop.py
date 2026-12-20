@@ -242,9 +242,36 @@ def interaction_context(interaction: discord.Interaction) -> str:
         return "?"
 
 
+def is_public_message(interaction: discord.Interaction) -> bool:
+    """True when the interaction's message is visible to the whole server (a channel post, not an ephemeral
+    reply or a DM). Shop flows must never edit such a message: everyone would see the customer's screen."""
+    msg = interaction.message
+    return msg is not None and interaction.guild is not None and not msg.flags.ephemeral
+
+
+async def defer_flow(interaction: discord.Interaction) -> None:
+    """Defer a modal submit / click so the next screen goes to the customer only: edit the private message it
+    came from, or, if it came from a public post (a service channel's Order button), start a new private reply."""
+    if is_public_message(interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    else:
+        await interaction.response.defer()
+
+
 class ShopView(discord.ui.View):
+    """A customer's own shop screen. These only ever live in ephemeral replies or DMs."""
+
     def __init__(self, timeout: float | None = VIEW_TIMEOUT):
         super().__init__(timeout=timeout)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # Belt and braces: if a customer's screen ever ends up on a public post, nobody can drive it from there.
+        if is_public_message(interaction):
+            await interaction.response.send_message(
+                "This menu isn't yours. Press **Order** or **Buy** on the channel's message to start your own.",
+                ephemeral=True)
+            return False
+        return True
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
         ref = error_ref()
