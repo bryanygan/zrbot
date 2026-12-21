@@ -26,7 +26,7 @@ class FakeUser:
 
 
 def review_json(total=18.47, fee=3.69, oid="fgo_1"):
-    return {"id": oid, "status": "review", "product": "canes", "step": None,
+    return {"id": oid, "status": "review", "product": "wingstop", "step": None,
             "review": {"store": "Five Guys Northridge",
                        "items": [{"name": "Bacon Cheeseburger", "quantity": 1, "totalcost": 11.49,
                                   "options": [{"name": "Grilled Onions"}]}],
@@ -126,7 +126,7 @@ class NovaCase(unittest.IsolatedAsyncioTestCase):
         self.shop.fetch_user = AsyncMock(return_value=self.user)
 
         def m(st):
-            st["services"]["canes"]["enabled"] = True
+            st["services"]["wingstop"]["enabled"] = True
             st["services"]["blackrock"]["enabled"] = True
         self.db.update_settings(m)
 
@@ -137,8 +137,8 @@ class NovaCase(unittest.IsolatedAsyncioTestCase):
     def review(self, **kw):
         from commands.nova_shop import Review, price_for
         total, fee = kw.pop("total", 1847), kw.pop("fee", 369)
-        off = self.shop.settings()["services"]["canes"]["offers"]["1"]
-        return Review("canes", 42, "TG443E", kw.pop("nova_id", "fgo_1"), "Five Guys Northridge",
+        off = self.shop.settings()["services"]["wingstop"]["offers"]["1"]
+        return Review("wingstop", 42, "TG443E", kw.pop("nova_id", "fgo_1"), "Five Guys Northridge",
                       [{"name": "Burger", "quantity": 1, "options": []}], total, fee, "Sam Nguyen",
                       kw.pop("price", price_for(off, total, fee)))
 
@@ -162,7 +162,7 @@ class TestPlace(NovaCase):
         self.client.confirm.assert_awaited_once()
         embeds = self.shop.coupon_embeds(order)
         self.assertIn("fAsXQ", str(embeds[0].to_dict()))
-        self.assertIn("Raising Cane", self.shop.order_header_embed(order).title)
+        self.assertIn("Wingstop", self.shop.order_header_embed(order).title)
 
     async def test_store_failure_refunds(self):
         self.fund()
@@ -255,7 +255,7 @@ class TestPlace(NovaCase):
         self.shop.draining = True
         self.assertFalse((await self.shop.nova.place(self.user, self.review())).ok)
         self.shop.draining = False
-        self.db.update_settings(lambda st: st["services"]["canes"].update(enabled=False))
+        self.db.update_settings(lambda st: st["services"]["wingstop"].update(enabled=False))
         self.assertFalse((await self.shop.nova.place(self.user, self.review())).ok)
         self.assertEqual(self.db.get_balance(42), 2000)
         self.client.confirm.assert_not_awaited()
@@ -264,7 +264,7 @@ class TestPlace(NovaCase):
 class TestReconcile(NovaCase):
     def charged(self, age=0):
         self.fund()
-        order = self.db.create_order_and_charge(42, "canes", "1", 1, 739)
+        order = self.db.create_order_and_charge(42, "wingstop", "1", 1, 739)
         self.db.set_order_tracking(order["id"], ["fgo_1"])
         if age:
             self.db._conn.execute("UPDATE orders SET created_at = created_at - ? WHERE id = ?", (age, order["id"]))
@@ -303,7 +303,7 @@ class TestReconcile(NovaCase):
 
     async def test_missing_nova_id_is_held(self):
         self.fund()
-        order = self.db.create_order_and_charge(42, "canes", "1", 1, 739)
+        order = self.db.create_order_and_charge(42, "wingstop", "1", 1, 739)
         await self.shop.nova.reconcile()
         self.assertEqual(self.db.get_order(order["id"])["status"], sdb.ORDER_HELD)
 
@@ -336,10 +336,10 @@ class TestCustomerFlow(NovaCase):
         self.fund()
         self.client.start_order = AsyncMock(return_value=sanitize_order(review_json()))
         it = FakeInteraction()
-        await self.shop.nova.begin(it, "canes", "tg443e")
+        await self.shop.nova.begin(it, "wingstop", "tg443e")
         _, kwargs = self.client.start_order.call_args
         args = self.client.start_order.call_args.args
-        self.assertEqual(args[:2], ("canes", "TG443E"))
+        self.assertEqual(args[:2], ("wingstop", "TG443E"))
         self.assertTrue(args[2].startswith("zr-"))               # idempotency key
         last = it.edits[-1]
         self.assertIn("$7.39", str(last["embed"].to_dict()))
@@ -348,11 +348,11 @@ class TestCustomerFlow(NovaCase):
 
     async def test_begin_bad_code_and_errors(self):
         it = FakeInteraction()
-        await self.shop.nova.begin(it, "canes", "??")
+        await self.shop.nova.begin(it, "wingstop", "??")
         it.response.send_message.assert_awaited()
         self.client.start_order = AsyncMock(side_effect=NovaError(404, "invalid_cart", "Cart code unknown"))
         it = FakeInteraction()
-        await self.shop.nova.begin(it, "canes", "TG443E")
+        await self.shop.nova.begin(it, "wingstop", "TG443E")
         self.assertIn("not", str(it.edits[-1]["embed"].to_dict()).lower())
 
     async def test_start_opens_modal_and_hidden_without_key(self):
@@ -360,13 +360,13 @@ class TestCustomerFlow(NovaCase):
         await self.shop.start_service(it, "blackrock", fresh=True)
         it.response.send_modal.assert_awaited()
         keys = [k for k, _ in self.shop.enabled_services(self.shop.settings())]
-        self.assertIn("canes", keys)
+        self.assertIn("wingstop", keys)
         self.client.configured = False
         keys = [k for k, _ in self.shop.enabled_services(self.shop.settings())]
-        self.assertNotIn("canes", keys)
+        self.assertNotIn("wingstop", keys)
 
     async def test_no_stock_lookup_for_nova(self):
-        self.assertIsNone(await self.shop.get_stock("canes"))
+        self.assertIsNone(await self.shop.get_stock("wingstop"))
 
 
 # ── service channels ────────────────────────────────────────────────────
@@ -450,7 +450,7 @@ class TestServiceChannels(NovaCase):
 
     def test_candidates(self):
         keys = self.shop.channels.candidates(include_food=False, include_disabled=False)
-        self.assertEqual(set(keys), {"cvs", "canes", "blackrock"})
+        self.assertEqual(set(keys), {"cvs", "wingstop", "blackrock"})
         everything = self.shop.channels.candidates(include_food=True, include_disabled=True)
         self.assertIn("chevron", everything)
         self.assertIn("taco", everything)
@@ -462,8 +462,8 @@ class TestServiceChannels(NovaCase):
         report = await self.shop.channels.setup(cat, keys)
         self.assertEqual(len(report), 3)
         self.assertEqual(len(self.guild.channels), 3)
-        ch = self.guild.channels[self.shop.channels.channel_for("canes")]
-        self.assertIn("canes", ch.name)
+        ch = self.guild.channels[self.shop.channels.channel_for("wingstop")]
+        self.assertIn("wingstop", ch.name)
         self.assertFalse(ch.overwrites["everyone"].send_messages)
         msg = next(iter(ch.messages.values()))
         labels = [getattr(c, "item", c).label for c in msg.view.children]
@@ -479,10 +479,10 @@ class TestServiceChannels(NovaCase):
 
     async def test_refresh_disables_turned_off_service_and_forgets_deleted(self):
         cat = FakeCategory(self.guild)
-        await self.shop.channels.setup(cat, ["canes", "blackrock"])
-        self.db.update_settings(lambda st: st["services"]["canes"].update(enabled=False))
+        await self.shop.channels.setup(cat, ["wingstop", "blackrock"])
+        self.db.update_settings(lambda st: st["services"]["wingstop"].update(enabled=False))
         await self.shop.channels.refresh()
-        ch = self.guild.channels[self.shop.channels.channel_for("canes")]
+        ch = self.guild.channels[self.shop.channels.channel_for("wingstop")]
         msg = next(iter(ch.messages.values()))
         self.assertTrue(msg.view.children[0].item.disabled)
         self.assertIn("Not available", msg.embed.description)
@@ -503,19 +503,19 @@ class TestServiceChannels(NovaCase):
 
     async def test_remove(self):
         cat = FakeCategory(self.guild)
-        await self.shop.channels.setup(cat, ["cvs", "canes"])
+        await self.shop.channels.setup(cat, ["cvs", "wingstop"])
         cvs = self.guild.channels[self.shop.channels.channel_for("cvs")]
         await self.shop.channels.remove(["cvs"])
         self.assertTrue(cvs.deleted)
-        self.assertEqual(list(self.shop.channels.mapping()), ["canes"])
+        self.assertEqual(list(self.shop.channels.mapping()), ["wingstop"])
 
     async def test_buy_button_custom_id_round_trip(self):
         from commands.service_channels import ServiceBuyButton, ServiceChannelView
-        view = ServiceChannelView("canes", label="Order")
-        self.assertEqual(view.children[0].custom_id, "shop:svc:buy:canes")
+        view = ServiceChannelView("wingstop", label="Order")
+        self.assertEqual(view.children[0].custom_id, "shop:svc:buy:wingstop")
         self.assertEqual({c.custom_id for c in view.children[1:]}, {"shop:dash:topup", "shop:dash:wallet"})
-        m = ServiceBuyButton.__discord_ui_compiled_template__.fullmatch("shop:svc:buy:canes")
-        self.assertEqual(m["key"], "canes")
+        m = ServiceBuyButton.__discord_ui_compiled_template__.fullmatch("shop:svc:buy:wingstop")
+        self.assertEqual(m["key"], "wingstop")
 
 
 class TestAdminPricing(unittest.TestCase):
@@ -529,7 +529,7 @@ class TestAdminPricing(unittest.TestCase):
 
     def test_defaults(self):
         from utils.shop_db import DEFAULT_SETTINGS
-        fg = DEFAULT_SETTINGS["services"]["canes"]
+        fg = DEFAULT_SETTINGS["services"]["wingstop"]
         self.assertFalse(fg["enabled"])
         self.assertEqual(fg["provider"], "nova")
         self.assertEqual(fg["offers"]["1"]["percent"], 40)

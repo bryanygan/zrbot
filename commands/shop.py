@@ -178,11 +178,6 @@ def _embed_fingerprint(embed: discord.Embed) -> str:
     return repr(d)
 
 
-def _placed_by_nova(order: dict) -> bool:
-    """Nova receipts carry a Nova order id; Woolix ones never do."""
-    return any(isinstance(it, dict) and it.get("nova_id") for it in order.get("items") or [])
-
-
 @dataclass
 class PurchaseOutcome:
     ok: bool
@@ -1396,8 +1391,6 @@ class Shop:
     def coupon_embeds(self, order: dict) -> list[discord.Embed]:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
-        if svc and _placed_by_nova(order):   # a Nova order of a service that has since moved (Wingstop)
-            return self.nova.receipt_embeds(order)
         if svc and svc.get("provider") == "woolix":
             return self.woolix.receipt_embeds(order)
         if svc and svc.get("provider") == "nova":
@@ -1430,8 +1423,6 @@ class Shop:
     def order_header_embed(self, order: dict) -> discord.Embed:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
-        if svc and _placed_by_nova(order):
-            return self.nova.receipt_header(order)
         if svc and svc.get("provider") == "woolix":
             return self.woolix.receipt_header(order)
         if svc and svc.get("provider") == "nova":
