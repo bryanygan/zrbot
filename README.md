@@ -174,6 +174,10 @@ With `NOVA_API` set, the shop sells **Wingstop, Raising Cane's** and **Black Roc
 - **Safety.** The Nova order id is saved with the charge. If the confirm times out, the bot restarts, or a deploy interrupts it, the reconciler (every 30s) finishes it: a charged review is confirmed, a failure is refunded, and `placement_unknown` / `placement_unconfirmed` (may have gone through) are **held** for you instead of refunded. Check the Nova bot's placed orders, then `/refund` if it didn't go through.
 - `NOVA_CART_SITE` overrides the cart site link; `NOVA_API_BASE` the API base URL.
 
+#### Supplier balance message
+
+A message in `SHOP_BALANCE_CHANNEL_ID` always shows your balance at each supplier: **oh-my-otp** and **Nova Labs** in dollars, **Woolix** in credits (with the dollar value at your credit cost), plus a total. It updates a few seconds after any order settles (a burst of orders makes one update) and every `SHOP_BALANCE_REFRESH_SECONDS` (default 5 minutes) to catch orders you place yourself outside the bot. Admins can press **🔄 Refresh** for an instant update. A balance under its warning line (oh-my-otp: the low-balance setting, Nova: $5, Woolix: 40 credits) is flagged, and a supplier that can't be reached keeps its last balance with when it was read. The message is edited in place across restarts; if it's deleted, a new one is posted. Woolix has no balance endpoint, so the bot reads it from a free CVS quote (`submit: false`), which charges and reserves nothing. Suppliers without an API key are left out.
+
 #### Service channels (`/shopchannels`)
 
 Give each service its own channel with its own message and buttons:
@@ -270,6 +274,9 @@ NOVA_API=your_nova_key
 # Shop: channel for the permanent shop message, and an optional log channel
 SHOP_CHANNEL_ID=123456789012345678
 SHOP_LOG_CHANNEL_ID=123456789012345678
+# Always-on supplier balance message (has a default; set it empty to turn it off) and how often it re-checks
+SHOP_BALANCE_CHANNEL_ID=123456789012345678
+SHOP_BALANCE_REFRESH_SECONDS=300
 
 # Shop: Gmail that receives Cash App / Venmo / PayPal / Zelle (Wells Fargo, Capital One) emails
 GMAIL_ADDRESS=you@gmail.com
@@ -337,6 +344,7 @@ zrbot/
 │   ├── shop.py               # Shop dashboard, top ups, payment checks, purchases
 │   ├── shop_admin.py         # /shopadmin and wallet/order/stock admin commands
 │   ├── woolix_shop.py        # Woolix free-food flow (ZIP, store, item, pickup time) + /woolixcheck
+│   ├── balance_board.py      # Always-on supplier balance message
 │   ├── nova_shop.py          # Nova Labs pickup / Black Rock flow (cart code, review, confirm, reconcile)
 │   ├── service_channels.py   # /shopchannels: one channel + message + buttons per service
 │   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.

@@ -298,6 +298,9 @@ class Shop:
         self.nova = NovaShop(self)
         from commands.service_channels import ServiceChannels
         self.channels = ServiceChannels(self)
+        from commands.balance_board import BalanceBoard
+        self.balances = BalanceBoard(self)
+        self.db.on_order_finished = self.balances.poke
         self.stripe = StripeClient(STRIPE_SECRET_KEY)
         self.gmail = GmailWatcher(GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER)
         zelle_addr = (ZELLE_GMAIL_ADDRESS or self._zelle_handle_email()).strip().lower()
@@ -386,6 +389,7 @@ class Shop:
         for loop in (self.checker, self.dashboard_refresher):
             if loop.is_running():
                 loop.cancel()
+        self.balances.stop()
         for client in (self.otp, self.stripe, self.woolix.client, self.nova.client):
             try:
                 await client.close()
@@ -799,6 +803,7 @@ class Shop:
         self._started = True
         self.checker.start()
         self.dashboard_refresher.start()
+        self.balances.start()
         if not self.otp.configured:
             logger.warning("OTP_API_KEY not set: purchases are disabled")
         if self.woolix.configured:
@@ -2256,7 +2261,9 @@ def setup(bot: commands.Bot) -> Shop:
     _shop = Shop(bot)
     bot.shop = _shop
     bot.add_view(DashboardView())
-    bot.add_dynamic_items(PaidButton, CancelPaymentButton, CopyCodeButton, ResumeOrderButton, ReviewButton)
+    from commands.balance_board import BalanceRefreshButton
+    bot.add_dynamic_items(PaidButton, CancelPaymentButton, CopyCodeButton, ResumeOrderButton, ReviewButton,
+                          BalanceRefreshButton)
     bot.add_listener(_shop.on_ready, "on_ready")
 
     @bot.tree.command(name="wallet", description="Show your shop wallet balance and recent activity")

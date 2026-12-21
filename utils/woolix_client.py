@@ -553,6 +553,7 @@ class WoolixClient:
     def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, owner_id: str = "", timeout: float = 30.0,
                  card: dict | None = None):
         self.api_key = api_key
+        self._balance_offer: int | None = None   # the CVS offer credit_balance() last worked with
         # Payment card for Panda / Burger King. Only ever sent in the body of a real order; never logged or stored.
         self._card = dict(card) if card and all(card.get(k) for k in ("number", "month", "year", "cvv", "zip")) else None
         self.base_url = base_url.rstrip("/")
@@ -711,6 +712,28 @@ class WoolixClient:
                 items.append({"name": scrub(it.get("name") or "Item", 100), "quantity": qty})
         return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40),
                 "fulfillment": "delivery" if str(data.get("fulfillment_type") or "").lower() == "delivery" else "pickup"}
+
+    async def credit_balance(self) -> int:
+        """The account's Woolix credits. There's no balance endpoint; a CVS quote (``submit: false``) is free,
+        reserves nothing and reports ``credit_balance``. Tries a few offers in case one is retired."""
+        last: WoolixError | None = None
+        for offer in (self._balance_offer, 3, 5, 4, 7, 10):
+            if offer is None:
+                continue
+            try:
+                data = await self._request("POST", "/cvs/api/v1/orders", body={"offer": offer, "qty": 1, "submit": False},
+                                           retries=1)
+            except WoolixError as exc:
+                if exc.status != 400:
+                    raise
+                last = exc
+                continue
+            bal = data.get("credit_balance")
+            if isinstance(bal, bool) or not isinstance(bal, (int, float)):
+                raise WoolixError(0, "the CVS quote had no credit_balance")
+            self._balance_offer = offer
+            return int(bal)
+        raise last or WoolixError(0, "no CVS offer to read the balance with")
 
     async def food_preview(self, code: str, pickup_time: str = "", delivery: dict | None = None) -> dict:
         """A free quote. With ``delivery`` it's priced for delivery to that address (fee and tip included)."""
