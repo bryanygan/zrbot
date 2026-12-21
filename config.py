@@ -65,9 +65,11 @@ SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')
 # Optional channel for shop activity logs (top-ups, orders, reviews).
 SHOP_LOG_CHANNEL_ID = os.getenv('SHOP_LOG_CHANNEL_ID', '')
 # Channel with the always-on supplier balance message (oh-my-otp, Nova, Woolix). It refreshes after every
-# order and every SHOP_BALANCE_REFRESH_SECONDS (for orders placed outside the bot). Empty turns it off.
+# order, and on a timer for orders placed outside the bot: every SHOP_BALANCE_DAY_MINUTES from noon to 2 AM
+# Eastern, every SHOP_BALANCE_NIGHT_MINUTES overnight. An empty channel turns it off.
 SHOP_BALANCE_CHANNEL_ID = os.getenv('SHOP_BALANCE_CHANNEL_ID', '1584475065502662686')
-SHOP_BALANCE_REFRESH_SECONDS = max(60, int(os.getenv('SHOP_BALANCE_REFRESH_SECONDS', '300') or 300))
+SHOP_BALANCE_DAY_MINUTES = max(5, int(os.getenv('SHOP_BALANCE_DAY_MINUTES', '30') or 30))
+SHOP_BALANCE_NIGHT_MINUTES = max(5, int(os.getenv('SHOP_BALANCE_NIGHT_MINUTES', '120') or 120))
 
 # Who can use the shop admin commands/dashboard. The owner always can;
 # add more Discord user IDs as a comma-separated list.

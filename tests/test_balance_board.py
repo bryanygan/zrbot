@@ -128,6 +128,35 @@ class TestBalanceBoard(BoardCase):
         self.assertIn("Not authorized", inter.response.send_message.call_args.args[0])
 
 
+class TestSchedule(BoardCase):
+    def at(self, y, mo, d, h, mi=0):
+        from datetime import datetime
+        return datetime(y, mo, d, h, mi, tzinfo=bb.EASTERN).timestamp()
+
+    def test_day_is_noon_to_2am_eastern(self):
+        for h, day in ((11, False), (12, True), (18, True), (23, True), (0, True), (1, True), (2, False), (6, False)):
+            self.assertEqual(bb.is_daytime(self.at(2026, 12, 21, h, 30)), day, h)
+            self.assertEqual(bb.poll_interval_seconds(self.at(2026, 12, 21, h, 30)), (30 if day else 120) * 60)
+        self.assertTrue(bb.is_daytime(self.at(2026, 7, 4, 13)))      # daylight saving time too
+        self.assertFalse(bb.is_daytime(self.at(2026, 7, 4, 3)))
+
+    async def test_tick_reads_on_start_then_waits_for_the_interval(self):
+        self.board.refresh = AsyncMock()
+        await self.board._tick()                                   # first tick after start: read now
+        self.board.refresh.assert_awaited_once()
+        self.board._last_run = bb.time.monotonic() - 29 * 60
+        with patch.object(bb, "poll_interval_seconds", return_value=30 * 60):
+            await self.board._tick()
+            self.assertEqual(self.board.refresh.await_count, 1)    # 29 min: not yet
+            self.board._last_run = bb.time.monotonic() - 31 * 60
+            await self.board._tick()
+            self.assertEqual(self.board.refresh.await_count, 2)
+
+    async def test_embed_states_the_schedule(self):
+        await self.board.read_all()
+        self.assertIn("every 30 min from noon to 2 AM ET and every 2 h overnight", self.text(self.board.embed()))
+
+
 class TestWoolixCreditBalance(unittest.IsolatedAsyncioTestCase):
     async def test_reads_credit_balance_from_a_free_cvs_quote(self):
         client = WoolixClient("dda_test")
