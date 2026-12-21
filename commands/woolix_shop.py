@@ -48,7 +48,7 @@ from utils import shop_db as sdb
 from utils.card_pool import CardPool, CardPoolError
 from utils.shop_utils import fmt
 from utils.woolix_client import (
-    FINAL_STATUSES, FOOD_MAX_TOTAL_CENTS, SERVICES, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError,
+    FINAL_STATUSES, FOOD_MAX_TOTAL_CENTS, SERVICES, clean_pickup_time, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError,
     FOOD_TIP_CHOICES_CENTS, credits_cost_cents, food_cost_cents, normalize_food_code, normalize_phone, offer_key,
     receipt_fields,
 )
@@ -68,6 +68,7 @@ LOW_POOL = 3                    # warn the owner when this few cards remain
 # The supplier refused the request outright, so the card was never charged and can be reused.
 CARD_UNTOUCHED_STATUSES = (401, 402, 403, 429)
 
+PROVIDER = "woolix"
 QR_SERVICES = ("cfa", "sevenbrew")   # receipts that come with a scannable pickup QR code
 LINK_MIN_LEFT_SECONDS = 900     # hand out a storefront link only while it has 15+ minutes left
 LINK_SPARE_CODES = 2            # ...and before its 10 cart codes are (probably) used up
@@ -228,6 +229,8 @@ class WoolixShop:
         svc, off = self._service(service_key, offer)
         if not s["shop_open"]:
             return False, "The shop is temporarily closed. Please try again later."
+        if svc and svc.get("enabled") and svc.get("provider") == "nova":   # moved in /shopadmin -> Suppliers
+            return False, ("This restaurant just switched ordering systems. Press **Order** in its channel again to start over.")
         if not is_woolix(svc) or not svc.get("enabled") or not off or not off.get("enabled"):
             return False, "That item isn't available right now."
         if not self.service_ready(service_key):
@@ -784,7 +787,7 @@ class WoolixShop:
             try:
                 if self.shop.draining:
                     return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
-                order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price)
+                order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price, provider="woolix")
                 if order is None:
                     return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.",
                                    reconfirm=True)
@@ -1121,7 +1124,7 @@ class WoolixShop:
         if not self.configured:
             return
         now = time.time()
-        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
+        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys, provider=PROVIDER):
             oid = order["id"]
             if oid in self._active:
                 continue
@@ -1462,6 +1465,7 @@ class FoodCodeModal(discord.ui.Modal):
         # The session only changes once the new code has been priced (food_review), so an old quote can
         # never sit next to a new, unpriced cart code.
         first, last = parts[0][:30], " ".join(parts[1:])[:30]
+        when = clean_pickup_time(when)
         slot = "" if when.upper() in ("", "ASAP") else when
         await _shop_mod().defer_flow(interaction)
         await interaction.edit_original_response(
