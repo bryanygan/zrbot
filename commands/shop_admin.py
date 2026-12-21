@@ -915,7 +915,7 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
             return
         raw = amount.strip()
         negative = raw.startswith("-")
-        cents = parse_money(raw.lstrip("-"))
+        cents = parse_money(raw.removeprefix("-"))
         if not cents:
             return await interaction.response.send_message("Invalid amount.", ephemeral=True)
         delta = -cents if negative else cents

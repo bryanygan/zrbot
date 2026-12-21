@@ -207,14 +207,21 @@ async def cancel_request(interaction: discord.Interaction, rid: int) -> None:
         return await shop_mod._safe_respond(interaction, "Only staff can cancel a payment request.")
     shop = shop_mod.get_shop()
     await interaction.response.defer(ephemeral=True, thinking=True)
-    async with _request_locks[rid]:
+    async with _request_locks[rid], shop.critical():
+        if shop.draining:
+            return await interaction.followup.send(shop_mod.UPDATING_MESSAGE, ephemeral=True)
+        req = shop.db.get_request(rid)
+        if not req or req["status"] != sdb.REQ_OPEN:
+            return await interaction.followup.send("That request is already closed.", ephemeral=True)
+        for p in shop.db.payments_for_request(rid):
+            if p["status"] in sdb.ACTIVE_PAYMENT_STATUSES and not await shop.can_retire_payment(p):
+                return await interaction.followup.send(
+                    "Request not cancelled. Check the card payment status before retrying.", ephemeral=True)
         if not shop.db.resolve_request(rid, sdb.REQ_CANCELLED):
             return await interaction.followup.send("That request is already closed.", ephemeral=True)
         for p in shop.db.payments_for_request(rid):
-            if shop.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time(),
-                                          resolution_note="request cancelled by staff"):
-                if p["method"] == "card" and p.get("stripe_session_id"):
-                    await shop.stripe.expire_checkout(p["stripe_session_id"])
+            shop.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time(),
+                                       resolution_note="request cancelled by staff")
     await shop.update_request_message(shop.db.get_request(rid))
     await interaction.followup.send(f"Request #{rid} cancelled.", ephemeral=True)
     await shop.log(f"\U0001f6ab {interaction.user.mention} cancelled payment request #{rid}")
@@ -246,7 +253,9 @@ async def start_payment(interaction: discord.Interaction, rid: int, method: str)
             return await shop_mod._safe_respond(interaction, f"Card payments start at {fmt(card_min)}. Please pick another method.")
 
     await interaction.response.defer(ephemeral=True, thinking=True)
-    async with _request_locks[rid]:
+    async with _request_locks[rid], shop.critical():
+        if shop.draining:
+            return await interaction.followup.send(shop_mod.UPDATING_MESSAGE, ephemeral=True)
         req = shop.db.get_request(rid)
         if req["status"] != sdb.REQ_OPEN:
             return await interaction.followup.send(f"This request is already **{req['status']}**.", ephemeral=True)
@@ -259,10 +268,14 @@ async def start_payment(interaction: discord.Interaction, rid: int, method: str)
         if len(shop.db.payments_for_request(rid)) >= MAX_PAYMENTS_PER_REQUEST:
             return await interaction.followup.send("Too many payment attempts on this request. Please contact staff.", ephemeral=True)
         for p in existing:  # switching method: retire the unused code
-            if shop.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time(),
-                                          resolution_note="customer switched payment method"):
-                if p["method"] == "card" and p.get("stripe_session_id"):
-                    await shop.stripe.expire_checkout(p["stripe_session_id"])
+            if not await shop.can_retire_payment(p):
+                return await interaction.followup.send(
+                    "Method unchanged. Check your card payment status before paying again.", ephemeral=True)
+            if shop.db.get_request(rid)["status"] != sdb.REQ_OPEN:
+                return await interaction.followup.send("This request is already closed.", ephemeral=True)
+            if not shop.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time(),
+                                              resolution_note="customer switched payment method"):
+                return await interaction.followup.send("Payment changed. Please check its status.", ephemeral=True)
 
         now = time.time()
         window = int(s["payment_window_minutes"]) * 60

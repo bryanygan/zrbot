@@ -31,7 +31,7 @@ def method_with_emoji(method: str, label: str) -> str:
     return f"{emoji} {label}" if emoji else label
 
 
-_MONEY_RE = re.compile(r"^\$?\s*(\d{1,12})(?:\.(\d{1,2}))?$")
+_MONEY_RE = re.compile(r"^\$?\s*([0-9]{1,12}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,3})(?:\.([0-9]{1,2}))?$")
 
 
 def fmt(cents: int | None) -> str:
@@ -44,11 +44,11 @@ def fmt(cents: int | None) -> str:
 
 def parse_money(text: str) -> int | None:
     """Parse "$12.50", "12.5", "12" into cents. Returns None if invalid."""
-    text = (text or "").strip().replace(",", "")
+    text = (text or "").strip()
     m = _MONEY_RE.match(text)
     if not m:
         return None
-    whole, frac = m.group(1), (m.group(2) or "")
+    whole, frac = m.group(1).replace(",", ""), (m.group(2) or "")
     return int(whole) * 100 + int((frac + "00")[:2])
 
 

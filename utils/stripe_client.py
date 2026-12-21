@@ -47,17 +47,20 @@ class StripeClient:
         session = await self._session_get()
         started = time.monotonic()
         try:
-            async with session.request(method, f"{API_BASE}{path}", data=data, headers=headers) as resp:
+            async with session.request(method, f"{API_BASE}{path}", data=data, headers=headers, allow_redirects=False) as resp:
                 payload = await resp.json(content_type=None)
                 summary = ({k: payload.get(k) for k in ("id", "object", "status", "payment_status", "amount_total",
                                                         "currency", "client_reference_id", "error")}
                            if isinstance(payload, dict) else payload)
                 log_http(logger, "stripe", method, path.split("?")[0], resp.status, started, payload=summary)
-                if resp.status >= 400:
-                    msg = (payload.get("error") or {}).get("message", str(payload)) if isinstance(payload, dict) else str(payload)
+                if not isinstance(payload, dict):
+                    raise StripeError("Unexpected Stripe response")
+                if resp.status >= 300:
+                    error = payload.get("error")
+                    msg = error.get("message", "Request failed") if isinstance(error, dict) else "Request failed"
                     raise StripeError(f"Stripe HTTP {resp.status}: {msg}")
                 return payload
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
             log_http(logger, "stripe", method, path.split("?")[0], f"NETWORK {exc.__class__.__name__}", started)
             raise StripeError(f"Stripe network error: {exc.__class__.__name__}") from exc
 
@@ -82,8 +85,5 @@ class StripeClient:
     async def get_checkout(self, session_id: str) -> dict:
         return await self._request("GET", f"/checkout/sessions/{session_id}")
 
-    async def expire_checkout(self, session_id: str) -> None:
-        try:
-            await self._request("POST", f"/checkout/sessions/{session_id}/expire")
-        except StripeError as exc:  # already completed/expired
-            logger.info("Could not expire checkout %s: %s", session_id, exc)
+    async def expire_checkout(self, session_id: str) -> dict:
+        return await self._request("POST", f"/checkout/sessions/{session_id}/expire")

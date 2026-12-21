@@ -1,21 +1,7 @@
-"""A pool of single-use payment cards for the Woolix services that need one (Panda, Burger King).
+"""Internal single-use card adapter. The live bot supplies no key or cards.
 
-The owner uploads a file with one card per line::
-
-    5187123456789324,11/31,123,19104        number, MM/YY (or MM/YYYY), CVV, billing ZIP
-
-Every real order takes the next unused card. Cards are encrypted at rest with
-``CARD_POOL_KEY`` (a Fernet key); the full number is only decrypted at the moment
-an order is placed and is never logged, shown or kept in memory afterwards.
-
-Card lifecycle::
-
-    available -> reserved (an order is placing it)
-                    |-- supplier rejected the request   -> available again
-                    |-- supplier accepted the job       -> used
-                    '-- unsure (network error, restart) -> burned
-    used --job later failed (maybe declined)--> burned
-    burned --owner runs /cardpool restore--> available
+Only masked metadata and a fingerprint go to SQLite. Encrypted input lives
+in memory until reservation and is discarded before any supplier call.
 """
 
 from __future__ import annotations
@@ -93,10 +79,11 @@ def make_key() -> str:
 
 
 class CardPool:
-    """Encrypted, single-use card storage on top of the shop database."""
+    """Ephemeral single-use credentials with masked records in the shop database."""
 
     def __init__(self, db, key: str = ""):
         self.db = db
+        self._pending: dict[int, bytes] = {}
         self._fernet = None
         self._key = key.encode() if key else b""
         if key:
@@ -116,9 +103,6 @@ class CardPool:
     def _fingerprint(self, number: str) -> str:
         return hmac.new(self._key, number.encode(), hashlib.sha256).hexdigest()
 
-    def _decrypt(self, blob: str) -> dict:
-        return json.loads(self._fernet.decrypt(blob.encode()))
-
     # ── adding / listing ────────────────────────────────────────────────
 
     def add_many(self, cards: list[dict]) -> tuple[int, int]:
@@ -133,9 +117,10 @@ class CardPool:
                 if c.execute("SELECT 1 FROM card_pool WHERE fingerprint = ?", (fp,)).fetchone():
                     dupes += 1
                     continue
-                blob = self._fernet.encrypt(json.dumps(card).encode()).decode()
-                c.execute("INSERT INTO card_pool(fingerprint, data, last4, expiry, status, created_at) VALUES(?,?,?,?,?,?)",
-                          (fp, blob, card["number"][-4:], f"{card['month']}/{card['year']}", AVAILABLE, now))
+                blob = self._fernet.encrypt(json.dumps(card).encode())
+                cur = c.execute("INSERT INTO card_pool(fingerprint, data, last4, expiry, status, created_at) VALUES(?,?,?,?,?,?)",
+                          (fp, "", card["number"][-4:], f"{card['month']}/{card['year']}", AVAILABLE, now))
+                self._pending[cur.lastrowid] = blob
                 added += 1
         return added, dupes
 
@@ -163,11 +148,11 @@ class CardPool:
             return None
         with self.db._tx() as c:
             while True:
-                row = c.execute("SELECT id, data FROM card_pool WHERE status = ? ORDER BY id LIMIT 1", (AVAILABLE,)).fetchone()
+                row = c.execute("SELECT id FROM card_pool WHERE status = ? ORDER BY id LIMIT 1", (AVAILABLE,)).fetchone()
                 if row is None:
                     return None
                 try:
-                    card = self._decrypt(row["data"])
+                    card = json.loads(self._fernet.decrypt(self._pending.pop(row["id"])))
                 except Exception:   # unreadable (wrong key): park it rather than loop forever
                     c.execute("UPDATE card_pool SET status = ? WHERE id = ?", (BURNED, row["id"]))
                     continue
@@ -175,12 +160,6 @@ class CardPool:
                           (RESERVED, order_id, time.time(), row["id"]))
                 card["id"] = row["id"]
                 return card
-
-    def release(self, card_id: int) -> None:
-        """The supplier never accepted the request, so the card is untouched."""
-        with self.db._tx() as c:
-            c.execute("UPDATE card_pool SET status = ?, order_id = NULL, used_at = NULL WHERE id = ? AND status = ?",
-                      (AVAILABLE, card_id, RESERVED))
 
     def mark(self, card_id: int, status: str) -> None:
         with self.db._tx() as c:
@@ -201,12 +180,7 @@ class CardPool:
 
     # ── admin ───────────────────────────────────────────────────────────
 
-    def restore(self, last4: str) -> int:
-        with self.db._tx() as c:
-            cur = c.execute("UPDATE card_pool SET status = ?, order_id = NULL WHERE last4 = ? AND status = ?",
-                            (AVAILABLE, last4, BURNED))
-            return cur.rowcount
-
     def clear_available(self) -> int:
         with self.db._tx() as c:
+            self._pending.clear()
             return c.execute("DELETE FROM card_pool WHERE status = ?", (AVAILABLE,)).rowcount

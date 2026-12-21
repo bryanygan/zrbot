@@ -12,21 +12,12 @@ GUILD_ID = os.getenv('GUILD_ID', '')
 OWNER_ID = int(os.getenv('OWNER_ID', '745694160002089130'))
 AUTHORIZED_IDS = {OWNER_ID, 1108031578208219326}
 
-# Vouch counter channels
-TARGET_CHANNEL_ID = os.getenv('TARGET_CHANNEL_ID', '1108034288986898458')
-NOTIFICATION_CHANNEL_ID = os.getenv('NOTIFICATION_CHANNEL_ID', '1377459975089295392')
-
 # Channel where every new message gets a ✅ and ❌ reaction added by the bot
 REACTION_CHANNEL_ID = os.getenv('REACTION_CHANNEL_ID', '1119390714686603385')
 
 # USPS API
 USPS_CONSUMER_KEY = os.getenv('USPS_CONSUMER_KEY', '')
 USPS_CONSUMER_SECRET = os.getenv('USPS_CONSUMER_SECRET', '')
-
-# Feature flag: when False, USPS tracking commands are not registered and the
-# tracking monitor is not started. Flip to True (or set TRACKING_ENABLED=1 in
-# .env) to bring tracking back online without code changes.
-TRACKING_ENABLED = os.getenv('TRACKING_ENABLED', '0') in ('1', 'true', 'True')
 
 # Shipping "From" address (for CSV generation)
 SHIP_FROM_NAME = 'ZR Fulfillment'
@@ -68,18 +59,6 @@ STRIPE_SECRET_KEY = os.getenv('STRIPE_SECRET_KEY', '')
 WOOLIX_API_KEY = os.getenv('WOOLIX_API_KEY', '')
 WOOLIX_API_BASE = os.getenv('WOOLIX_API_BASE', 'https://woolix.net')
 WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
-# Panda Express and Burger King need a payment card on every real order. Customers never
-# enter card details. Preferred: upload a pool of single-use cards with /cardpool add
-# (needs CARD_POOL_KEY, a Fernet key that encrypts them at rest; generate one with
-# python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())").
-# Fallback: one card for every order via WOOLIX_CARD_*. Set these as Railway variables only
-# and never commit them. The services stay hidden when neither is available.
-CARD_POOL_KEY = os.getenv('CARD_POOL_KEY', '')
-WOOLIX_CARD_NUMBER = os.getenv('WOOLIX_CARD_NUMBER', '')
-WOOLIX_CARD_MONTH = os.getenv('WOOLIX_CARD_MONTH', '')
-WOOLIX_CARD_YEAR = os.getenv('WOOLIX_CARD_YEAR', '')
-WOOLIX_CARD_CVV = os.getenv('WOOLIX_CARD_CVV', '')
-WOOLIX_CARD_ZIP = os.getenv('WOOLIX_CARD_ZIP', '')
 
 # Channel that holds the permanent shop dashboard message.
 SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')

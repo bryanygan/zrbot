@@ -60,7 +60,7 @@ SERVICES: dict[str, dict] = {
     "ellianos": {"prefix": "/ellianos/api/v1", "kind": "simple", "name": "Ellianos", "emoji": "\U0001f964",
                  "description": "A free welcome drink (up to $8), ready for pickup."},
     # Birthday gifts: the supplier needs a real card on every order, so these stay unavailable
-    # until WOOLIX_CARD_* is configured. The card is the owner's (customers never enter one).
+    # until a tokenized supplier flow is available.
     # Offers carry their own price tiers (cost = credits x $0.23125, plus Panda's paid extra).
     "panda": {"prefix": "/panda/api/v1", "kind": "simple", "name": "Panda Express", "emoji": "\U0001f961",
               "description": "A free entree, appetizer or base plus a small extra, ready for pickup.",

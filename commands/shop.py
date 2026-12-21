@@ -871,25 +871,63 @@ class Shop:
             except Exception:
                 logger.exception("Nova reconcile failed")
 
+    async def _stripe_state(self, p: dict, *, close: bool = False) -> str:
+        """Only a matching, explicitly expired and unpaid checkout is safe to retire."""
+        sid = p.get("stripe_session_id")
+        if not sid:
+            return "unknown"
+
+        def matches(session):
+            return (isinstance(session, dict) and session.get("id") == sid
+                    and session.get("client_reference_id") == p["code"]
+                    and session.get("currency") == "usd"
+                    and session.get("amount_total") == p["charge_cents"])
+
+        try:
+            session = await self.stripe.get_checkout(sid)
+            if (close and matches(session) and session.get("status") == "open"
+                    and session.get("payment_status") == "unpaid"):
+                try:
+                    session = await self.stripe.expire_checkout(sid)
+                except StripeError:
+                    # A concurrent payment or a lost response can both cause this.
+                    session = await self.stripe.get_checkout(sid)
+        except StripeError:
+            logger.warning("Stripe state unavailable for payment %s", p["id"])
+            return "unknown"
+
+        if not matches(session):
+            await self.alert_owner(f"stripe-mismatch-{p['id']}",
+                                   f"⚠️ Stripe details do not match payment #{p['id']}. Check before crediting.",
+                                   cooldown=3600)
+            return "unknown"
+        if session.get("payment_status") == "paid":
+            await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
+                                        email_summary=f"Stripe session {sid}")
+            return "paid"
+        if session.get("status") == "expired" and session.get("payment_status") == "unpaid":
+            return "expired"
+        return "unknown"
+
+    async def can_retire_payment(self, p: dict) -> bool:
+        if p["method"] != "card":
+            return True
+        return await self._stripe_state(p, close=True) == "expired"
+
     async def _check_stripe(self) -> None:
         if not self.stripe.configured:
             return
         now = time.time()
-        for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING, sdb.REVIEW, sdb.CANCELLED, sdb.EXPIRED],
-                                              since=now - LATE_EMAIL_WINDOW_SECONDS):
+        # Never age out unresolved checkouts during a provider outage.
+        candidates = self.db.payments_with_status(sdb.ACTIVE_PAYMENT_STATUSES)
+        candidates += self.db.payments_with_status([sdb.CANCELLED, sdb.EXPIRED, sdb.DENIED],
+                                                   since=now - LATE_EMAIL_WINDOW_SECONDS)
+        for p in candidates:
             if p["method"] != "card" or not p.get("stripe_session_id"):
                 continue
-            if p["status"] in (sdb.CANCELLED, sdb.EXPIRED) and now - (p["resolved_at"] or p["expires_at"]) > 86400:
-                continue  # closed long ago; Stripe sessions can't be paid after they expire
-            try:
-                session = await self.stripe.get_checkout(p["stripe_session_id"])
-            except StripeError as exc:
-                logger.warning("Stripe check failed for %s: %s", p["code"], exc)
+            if p["status"] not in sdb.ACTIVE_PAYMENT_STATUSES and now - (p["resolved_at"] or p["expires_at"]) > 86400:
                 continue
-            if session.get("payment_status") == "paid":
-                await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
-                                            email_summary=f"Stripe session {session.get('id')}")
-            elif session.get("status") == "expired" and p["status"] in (sdb.AWAITING, sdb.CHECKING):
+            if await self._stripe_state(p) == "expired" and p["status"] in (sdb.AWAITING, sdb.CHECKING):
                 if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.EXPIRED, resolved_at=time.time()):
                     if p["status"] == sdb.CHECKING:
                         await self.dm(p["user_id"], embed=self.payment_embed(self.db.get_payment(p["id"])))
@@ -1036,8 +1074,8 @@ class Shop:
         verify_seconds = s["verify_timeout_minutes"] * 60
         for p in self.db.payments_with_status([sdb.AWAITING, sdb.CHECKING]):
             if p["method"] == "card":
-                # Stripe is authoritative; expire a little after the session would have.
-                if now > p["expires_at"] + 300 and p["status"] == sdb.AWAITING:
+                # Only an interrupted creation without a checkout link can expire locally.
+                if not p.get("stripe_session_id") and now > p["expires_at"] + 300 and p["status"] == sdb.AWAITING:
                     self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.EXPIRED, resolved_at=now)
                 continue
             if p["status"] == sdb.AWAITING and now > p["expires_at"]:
@@ -1201,6 +1239,8 @@ class Shop:
             logger.info("Could not update owner review message: %s", exc)
 
     async def deny_payment(self, p: dict, actor_id: int, reason: str | None) -> bool:
+        if not await self.can_retire_payment(p):
+            return False
         note = reason or "Payment could not be verified."
         ok = self.db.transition_payment(
             p["id"], [sdb.AWAITING, sdb.CHECKING, sdb.REVIEW, sdb.EXPIRED, sdb.CANCELLED], sdb.DENIED,
@@ -1209,8 +1249,6 @@ class Shop:
         if not ok:
             return False
         p = self.db.get_payment(p["id"])
-        if p["method"] == "card" and p.get("stripe_session_id"):
-            await self.stripe.expire_checkout(p["stripe_session_id"])
         await self.dm(p["user_id"], embed=self.payment_embed(p))
         await self.update_owner_message(p, f"❌ Denied by <@{actor_id}>: {note}", COLOR_ERR)
         await self.log(f"❌ Top up `{p['code']}` for <@{p['user_id']}> denied by <@{actor_id}>: {note}")
@@ -1761,29 +1799,35 @@ class Shop:
         if limit and not is_admin(interaction.user.id) and self.db.count_payments_since(interaction.user.id, now - 3600) >= limit:
             return await _safe_respond(interaction, "You've started too many top ups recently. Please wait a bit and try again.")
         await interaction.response.defer()
-        window = int(s["payment_window_minutes"]) * 60
-        if method == "card":
-            charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
-            expires = now + max(window, 31 * 60)
-            p = self.db.create_payment(interaction.user.id, "card", amount, charge, expires, intent)
-            channel_part = f"{interaction.guild_id}/{SHOP_CHANNEL_ID}" if interaction.guild_id and SHOP_CHANNEL_ID else "@me"
-            try:
-                session = await self.stripe.create_checkout(
-                    amount_cents=charge, product_name=f"Wallet top up {fmt(amount)}", reference=p["code"],
-                    metadata={"payment_id": p["id"], "code": p["code"], "discord_user_id": interaction.user.id},
-                    success_url=f"https://discord.com/channels/{channel_part}", expires_at=int(expires),
-                )
-            except StripeError as exc:
-                self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time(),
-                                           resolution_note="Stripe checkout failed")
-                await self.alert_owner("stripe-fail", f"⚠️ **Shop:** Stripe checkout failed: `{exc}`", cooldown=1800)
-                embed = discord.Embed(title="Card payments unavailable",
-                                      description="Card payments aren't working right now. Please pick another method.",
-                                      color=COLOR_ERR)
-                return await interaction.edit_original_response(embed=embed, view=None)
-            self.db.update_payment(p["id"], stripe_session_id=session["id"], stripe_url=session["url"])
-        else:
-            p = self.db.create_payment(interaction.user.id, method, amount, amount, now + window, intent)
+        # Defer yields to other button clicks and the shutdown handler.
+        if self.draining:
+            return await interaction.edit_original_response(content=UPDATING_MESSAGE, embed=None, view=None)
+        if self.db.active_payment_for_user(interaction.user.id):
+            return await self.open_topup(interaction, edit=True)
+        async with self.critical():
+            window = int(s["payment_window_minutes"]) * 60
+            if method == "card":
+                charge = card_charge_cents(amount, s["card_fee_percent"], s["card_fee_fixed_cents"])
+                expires = now + max(window, 31 * 60)
+                p = self.db.create_payment(interaction.user.id, "card", amount, charge, expires, intent)
+                channel_part = f"{interaction.guild_id}/{SHOP_CHANNEL_ID}" if interaction.guild_id and SHOP_CHANNEL_ID else "@me"
+                try:
+                    session = await self.stripe.create_checkout(
+                        amount_cents=charge, product_name=f"Wallet top up {fmt(amount)}", reference=p["code"],
+                        metadata={"payment_id": p["id"], "code": p["code"], "discord_user_id": interaction.user.id},
+                        success_url=f"https://discord.com/channels/{channel_part}", expires_at=int(expires),
+                    )
+                except StripeError as exc:
+                    self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time(),
+                                               resolution_note="Stripe checkout failed")
+                    await self.alert_owner("stripe-fail", f"⚠️ **Shop:** Stripe checkout failed: `{exc}`", cooldown=1800)
+                    embed = discord.Embed(title="Card payments unavailable",
+                                          description="Card payments aren't working right now. Please pick another method.",
+                                          color=COLOR_ERR)
+                    return await interaction.edit_original_response(embed=embed, view=None)
+                self.db.update_payment(p["id"], stripe_session_id=session["id"], stripe_url=session["url"])
+            else:
+                p = self.db.create_payment(interaction.user.id, method, amount, amount, now + window, intent)
         p = self.db.get_payment(p["id"])
         await interaction.edit_original_response(embed=self.payment_embed(p), view=self.payment_view(p))
         await self.log(f"\U0001f9fe Top up requested `{p['code']}`: <@{p['user_id']}> {fmt(p['charge_cents'])} via {self.method_label(method, s)}")
@@ -1813,22 +1857,19 @@ class Shop:
         if not p or p["user_id"] != interaction.user.id:
             return await _safe_respond(interaction, "This isn't your payment.")
         await interaction.response.defer()
-        if p["method"] == "card" and p.get("stripe_session_id") and p["status"] in (sdb.AWAITING, sdb.CHECKING):
-            # They may have paid seconds ago: never cancel a paid checkout.
-            try:
-                session = await self.stripe.get_checkout(p["stripe_session_id"])
-            except StripeError:
-                session = {}
-            if session.get("payment_status") == "paid":
-                await self.complete_payment(p, p["amount_cents"], resolved_by=None, note="Stripe card payment",
-                                            email_summary=f"Stripe session {session.get('id')}")
-                p = self.db.get_payment(payment_id)
-                return await interaction.edit_original_response(embed=self.payment_embed(p), view=None)
-        if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time()):
-            if p["method"] == "card" and p.get("stripe_session_id"):
-                await self.stripe.expire_checkout(p["stripe_session_id"])
-        p = self.db.get_payment(payment_id)
         note = None
+        if p["status"] in (sdb.AWAITING, sdb.CHECKING):
+            if await self.can_retire_payment(p):
+                self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.CANCELLED, resolved_at=time.time())
+            else:
+                note = "Cancellation could not be confirmed. Do not pay again. Check your status or contact staff."
+        p = self.db.get_payment(payment_id)
+        if p["status"] == sdb.COMPLETED:
+            note = None
+        elif note:
+            embed = discord.Embed(title="Payment status pending", description=note, color=COLOR_WARN)
+            embed.set_footer(text=f"Code {p['code']}")
+            return await interaction.edit_original_response(embed=embed, view=None)
         if p["status"] == sdb.CANCELLED:
             note = "If you already sent money, contact staff with your code."
         await interaction.edit_original_response(embed=self.payment_embed(p, note=note), view=self.payment_view(p))
@@ -2248,7 +2289,7 @@ class DenyModal(discord.ui.Modal, title="Deny payment"):
         p = shop.db.get_payment(self.pid)
         await interaction.response.defer(ephemeral=True, thinking=True)
         ok = await shop.deny_payment(p, interaction.user.id, self.reason.value.strip() or None)
-        await interaction.followup.send("❌ Denied." if ok else "Already handled.", ephemeral=True)
+        await interaction.followup.send("❌ Denied." if ok else "No denial recorded. Check the payment status before retrying.", ephemeral=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2277,6 +2318,5 @@ def setup(bot: commands.Bot) -> Shop:
     shop_logs.setup(bot, _shop)
     service_channels.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)
-    woolix_shop.setup_cardpool(bot, _shop)
     logger.info("Shop registered (wallet + admin commands)")
     return _shop

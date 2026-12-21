@@ -83,6 +83,9 @@ class TestShopUtils(unittest.TestCase):
         self.assertEqual(parse_money("$12.5"), 1250)
         self.assertEqual(parse_money("7"), 700)
         self.assertEqual(parse_money("1,000.00"), 100000)
+        self.assertEqual(parse_money("$1,000,000.25"), 100000025)
+        for invalid in ("10,50", "1,00,000", ",5", "10,", "1,,000", "0,001", "$1,2345"):
+            self.assertIsNone(parse_money(invalid))
         self.assertIsNone(parse_money("abc"))
         self.assertIsNone(parse_money("1.234"))
         self.assertIsNone(parse_money("-5"))
@@ -670,7 +673,10 @@ class TestCommandSchemas(unittest.TestCase):
         for cmd in bot.bot.tree.get_commands():
             cmd.to_dict(bot.bot.tree)
             names.add(cmd.name)
-        for expected in ("payments", "prinpayments", "wallet", "shopadmin", "balance", "setbalance", "addbalance", "refund", "orders", "stock", "payment"):
+        self.assertFalse(names.intersection({"backfill", "checkvouches", "setvouches", "clearvouches",
+                                             "leaderboard", "track", "trackinglist", "trackdata", "cardpool"}))
+        self.assertFalse(hasattr(bot.bot, "tracking_monitor"))
+        for expected in ("Convert Address to CSV", "qc", "payments", "prinpayments", "wallet", "shopadmin", "balance", "setbalance", "addbalance", "refund", "orders", "stock", "payment"):
             self.assertIn(expected, names)
 
 
@@ -773,10 +779,12 @@ class TestWalletExploits(TestShopFlows):
     async def test_card_cancel_after_paying_still_credits(self):
         self.shop.stripe = MagicMock()
         self.shop.stripe.configured = True
-        self.shop.stripe.get_checkout = AsyncMock(return_value={"id": "cs_1", "payment_status": "paid"})
         self.shop.stripe.expire_checkout = AsyncMock()
         p = self.db.create_payment(42, "card", 1000, 1060, time.time() + 600)
         self.db.update_payment(p["id"], stripe_session_id="cs_1")
+        self.shop.stripe.get_checkout = AsyncMock(return_value={
+            "id": "cs_1", "payment_status": "paid", "client_reference_id": p["code"],
+            "currency": "usd", "amount_total": 1060, "status": "complete"})
         inter = MagicMock()
         inter.user.id = 42
         inter.response.defer = AsyncMock()
@@ -789,9 +797,11 @@ class TestWalletExploits(TestShopFlows):
     async def test_late_stripe_payment_on_cancelled_request_is_credited(self):
         self.shop.stripe = MagicMock()
         self.shop.stripe.configured = True
-        self.shop.stripe.get_checkout = AsyncMock(return_value={"id": "cs_2", "payment_status": "paid"})
         p = self.db.create_payment(42, "card", 1000, 1060, time.time() + 600)
         self.db.update_payment(p["id"], stripe_session_id="cs_2")
+        self.shop.stripe.get_checkout = AsyncMock(return_value={
+            "id": "cs_2", "payment_status": "paid", "client_reference_id": p["code"],
+            "currency": "usd", "amount_total": 1060, "status": "complete"})
         self.db.transition_payment(p["id"], [sdb.AWAITING], sdb.CANCELLED, resolved_at=time.time())
         await self.shop._check_stripe()
         self.assertEqual(self.db.get_balance(42), 1000)

@@ -335,6 +335,9 @@ class ShopDB:
                     created_at REAL NOT NULL,
                     used_at REAL
                 );
+                -- Legacy encrypted records included CVVs. Keep masked audit metadata only.
+                UPDATE card_pool SET data = '' WHERE data != '';
+                UPDATE card_pool SET status = 'burned' WHERE status = 'available';
                 CREATE INDEX IF NOT EXISTS card_pool_status ON card_pool(status, id);
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

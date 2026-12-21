@@ -562,6 +562,15 @@ class TestCardPool(unittest.TestCase):
     def tearDown(self):
         self.db._conn.close()
 
+    def test_upgrade_removes_legacy_credentials_and_retains_masked_history(self):
+        self.db._conn.execute("UPDATE card_pool SET data = 'legacy-blob'")
+        self.db._conn.execute("UPDATE card_pool SET status = 'used' WHERE id = 1")
+        self.db._migrate()
+        self.assertEqual(self.pool.available_count(), 0)
+        self.assertEqual(self.pool.counts()[cp.USED], 1)
+        self.assertEqual(self.pool.counts()[cp.BURNED], 2)
+        self.assertTrue(all(r["data"] == "" for r in self.db._query("SELECT data FROM card_pool")))
+
     def test_encrypted_at_rest(self):
         raw = "\n".join(str(tuple(r)) for r in self.db._query("SELECT * FROM card_pool"))
         for secret in ("5187123456789324", "5443123456789560", "4567"):
@@ -581,16 +590,13 @@ class TestCardPool(unittest.TestCase):
         self.pool.mark(card["id"], cp.USED)
         self.assertEqual(self.pool.add_many(parse_cards(POOL_FILE)[0]), (0, 3))
 
-    def test_release_burn_restore_and_clear(self):
+    def test_no_stored_credentials_or_reuse_after_attempt(self):
+        self.assertTrue(all(r["data"] == "" for r in self.db._query("SELECT data FROM card_pool")))
         card = self.pool.reserve(1)
-        self.pool.release(card["id"])
-        self.assertEqual(self.pool.counts()[cp.AVAILABLE], 3)
-        card = self.pool.reserve(2)
+        self.assertNotIn(card["id"], self.pool._pending)
         self.pool.mark(card["id"], cp.BURNED)
-        self.assertEqual(self.pool.counts()[cp.BURNED], 1)
-        self.assertEqual(self.pool.restore("9324"), 1)
-        self.assertEqual(self.pool.restore("9324"), 0)
-        self.assertEqual(self.pool.clear_available(), 3)
+        self.assertEqual(self.pool.clear_available(), 2)
+        self.assertFalse(self.pool._pending)
 
     def test_settle_stale_reservations(self):
         self.pool.reserve(10)
@@ -634,12 +640,12 @@ class TestPooledOrders(TestCardFlows):
         self.assertEqual(self.fake.cards_sent, [None])
         self.assertEqual(self.pool.available_count(), 3)
 
-    async def test_supplier_rejection_releases_the_card(self):
+    async def test_supplier_rejection_retires_the_card(self):
         self.db.adjust_balance(42, 1000, "topup")
         self.fake.place_error = WoolixError(429, "slow down")
         out = await self.shop.woolix.place(self.user, self.bk_sess())
         self.assertFalse(out.ok)
-        self.assertEqual(self.pool.counts()[cp.AVAILABLE], 3)
+        self.assertEqual(self.pool.counts()[cp.AVAILABLE], 2)
         self.assertEqual(self.db.get_balance(42), 1000)
 
     async def test_unclear_outcomes_burn_the_card(self):
@@ -1001,7 +1007,7 @@ class TestRegistration(unittest.TestCase):
             cmd.to_dict(bot.bot.tree)
             names.add(cmd.name)
         self.assertIn("woolixcheck", names)
-        self.assertIn("cardpool", names)
+        self.assertNotIn("cardpool", names)
 
 
 class TestViews(WoolixFlowCase):

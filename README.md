@@ -1,54 +1,10 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food and restaurant pickup orders via Woolix, Wingstop / Raising Cane's / Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
+A Discord bot created for ZRServer for QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food and restaurant pickup orders via Woolix, Wingstop / Raising Cane's / Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
 
 ## Features
 
-### Vouch Counter
-
-- Automatically counts vouches when users post images in a designated channel
-- Sends notifications to a configured channel when a user receives a new vouch
-- Backfill support to count vouches from existing messages
-
-**Commands:**
-
-| Command | Description | Permission |
-|---------|-------------|------------|
-| `/checkvouches [user]` | Check your vouch count (or another user's) | Everyone (others require Manage Guild) |
-| `/setvouches <user> <count>` | Override a user's vouch count | Administrator |
-| `/clearvouches [user]` | Clear vouches for a user or all users | Administrator |
-| `/leaderboard [limit]` | Show top vouch earners | Everyone |
-| `/backfill` | Recount vouches from message history | Manage Guild |
-
-### USPS Package Tracking (optional — gated by `TRACKING_ENABLED`)
-
-- Real-time package tracking via the USPS API
-- Live-updating embeds that automatically edit with the latest status on each poll cycle
-- Rich embeds with progress bar, tracking history, route, current location, and ETA countdown
-- Package labels/nicknames shown in embeds (e.g., "Jordan 4s for @user")
-- Smart input parsing: accepts `Name : TrackingNumber` format for automatic labeling
-- DM support: static embeds in user-to-user DMs with opt-in live updates via bot DM
-- "Confirm Received" button on delivered packages prompting customers to leave a vouch
-- "Get Live Updates" / "Stop Live Updates" buttons for customer-controlled DM tracking
-- Automatic DM notifications to owner for deliveries, alerts, and status changes
-- 3-tier priority polling: high (10 min), normal (30 min), low (60 min)
-- Activity logging to a Discord channel (new tracks, deliveries, status changes, errors)
-- Shipping statistics with historical delivery data
-- Auto-removal of delivered/returned packages after notification
-- Periodic backups of tracking data (every 6 hours, keeps last 10)
-- Graceful shutdown with state save
-
-**Commands:**
-
-| Command | Description | Permission |
-|---------|-------------|------------|
-| `/track <tracking_number> [user] [label]` | Start tracking a package (supports `Name : TN` format) | Authorized users |
-| `/bulktrack <tracking_numbers> [user]` | Track multiple packages at once (comma, space, or `Name : TN` format) | Authorized users |
-| `/untrack <tracking_number>` | Stop tracking a package | Authorized users |
-| `/trackinglist` | Show all tracked packages (paginated, 8 per page) | Authorized users |
-| `/trackinfo <tracking_number>` | Get current tracking details for any tracking number | Authorized users |
-| `/trackrefresh [tracking_number] [user]` | Force refresh all, one, or a user's packages | Authorized users |
-| `/stats` | Show shipping statistics (active, delivered, avg delivery time) | Authorized users |
+The [retired vouch and USPS tracking code](archive/vouches-usps/) is available for reference.
 
 ### Yupoo QC Images
 
@@ -93,6 +49,10 @@ A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC
 - `/shopadmin` dashboard: prices and costs (with a "markup × cost" tool), services, payment handles, top-up limits (including the card minimum), card fee, timeouts, open/close the shop, pending payments, stats and profit (including `/prinpayments` totals)
   - **Services**: one menu turns services on/off, a second opens a per-service screen to toggle that service and its individual offers. ⚠️ marks a service that is on but hidden because it's missing its Woolix key or card.
 
+Enter USD amounts with a decimal point, such as `10.50`. Thousands separators must be grouped, as in `1,000.00`. The bot rejects `10,50`.
+
+Stripe card payments require a matching session ID, payment code, currency and fee-inclusive total. If Stripe cannot confirm a cancellation, wait for the status check or ask staff before paying again.
+
 #### Payment email security
 
 Only real payment notifications can credit money. An email must pass every check, or it goes to the owner for manual review instead of auto-crediting:
@@ -136,15 +96,7 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 - Supplier text is untrusted: redirects are never followed (a redirect would resend the card), the API base must be `https://`, card-shaped digits and CVVs are redacted from anything the API returns, and receipts are reduced to known/harmless fields before being stored or shown.
 - oh-my-otp (CVS) orders interrupted by a restart are replayed on startup with their original idempotency keys, so already-bought chunks aren't charged twice. Ones older than an hour are held for you instead.
 - `/woolixcheck <service> <zip>` (admins) walks the whole flow as a free dry run: no food, no credits. Run it for each service after deploying.
-- **Panda Express and Burger King** are birthday gifts and need a payment card on every real order. Customers never enter card details; you supply a **pool of single-use cards** and each order takes the next one.
-  - Set `CARD_POOL_KEY` in Railway (generate with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` and keep a backup: cards are stored encrypted and unreadable without it).
-  - `/cardpool add file:<cards.txt>` (admins) uploads cards, one per line as `number,MM/YY,CVV,ZIP`, e.g. `5187123456789324,11/31,123,19104`. Bad, expired and duplicate lines are reported by line number without echoing card data. Cards are skipped if already in the pool, even if used.
-  - `/cardpool status` shows counts and the last 4 digits only. `/cardpool restore <last4>` puts a burned card back. `/cardpool clear` deletes unused cards.
-  - A card is **used** once Woolix accepts the order, **released** if Woolix rejects the request outright (bad key, no credits, rate limit), and **burned** if the job later fails or the outcome is unclear (it may have been declined; check it, then restore it). You're warned when 3 or fewer remain; with none left the services hide and orders are refunded.
-  - Fallback: if the pool is empty, a single card in `WOOLIX_CARD_NUMBER`/`_MONTH`/`_YEAR`/`_CVV`/`_ZIP` is used for every order. Prefer a virtual card with a spend limit.
-  - The card is only sent with real orders (never dry runs), never logged, and the full number is only decrypted at the moment an order is placed. Discord keeps uploaded attachments, so delete the file from your device afterwards.
-  - Panda: the customer picks a gift and a side (only sides $2.50 or less); the side is charged to your card (about $2.94 total), so it sells at $5.99 against a $3.40 cost. The receipt includes the pool account email and password.
-  - Burger King: burgers and sandwiches are 6 credits ($2.75 sell, $1.39 cost), soft serve is 4 credits ($1.85 sell, $0.93 cost). The order total is $0.00; the card is only required by the supplier.
+- Panda Express and Burger King remain unavailable pending tokenized supplier payments. Do not upload cards to Discord. Customer card top-ups continue through Stripe Checkout.
 - **Whataburger** (free sandwich, 2 credits, $1.00), **7 Brew** (free Large drink, any flavor, 2 credits, $1.00), **Pizza Hut** (1-topping Personal Pan Pizza, 4 credits, $1.85), **Nothing Bundt Cakes** (Bundtlet, ready at the bakery's next pickup window, 4 credits, $1.85). No card needed. Start **disabled**.
 - **Chick-fil-A**: today's catalog (it changes daily), priced in two tiers by Woolix's credit cost: Item (up to 4 credits) $1.85, Meal (5–8 credits) $3.50; pricier items are hidden. The receipt DM has the pickup QR code and an **I'm here** button the customer presses on arrival so the kitchen starts the order. 7 Brew receipts include a QR code too.
 - Every Woolix order records its real cost from the credits Woolix reports it used.
@@ -233,7 +185,7 @@ Secrets are redacted before anything is written: the values of every secret envi
 
 - Python 3.10+
 - A Discord bot token
-- USPS API credentials (optional, for tracking/address features)
+- USPS API credentials (optional, for address validation)
 
 ### Environment Variables
 
@@ -245,17 +197,8 @@ CLIENT_ID=your_bot_client_id
 GUILD_ID=your_guild_id
 OWNER_ID=your_discord_user_id
 
-TARGET_CHANNEL_ID=channel_for_vouch_images
-NOTIFICATION_CHANNEL_ID=channel_for_vouch_notifications
-
 USPS_CONSUMER_KEY=your_usps_consumer_key
 USPS_CONSUMER_SECRET=your_usps_consumer_secret
-
-# Optional: enable USPS tracking (disabled by default)
-TRACKING_ENABLED=1
-
-# Optional: TrackingMore API fallback for tracking
-TRACKINGMORE_API_KEY=your_trackingmore_api_key
 
 # Optional: persistent data directory (e.g., Railway Volume mount)
 DATA_PATH=/path/to/persistent/data
@@ -291,10 +234,6 @@ STRIPE_SECRET_KEY=sk_live_...
 
 # Shop: optional extra admins (comma-separated Discord user IDs)
 SHOP_ADMIN_IDS=
-
-# Woolix Panda Express / Burger King cards (see "Free food orders")
-CARD_POOL_KEY=
-# WOOLIX_CARD_NUMBER= WOOLIX_CARD_MONTH= WOOLIX_CARD_YEAR= WOOLIX_CARD_CVV= WOOLIX_CARD_ZIP=   (optional fallback card)
 
 ```
 
@@ -347,20 +286,17 @@ zrbot/
 │   ├── balance_board.py      # Always-on supplier balance message
 │   ├── nova_shop.py          # Nova Labs pickup / Black Rock flow (cart code, review, confirm, reconcile)
 │   ├── service_channels.py   # /shopchannels: one channel + message + buttons per service
-│   ├── tracking.py           # /track, /bulktrack, /untrack, /trackinglist, etc.
 │   └── yupoo.py              # /qc — Yupoo QC image fetching
 ├── utils/
 │   ├── address_parser.py     # Address parsing and USPS validation
 │   ├── otp_client.py         # oh-my-otp API client
 │   ├── lifecycle.py          # SIGTERM-aware runner: drain the shop, then disconnect
-│   ├── card_pool.py          # Encrypted single-use card pool for Panda / Burger King
 │   ├── payment_verifier.py   # Payment email parsing, sender auth, DKIM recipient binding
 │   ├── shop_db.py            # SQLite wallets, ledger, payments, payment requests, orders, settings
 │   ├── shop_utils.py         # Money formatting, card fees, payment links
 │   ├── stripe_client.py      # Stripe Checkout client
 │   ├── woolix_client.py      # Woolix Order API client
 │   ├── nova_client.py        # Nova Labs API client
-│   ├── tracking_monitor.py   # USPS polling, embeds, and notifications
 │   └── yupoo.py              # Yupoo album scraper and image downloader
 ├── tests/
 │   ├── test_shop.py          # Wallet, payment email security, /prinpayments and purchase tests
@@ -372,10 +308,6 @@ zrbot/
 │   ├── fixtures/             # Sanitized real payment emails used by test_shop.py
 │   ├── test_yupoo.py         # Unit tests for Yupoo scraper
 │   └── test_yupoo_live.py    # Live integration tests against real Yupoo albums
-├── assets/                   # Static assets (USPS logos)
-└── data/                     # Auto-created runtime data (gitignored)
-    ├── vouches.json
-    ├── tracking.json
-    ├── stats.json
-    └── backups/              # Periodic tracking backups
+├── archive/                  # Inactive reference files
+└── data/                     # Runtime database and logs (gitignored)
 ```
