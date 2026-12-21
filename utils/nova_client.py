@@ -33,10 +33,22 @@ STATUSES = ("preparing", "review", "placing") + FINAL
 # Failures where the store may have taken the order anyway: never refund these blindly.
 UNCLEAR_CODES = {"placement_unknown", "placement_unconfirmed"}
 
-# Shop service key -> Nova path prefix and display details. Five Guys, Carl's Jr., Hardee's, Smoothie King,
-# Red Robin and Cold Stone moved to Woolix Food Pickup (cheaper); Nova keeps Wingstop, Raising Cane's and Black Rock. "kind" is "pickup" (priced as a % of the food total)
-# or "drink" (Black Rock: one drink, flat fee, so a flat price).
+# Shop service key -> Nova path prefix and display details. "kind" is "pickup" (priced as a % of the food total)
+# or "drink" (Black Rock: one drink, flat fee, so a flat price). The restaurants Woolix also sells (see
+# utils.shop_db.SWITCHABLE) can be moved between the two suppliers in /shopadmin -> Services -> Suppliers.
 SERVICES: dict[str, dict] = {
+    "fiveguys": {"prefix": "/fg", "name": "Five Guys", "emoji": "\U0001f354", "kind": "pickup",
+                 "description": "Burgers, fries and shakes for pickup."},
+    "carlsjr": {"prefix": "/cj", "name": "Carl's Jr.", "emoji": "\u2b50", "kind": "pickup",
+                "description": "Burgers, combos and sides for pickup."},
+    "hardees": {"prefix": "/hd", "name": "Hardee's", "emoji": "\U0001f953", "kind": "pickup",
+                "description": "Burgers, chicken and breakfast for pickup."},
+    "smoothieking": {"prefix": "/sk", "name": "Smoothie King", "emoji": "\U0001f964", "kind": "pickup",
+                     "description": "Smoothies and bowls for pickup."},
+    "redrobin": {"prefix": "/rr", "name": "Red Robin", "emoji": "\U0001f35f", "kind": "pickup",
+                 "description": "Burgers and sides for pickup."},
+    "coldstone": {"prefix": "/cs", "name": "Cold Stone", "emoji": "\U0001f366", "kind": "pickup",
+                  "description": "Ice cream creations, shakes and cakes for pickup."},
     "wingstop": {"prefix": "/ws", "name": "Wingstop", "emoji": "\U0001f357", "kind": "pickup",
                  "description": "Wings, tenders and sides for pickup."},
     "canes": {"prefix": "/cn", "name": "Raising Cane's", "emoji": "\U0001f414", "kind": "pickup",

@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("zrbot.shop.nova")
 
 OFFER_KEY = "1"
+PROVIDER = "nova"
 REVIEW_SECONDS = 270            # Nova holds a review for 5 minutes; our buttons stop a little earlier
 START_WAIT_SECONDS = 100        # how long the customer's screen waits for a review
 CRITICAL_CONFIRM_WAIT = 25      # a deploy waits this long for a confirm before leaving it to the reconciler
@@ -130,6 +131,8 @@ class NovaShop:
             return "The shop is temporarily closed. Please try again later."
         if self.shop.draining:
             return _shop_mod().UPDATING_MESSAGE
+        if svc and svc.get("enabled") and svc.get("provider") == "woolix":   # moved in /shopadmin -> Suppliers
+            return ("This restaurant just switched ordering systems. Press **Order** in its channel again to start over." + NOT_CHARGED)
         if not is_nova(svc) or not svc.get("enabled") or not off or not off.get("enabled"):
             return "That isn't available right now."
         if not self.service_ready(key):
@@ -333,7 +336,8 @@ class NovaShop:
             try:
                 if self.shop.draining:
                     return NovaOutcome(False, "Updating", _shop_mod().UPDATING_MESSAGE)
-                order = self.shop.db.create_order_and_charge(user.id, review.service_key, OFFER_KEY, 1, price)
+                order = self.shop.db.create_order_and_charge(user.id, review.service_key, OFFER_KEY, 1, price,
+                                                             provider="nova")
                 if order is None:
                     return NovaOutcome(False, "Not enough funds", "Your wallet changed. Please check again.", reconfirm=True)
                 self.shop.db.set_order_tracking(order["id"], [review.nova_id])
@@ -457,7 +461,7 @@ class NovaShop:
         if not self.configured:
             return
         now = time.time()
-        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys):
+        for order in self.shop.db.orders_with_status(sdb.ORDER_PROCESSING, self.service_keys, provider=PROVIDER):
             oid = order["id"]
             if oid in self._active:
                 continue

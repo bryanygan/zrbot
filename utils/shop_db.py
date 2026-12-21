@@ -124,7 +124,30 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # Woolix services: one offer each ("1"; Burger King has two price tiers), so /shopadmin pricing
 # and enable toggles work unchanged. They start disabled with a placeholder price;
 # cost_cents is 2 credits at $185 per 800 credits; edit it in /shopadmin if your rate changes.
+# Restaurants both suppliers sell: /shopadmin -> Services -> Suppliers moves them between the two. Each one
+# starts on its default supplier; the admin's pick is saved as "provider_choice".
+SWITCHABLE: tuple[str, ...] = tuple(k for k in WOOLIX_SERVICES if k in NOVA_SERVICES)
+PROVIDERS = ("woolix", "nova")
+_DEFAULT_PROVIDER = {"wingstop": "nova"}   # the rest of SWITCHABLE start on Woolix
+
+
+def default_provider(key: str) -> str | None:
+    if key in SWITCHABLE:
+        return _DEFAULT_PROVIDER.get(key, "woolix")
+    if key in WOOLIX_SERVICES:
+        return "woolix"
+    if key in NOVA_SERVICES:
+        return "nova"
+    return None
+
+
+def provider_spec(key: str, provider: str) -> dict | None:
+    return (WOOLIX_SERVICES if provider == "woolix" else NOVA_SERVICES if provider == "nova" else {}).get(key)
+
+
 for _key, _spec in WOOLIX_SERVICES.items():
+    if default_provider(_key) != "woolix":
+        continue
     DEFAULT_SETTINGS["services"][_key] = {
         "name": _spec["name"],
         "emoji": _spec["emoji"],
@@ -146,6 +169,8 @@ for _key, _spec in WOOLIX_SERVICES.items():
 # They start disabled.
 NOVA_PICKUP_PERCENT = 40
 for _key, _spec in NOVA_SERVICES.items():
+    if default_provider(_key) != "nova":
+        continue
     _offer = ({"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
               if _spec["kind"] == "pickup" else
               {"label": "Drink", "price_cents": 300, "cost_cents": 150, "enabled": True})
@@ -329,6 +354,12 @@ class ShopDB:
                 );
                 """
             )
+            # Which supplier placed an order, so a service moved between Woolix and Nova keeps its old orders
+            # with the supplier that has them. Older rows are filled in from what each supplier saves.
+            if "provider" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(orders)")}:
+                self._conn.execute("ALTER TABLE orders ADD COLUMN provider TEXT")
+            self._conn.execute("UPDATE orders SET provider = 'nova' WHERE provider IS NULL AND items LIKE '%\"nova_id\"%'")
+            self._conn.execute("UPDATE orders SET provider = 'woolix' WHERE provider IS NULL AND items LIKE '%\"job_id\"%'")
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(payments)")}
             for name, decl in (("kind", f"TEXT NOT NULL DEFAULT '{KIND_WALLET}'"), ("handle", "TEXT"),
                                ("request_id", "INTEGER")):
@@ -397,13 +428,22 @@ class ShopDB:
         settings = _deep_merge(DEFAULT_SETTINGS, self.kv_get("settings", {}) or {})
         # Woolix display fields aren't editable in /shopadmin, so the code is the source of truth:
         # a rename (e.g. "Taco" -> "Taco Bell") reaches databases that saved the old name.
-        # The provider too: a service that moves supplier (Five Guys: Nova -> Woolix) follows the code.
-        for key, spec in {**WOOLIX_SERVICES, **NOVA_SERVICES}.items():
+        # The provider too: it follows the code, except for a switchable restaurant, where the admin's pick
+        # ("provider_choice", set in /shopadmin -> Services -> Suppliers) wins.
+        for key in {**WOOLIX_SERVICES, **NOVA_SERVICES}:
             svc = settings["services"].get(key)
-            if svc is not None:
-                svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"],
-                           provider="woolix" if key in WOOLIX_SERVICES else "nova")
+            if svc is None:
+                continue
+            provider = default_provider(key)
+            if key in SWITCHABLE and svc.get("provider_choice") in PROVIDERS:
+                provider = svc["provider_choice"]
+            spec = provider_spec(key, provider)
+            svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"], provider=provider)
         return settings
+
+    def service_provider(self, key: str) -> str | None:
+        svc = self.get_settings()["services"].get(key)
+        return svc.get("provider") if svc else None
 
     def update_settings(self, mutate: Callable[[dict], None]) -> dict:
         """Apply ``mutate`` to the current settings and persist the result."""
@@ -640,23 +680,26 @@ class ShopDB:
         return d
 
     def create_order_and_charge(self, user_id: int, service: str, offer: str, qty: int,
-                                unit_price_cents: int) -> dict | None:
-        """Create an order and debit the wallet atomically. None if funds are insufficient."""
+                                unit_price_cents: int, provider: str | None = None) -> dict | None:
+        """Create an order and debit the wallet atomically. None if funds are insufficient.
+
+        ``provider``: the supplier placing it ("woolix" / "nova"); None for oh-my-otp.
+        """
         total = unit_price_cents * qty
         now = _now()
         try:
             with self._tx() as c:
                 cur = c.execute(
-                    "INSERT INTO orders(user_id, service, offer, qty, unit_price_cents, total_cents, status, created_at, updated_at) "
-                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, service, str(offer), qty, unit_price_cents, total, ORDER_PROCESSING, now, now),
+                    "INSERT INTO orders(user_id, service, offer, qty, unit_price_cents, total_cents, status, created_at, "
+                    "updated_at, provider) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, service, str(offer), qty, unit_price_cents, total, ORDER_PROCESSING, now, now, provider),
                 )
                 oid = cur.lastrowid
                 if self._apply_delta(c, user_id, -total, "purchase", f"order:{oid}",
                                      f"{qty}x {service} {offer}", None) is None:
                     raise _Insufficient()  # rolls back the order row too
                 self._event(c, "order_created", order_id=oid, user_id=user_id, service=service, offer=str(offer),
-                            qty=qty, unit_price_cents=unit_price_cents, total_cents=total)
+                            qty=qty, unit_price_cents=unit_price_cents, total_cents=total, provider=provider)
         except _Insufficient:
             return None
         return self.get_order(oid)
@@ -720,13 +763,21 @@ class ShopDB:
                       (json.dumps(track_ids), _now(), order_id))
             self._event(c, "supplier_ids_saved", order_id=order_id, track_ids=track_ids)
 
-    def orders_with_status(self, status: str, services: Iterable[str] | None = None) -> list[dict]:
+    def orders_with_status(self, status: str, services: Iterable[str] | None = None,
+                           provider: str | None = None) -> list[dict]:
+        """Orders in ``status``, optionally only these services and/or only those this supplier placed."""
         rows = self._query("SELECT * FROM orders WHERE status = ? ORDER BY id", (status,))
         out = [self._order_row(r) for r in rows]
         if services is not None:
             wanted = set(services)
             out = [o for o in out if o["service"] in wanted]
+        if provider is not None:
+            out = [o for o in out if self.order_provider(o) == provider]
         return out
+
+    def order_provider(self, order: dict) -> str | None:
+        """The supplier that placed this order: saved on the order, else (older orders) the service's current one."""
+        return order.get("provider") or self.service_provider(order["service"])
 
     def get_order(self, order_id: int) -> dict | None:
         return self._order_row(self._query_one("SELECT * FROM orders WHERE id = ?", (order_id,)))

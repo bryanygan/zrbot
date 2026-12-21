@@ -360,7 +360,7 @@ class TestRecoveryAndVisibility(WoolixFlowCase):
         fresh = fresh_db.get_settings()
         for key in SERVICES:
             self.assertFalse(fresh["services"][key]["enabled"], key)
-            self.assertEqual(fresh["services"][key]["provider"], "woolix")
+            self.assertEqual(fresh["services"][key]["provider"], "nova" if key == "wingstop" else "woolix")
         self.assertTrue(fresh["services"]["cvs"]["enabled"])
 
     async def test_get_stock_skips_woolix(self):
@@ -1067,6 +1067,38 @@ class TestAdminServicesScreen(WoolixFlowCase):
         toggles = [c for c in view.children if isinstance(c, shop_admin.ServiceToggleSelect)]
         self.assertEqual(len(toggles), 2)
         self.assertTrue(all(len(t.options) <= 25 for t in toggles))
+
+    async def test_suppliers_screen_switches_a_restaurant(self):
+        from commands import shop_admin
+        self.shop.nova = MagicMock(configured=True)
+        inter = self.interaction()
+        await shop_admin.services_screen(self.shop, inter)
+        _, view = self.rendered(inter)
+        self.assertTrue(any(isinstance(c, shop_admin.SuppliersButton) for c in view.children))
+        inter = self.interaction()
+        await shop_admin.suppliers_screen(self.shop, inter)
+        embed, view = self.rendered(inter)
+        sel = next(c for c in view.children if isinstance(c, shop_admin.SupplierSwitchSelect))
+        self.assertEqual({o.value for o in sel.options}, set(sdb.SWITCHABLE))
+        with patch.object(shop_admin.SupplierSwitchSelect, "values", new_callable=PropertyMock, return_value=["wingstop"]):
+            await sel.callback(self.interaction())
+        self.assertEqual(self.shop.settings()["services"]["wingstop"]["provider"], "woolix")
+        self.shop.log.assert_awaited()
+        self.shop.refresh_dashboard_soon.assert_awaited()
+        with patch.object(shop_admin.SupplierSwitchSelect, "values", new_callable=PropertyMock, return_value=["wingstop"]):
+            await sel.callback(self.interaction())
+        self.assertEqual(self.shop.settings()["services"]["wingstop"]["provider"], "nova")
+
+    async def test_supplier_switch_refused_without_that_suppliers_key(self):
+        from commands import shop_admin
+        self.shop.nova = MagicMock(configured=False)
+        sel = shop_admin.SupplierSwitchSelect(self.shop, self.shop.settings())
+        inter = self.interaction()
+        with patch.object(shop_admin.SupplierSwitchSelect, "values", new_callable=PropertyMock, return_value=["fiveguys"]):
+            await sel.callback(inter)
+        self.assertEqual(self.shop.settings()["services"]["fiveguys"]["provider"], "woolix")
+        embed, _ = self.rendered(inter)
+        self.assertIn("API key isn't set", str(embed.to_dict()))
 
     async def test_toggle_select_sets_enabled_services(self):
         from commands import shop_admin

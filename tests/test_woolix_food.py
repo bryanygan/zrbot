@@ -97,15 +97,58 @@ class TestParsing(unittest.TestCase):
 
 class TestSettings(unittest.TestCase):
     def test_moved_restaurants_are_woolix_and_nova_keeps_three(self):
-        from utils.nova_client import SERVICES as NOVA
-        from utils.shop_db import DEFAULT_SETTINGS
-        self.assertEqual(set(NOVA), {"wingstop", "canes", "blackrock"})
+        from utils.shop_db import DEFAULT_SETTINGS, SWITCHABLE
+        self.assertEqual(set(SWITCHABLE), set(MOVED) | {"wingstop"})
         for key in MOVED:
             svc = DEFAULT_SETTINGS["services"][key]
             self.assertEqual((svc["provider"], svc["enabled"], svc["offers"]["1"]["percent"]), ("woolix", False, 40))
+        for key in ("wingstop", "canes", "blackrock"):
+            self.assertEqual(DEFAULT_SETTINGS["services"][key]["provider"], "nova")
         for key in ("wb", "sevenbrew", "phut", "nbc", "cfa"):
             self.assertFalse(DEFAULT_SETTINGS["services"][key]["enabled"])
             self.assertEqual(DEFAULT_SETTINGS["services"][key]["provider"], "woolix")
+
+    def test_admin_choice_moves_a_switchable_service_only(self):
+        import os
+        import tempfile
+        from utils.shop_db import ShopDB
+        with tempfile.TemporaryDirectory() as d:
+            db = ShopDB(os.path.join(d, "s.db"))
+            db.update_settings(lambda st: st["services"]["wingstop"].update(provider_choice="woolix", enabled=True))
+            db.update_settings(lambda st: st["services"]["fiveguys"].update(provider_choice="nova"))
+            db.update_settings(lambda st: st["services"]["canes"].update(provider_choice="woolix"))   # Nova-only
+            db.update_settings(lambda st: st["services"]["redrobin"].update(provider_choice="bogus"))
+            s = db.get_settings()["services"]
+            self.assertEqual(s["wingstop"]["provider"], "woolix")
+            self.assertTrue(s["wingstop"]["enabled"])
+            self.assertEqual(s["fiveguys"]["provider"], "nova")
+            self.assertEqual(s["fiveguys"]["description"], "Burgers, fries and shakes for pickup.")
+            self.assertEqual(s["canes"]["provider"], "nova")
+            self.assertEqual(s["redrobin"]["provider"], "woolix")
+            db._conn.close()
+
+    def test_orders_remember_their_supplier(self):
+        import os
+        import tempfile
+        from utils.shop_db import ShopDB
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s.db")
+            db = ShopDB(path)
+            a = db.create_order_and_charge(1, "wingstop", "1", 1, 0, provider="woolix")
+            b = db.create_order_and_charge(1, "wingstop", "1", 1, 0, provider="nova")
+            legacy = db.create_order_and_charge(1, "wingstop", "1", 1, 0)        # an order from before the column
+            self.assertEqual(db.order_provider(db.get_order(a["id"])), "woolix")
+            self.assertEqual(db.order_provider(db.get_order(legacy["id"])), "nova")   # wingstop's current supplier
+            nova_ids = [o["id"] for o in db.orders_with_status("processing", ["wingstop"], provider="nova")]
+            woolix_ids = [o["id"] for o in db.orders_with_status("processing", ["wingstop"], provider="woolix")]
+            self.assertEqual((nova_ids, woolix_ids), ([b["id"], legacy["id"]], [a["id"]]))
+            # Older rows are filled in from what each supplier saves on the order.
+            db._conn.execute("UPDATE orders SET provider = NULL, items = ? WHERE id = ?",
+                             ('[{"job_id": "j1", "receipt": {}}]', legacy["id"]))
+            db._conn.close()
+            db = ShopDB(path)
+            self.assertEqual(db.get_order(legacy["id"])["provider"], "woolix")
+            db._conn.close()
 
     def test_saved_provider_follows_code(self):
         import os
@@ -391,6 +434,55 @@ class TestDeliveryParsing(unittest.TestCase):
             self.assertTrue(SERVICES[key]["delivery"], key)
         self.assertFalse(SERVICES["coldstone"]["delivery"])
         self.assertFalse(SERVICES["taco"].get("delivery"))
+
+
+class TestPickupTime(unittest.TestCase):
+    def test_time_zone_words_are_dropped(self):
+        from utils.woolix_client import clean_pickup_time
+        for raw, want in (("9 pm central", "9:00 PM"), ("5:30pm EST", "5:30 PM"), ("6 p.m. pacific time", "6:00 PM"),
+                          ("8:15 PM Eastern Standard Time", "8:15 PM"), ("tomorrow 12:30 PM", "tomorrow 12:30 PM"),
+                          ("17:30", "17:30"), ("2026-12-15 17:30", "2026-12-15 17:30"), ("ASAP", "ASAP")):
+            self.assertEqual(clean_pickup_time(raw), want, raw)
+
+
+class TestReceiptsFollowThePlacingSupplier(FoodCase):
+    def _delivered(self, provider, item):
+        order = self.db.create_order_and_charge(42, "wingstop", "1", 1, 0, provider=provider)
+        self.db.finish_order(order["id"], status="delivered", delivered_qty=1, items=[item], track_ids=["x"],
+                             cost_cents=100, refund_cents=0, error=None)
+        return self.db.get_order(order["id"])
+
+    def test_woolix_wingstop_order_keeps_its_woolix_receipt_after_moving_to_nova(self):
+        self.assertEqual(self.shop.settings()["services"]["wingstop"]["provider"], "nova")
+        order = self._delivered("woolix", {"store": "Wingstop Fontana", "item": "1× 10 pc Classic Combo",
+                                           "pickup_name": "Sam Lee", "job_id": "j1",
+                                           "receipt": {"order_id": "WS-9", "vendor_name": "Wingstop Fontana",
+                                                       "ready_time": "6:55 PM"}})
+        text = str(self.shop.coupon_embeds(order)[0].to_dict())
+        self.assertIn("WS-9", text)
+        self.assertNotIn("Name for pickup", text)   # the Nova layout
+
+    def test_nova_order_keeps_its_nova_receipt_after_moving_to_woolix(self):
+        self.db.update_settings(lambda st: st["services"]["wingstop"].update(provider_choice="woolix"))
+        order = self._delivered("nova", {"cart_code": "TG443E", "nova_id": "wso_1",
+                                         "receipt": {"store": "Wingstop Northridge", "pickup_name": "Sam L",
+                                                     "ready": "6:10 PM", "reference": "W123"}})
+        text = str(self.shop.coupon_embeds(order)[0].to_dict())
+        self.assertIn("Name for pickup", text)
+        self.assertIn("pickup name", self.shop.order_header_embed(order).description)
+
+
+class TestSwitchMidOrder(FoodCase):
+    async def test_switching_supplier_mid_order_charges_nothing_and_says_why(self):
+        self.db.adjust_balance(42, 5000, "topup")
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess, code="3f9a2c", first="Sam", last="Lee", slot="")
+        self.db.update_settings(lambda st: st["services"]["fiveguys"].update(provider_choice="nova"))
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=603)
+        self.assertFalse(out.ok)
+        self.assertIn("switched ordering systems", out.message)
+        self.assertEqual(self.db.get_balance(42), 5000)
+        self.assertEqual(self.fake.placed, [])
 
 
 class TestDeliveryFlow(FoodCase):

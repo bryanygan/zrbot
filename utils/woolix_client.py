@@ -109,6 +109,8 @@ FOOD_BRANDS: dict[str, dict] = {
                 "description": "Burgers, combos and sides for pickup or delivery.", "delivery": True},
     "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
                 "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True},
+    "wingstop": {"brand": "ws", "name": "Wingstop", "emoji": "\U0001f357",
+                 "description": "Wings, tenders and sides for pickup."},
     "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
                      "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
@@ -139,6 +141,22 @@ def food_credits(subtotal_cents: int) -> int:
 
 def food_cost_cents(subtotal_cents: int) -> int:
     return -(-food_credits(subtotal_cents) * CREDIT_COST_MILLICENTS // 1000)
+
+
+# Woolix wants a pickup time in the store's own local time ("5:30 PM", "17:30", "tomorrow 12:30 PM") and
+# rejects a time zone, so customers' "9 pm central" / "5:30pm EST" lose the zone word.
+_TZ_WORDS = re.compile(
+    r"\b(?:(?:us\s+)?(?:eastern|central|mountain|pacific|alaska|hawaii)(?:\s+(?:standard|daylight))?(?:\s+time)?"
+    r"|[ecmp][sd]?t|akst|akdt|hst|local(?:\s+time)?|store\s+time|time\s+zone)\b\.?", re.I)
+
+
+def clean_pickup_time(raw: str) -> str:
+    """The customer's pickup time without a time-zone word, "pm"/"p.m." tidied: "9 pm central" -> "9 PM"."""
+    text = _TZ_WORDS.sub(" ", raw or "")
+    text = re.sub(r"(?<![a-z])([ap])\.?\s*m\.?(?![a-z])", lambda m: m.group(1).upper() + "M", text, flags=re.I)
+    text = re.sub(r"(\d)([AP]M)\b", r"\1 \2", text)
+    text = re.sub(r"(?<![:\d])(\d{1,2}) ([AP]M)\b", r"\1:00 \2", text)
+    return re.sub(r"\s+", " ", text).strip(" ,-")
 
 
 FOOD_TIP_CHOICES_CENTS = (0, 200, 300, 500)   # driver tips offered on delivery orders

@@ -1391,9 +1391,10 @@ class Shop:
     def coupon_embeds(self, order: dict) -> list[discord.Embed]:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
-        if svc and svc.get("provider") == "woolix":
+        provider = self.db.order_provider(order)   # who placed it, even if the service has since moved
+        if svc and provider == "woolix":
             return self.woolix.receipt_embeds(order)
-        if svc and svc.get("provider") == "nova":
+        if svc and provider == "nova":
             return self.nova.receipt_embeds(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
@@ -1423,9 +1424,10 @@ class Shop:
     def order_header_embed(self, order: dict) -> discord.Embed:
         s = self.settings()
         svc, off = self.offer_info(s, order["service"], order["offer"])
-        if svc and svc.get("provider") == "woolix":
+        provider = self.db.order_provider(order)
+        if svc and provider == "woolix":
             return self.woolix.receipt_header(order)
-        if svc and svc.get("provider") == "nova":
+        if svc and provider == "nova":
             return self.nova.receipt_header(order)
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
@@ -1458,8 +1460,7 @@ class Shop:
         batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
         # Woolix extras: a pickup QR code image and Chick-fil-A's "I'm here" button, on the last message.
         qr, view = None, None
-        svc = self.settings()["services"].get(order["service"]) or {}
-        if svc.get("provider") == "woolix":
+        if self.db.order_provider(order) == "woolix":
             qr, view = await self.woolix.receipt_attachments(order)
             if qr and embeds:
                 embeds[0].set_image(url="attachment://pickup-qr.png")

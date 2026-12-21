@@ -452,8 +452,9 @@ async def services_screen(shop: "Shop", interaction: discord.Interaction) -> Non
         status = _service_status(shop, key, svc)
         not_ready |= status not in (ON, OFF)
         enabled_offers = [off["label"] for _, off in _shop_mod().sorted_offers(svc) if off.get("enabled")]
+        via = f" · via {PROVIDER_LABELS[svc['provider']]}" if key in sdb.SWITCHABLE else ""
         lines.append(f"{status} {svc.get('emoji', '')} **{svc['name']}** · ".replace("  ", " ")
-                     + (", ".join(enabled_offers) or "no offers on"))
+                     + (", ".join(enabled_offers) or "no offers on") + via)
     add_chunked_field(embed, "Services", "\n".join(lines))
     if not_ready:
         embed.set_footer(text="\u26a0\ufe0f = on, but hidden from customers until its key/card is set up.")
@@ -463,8 +464,91 @@ async def services_screen(shop: "Shop", interaction: discord.Interaction) -> Non
         view.add_item(ServiceToggleSelect(shop, chunk, row=n, part=n + 1 if len(chunks) > 1 else 0))
     for n, chunk in enumerate(chunks):
         view.add_item(ServiceOffersPicker(shop, chunk, row=len(chunks) + n, part=n + 1 if len(chunks) > 1 else 0))
+    view.add_item(SuppliersButton(shop))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
+
+
+# ── suppliers (restaurants both Woolix and Nova sell) ───────────────────────
+
+PROVIDER_LABELS = {"woolix": "Woolix", "nova": "Nova"}
+
+
+def _other(provider: str) -> str:
+    return "nova" if provider == "woolix" else "woolix"
+
+
+def _provider_configured(shop: "Shop", provider: str) -> bool:
+    return bool((shop.woolix if provider == "woolix" else shop.nova).configured)
+
+
+class SuppliersButton(discord.ui.Button):
+    def __init__(self, shop: "Shop"):
+        super().__init__(label="Suppliers", emoji="🔀", style=discord.ButtonStyle.primary, row=4)
+        self.shop = shop
+
+    async def callback(self, interaction: discord.Interaction):
+        await suppliers_screen(self.shop, interaction)
+
+
+async def suppliers_screen(shop: "Shop", interaction: discord.Interaction, note: str = "") -> None:
+    s = shop.settings()
+    embed = discord.Embed(
+        title="🔀 Suppliers", color=COLOR_ADMIN,
+        description="These restaurants are sold by both **Woolix** and **Nova**. Pick one below to move it to the "
+                    "other supplier. Customers get that supplier's order steps right away; orders already placed "
+                    "stay with the supplier that has them. The service's on/off switch and price carry over.")
+    lines = []
+    for key in sdb.SWITCHABLE:
+        svc = s["services"].get(key)
+        if svc:
+            lines.append(f"{svc.get('emoji', '')} **{svc['name']}**: {PROVIDER_LABELS[svc['provider']]}"
+                         + ("" if svc.get("enabled") else " (off)"))
+    add_chunked_field(embed, "Now", "\n".join(lines) or "None")
+    if note:
+        embed.add_field(name="\u200b", value=note[:1024], inline=False)
+    embed.set_footer(text="Woolix: $60 limit, delivery on most chains. Nova: $40 limit, pickup only.")
+    view = AdminView(shop)
+    view.add_item(SupplierSwitchSelect(shop, s))
+    view.add_item(ServicesBackButton(shop))
+    await _render(interaction, embed, view, edit=True)
+
+
+class SupplierSwitchSelect(discord.ui.Select):
+    def __init__(self, shop: "Shop", settings: dict):
+        options = []
+        for key in sdb.SWITCHABLE:
+            svc = settings["services"].get(key)
+            if not svc:
+                continue
+            to = _other(svc["provider"])
+            options.append(discord.SelectOption(
+                label=f"{svc['name']}: move to {PROVIDER_LABELS[to]}"[:100], value=key,
+                emoji=svc.get("emoji") or None, description=f"Now on {PROVIDER_LABELS[svc['provider']]}"))
+        super().__init__(placeholder="Move a restaurant to the other supplier…", options=options[:25], row=0)
+        self.shop = shop
+
+    async def callback(self, interaction: discord.Interaction):
+        key = self.values[0]
+        svc = self.shop.settings()["services"].get(key)
+        if not svc or key not in sdb.SWITCHABLE:
+            return await suppliers_screen(self.shop, interaction)
+        old = svc["provider"]
+        new = _other(old)
+        if not _provider_configured(self.shop, new):
+            return await suppliers_screen(
+                self.shop, interaction,
+                f"\u26a0\ufe0f {svc['name']} stays on {PROVIDER_LABELS[old]}: the {PROVIDER_LABELS[new]} API key isn't set.")
+
+        def mutate(st):
+            st["services"][key]["provider_choice"] = new
+        self.shop.db.update_settings(mutate)
+        logger.info("Supplier for %s: %s -> %s (by %s)", key, old, new, interaction.user.id)
+        await suppliers_screen(self.shop, interaction,
+                               f"{ON} **{svc['name']}** now goes through **{PROVIDER_LABELS[new]}**.")
+        await self.shop.log(f"\U0001f500 {interaction.user.mention} moved **{svc['name']}** from "
+                            f"{PROVIDER_LABELS[old]} to {PROVIDER_LABELS[new]}")
+        await self.shop.refresh_dashboard_soon()
 
 
 class ServiceToggleSelect(discord.ui.Select):
@@ -885,8 +969,9 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
                 return await interaction.response.send_message("Order not found for that user.", ephemeral=True)
             e = discord.Embed(title=f"Order #{order['id']} — {order['status']}", color=COLOR_ADMIN)
             svc, _off = shop.offer_info(s, order["service"], order["offer"])
-            woolix = bool(svc and svc.get("provider") == "woolix")
-            nova = bool(svc and svc.get("provider") == "nova")
+            placed_by = shop.db.order_provider(order)
+            woolix = bool(svc and placed_by == "woolix")
+            nova = bool(svc and placed_by == "nova")
             e.add_field(name="Item", value=(f"{order['qty']}× {svc['name']}" if woolix or nova
                                             else f"{order['qty']}× {order['service']} ${order['offer']} off"))
             e.add_field(name="Delivered", value=f"{order['delivered_qty']}/{order['qty']}")
