@@ -18,7 +18,7 @@ from utils.woolix_client import (
 )
 from tests.test_woolix import FakeUser, WoolixFlowCase
 
-MOVED = ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin", "coldstone")
+MOVED = ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin", "coldstone", "wingstop")
 
 
 class TestParsing(unittest.TestCase):
@@ -99,13 +99,30 @@ class TestSettings(unittest.TestCase):
     def test_moved_restaurants_are_woolix_and_nova_keeps_three(self):
         from utils.nova_client import SERVICES as NOVA
         from utils.shop_db import DEFAULT_SETTINGS
-        self.assertEqual(set(NOVA), {"wingstop", "canes", "blackrock"})
+        self.assertEqual(set(NOVA), {"canes", "blackrock"})
         for key in MOVED:
             svc = DEFAULT_SETTINGS["services"][key]
             self.assertEqual((svc["provider"], svc["enabled"], svc["offers"]["1"]["percent"]), ("woolix", False, 40))
         for key in ("wb", "sevenbrew", "phut", "nbc", "cfa"):
             self.assertFalse(DEFAULT_SETTINGS["services"][key]["enabled"])
             self.assertEqual(DEFAULT_SETTINGS["services"][key]["provider"], "woolix")
+
+    def test_wingstop_is_woolix_pickup_only(self):
+        from utils.woolix_client import SERVICES
+        self.assertEqual(SERVICES["wingstop"]["brand"], "ws")
+        self.assertFalse(SERVICES["wingstop"]["delivery"])
+
+    def test_saved_wingstop_keeps_its_switch_and_price_but_moves_to_woolix(self):
+        import os
+        import tempfile
+        from utils.shop_db import ShopDB
+        with tempfile.TemporaryDirectory() as d:
+            db = ShopDB(os.path.join(d, "s.db"))
+            db.kv_set("settings", {"services": {"wingstop": {"provider": "nova", "enabled": True,
+                                                             "offers": {"1": {"percent": 45}}}}})
+            svc = db.get_settings()["services"]["wingstop"]
+            self.assertEqual((svc["provider"], svc["enabled"], svc["offers"]["1"]["percent"]), ("woolix", True, 45))
+            db._conn.close()
 
     def test_saved_provider_follows_code(self):
         import os
@@ -391,6 +408,21 @@ class TestDeliveryParsing(unittest.TestCase):
             self.assertTrue(SERVICES[key]["delivery"], key)
         self.assertFalse(SERVICES["coldstone"]["delivery"])
         self.assertFalse(SERVICES["taco"].get("delivery"))
+
+
+class TestWingstopMove(FoodCase):
+    def test_old_nova_wingstop_receipts_still_render_as_nova(self):
+        order = self.db.create_order_and_charge(42, "wingstop", "1", 1, 0)
+        receipt = {"store": "Wingstop Northridge", "pickup_name": "Sam L", "ready": "6:10 PM", "reference": "W123",
+                   "items": [{"name": "10 pc Wings", "quantity": 1}]}
+        self.db.finish_order(order["id"], status="delivered", delivered_qty=1,
+                             items=[{"receipt": receipt, "cart_code": "TG443E", "nova_id": "wso_1"}],
+                             track_ids=["wso_1"], cost_cents=150, refund_cents=0, error=None)
+        order = self.db.get_order(order["id"])
+        text = str(self.shop.coupon_embeds(order)[0].to_dict())
+        self.assertIn("Wingstop Northridge", text)
+        self.assertIn("Name for pickup", text)
+        self.assertIn("pickup name", self.shop.order_header_embed(order).description)
 
 
 class TestDeliveryFlow(FoodCase):

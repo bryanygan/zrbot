@@ -109,6 +109,8 @@ FOOD_BRANDS: dict[str, dict] = {
                 "description": "Burgers, combos and sides for pickup or delivery.", "delivery": True},
     "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
                 "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True},
+    "wingstop": {"brand": "ws", "name": "Wingstop", "emoji": "\U0001f357",
+                 "description": "Wings, tenders and sides for pickup."},
     "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
                      "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",

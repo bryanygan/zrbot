@@ -1,6 +1,6 @@
 # ZR Bot
 
-A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food and restaurant pickup orders via Woolix, Wingstop / Raising Cane's / Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
+A Discord bot created for ZRServer for vouch tracking, USPS package tracking, QC image fetching, a wallet-based shop (CVS coupons and Chevron accounts via oh-my-otp, food and restaurant pickup orders via Woolix, Raising Cane's / Black Rock Coffee via Nova Labs), and payment requests with automatic payment checking.
 
 ## Features
 
@@ -152,22 +152,22 @@ With `WOOLIX_API_KEY` set, the shop can sell free welcome-reward orders from the
 
 #### Restaurant pickup (Woolix Food Pickup)
 
-**Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin** and **Cold Stone** go through Woolix (about 15% cheaper than Nova, and a $60 limit instead of $40). Start **disabled**.
+**Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Wingstop** and **Cold Stone** go through Woolix (about 15% cheaper than Nova, and a $60 limit instead of $40). Start **disabled**.
 
 - The customer presses **Order** and gets a link to Woolix's order page for that restaurant, picks a store and items, presses **Get Cart Code**, and pastes the 6-character code in Discord with the pickup name (and optionally a pickup time like `5:30 PM`). The bot gets a free quote and shows the review; **nothing is charged until Confirm**. The receipt (order number, ready time, confirmation page) arrives by DM.
-- **Delivery** (all but Cold Stone): after the quote, the customer can press **Deliver it instead** and enter a street address, apt/suite, city, state + ZIP and a 10-digit phone for the driver. The bot re-quotes for delivery: the store's delivery fee (about $8.50) and an optional driver tip ($0/$2/$3/$5) are added to the total, so the price follows. The store's delivery minimum (often $15 before tax) and range are checked before anything is charged, and **Pick it up instead** switches back. The cart is always built as **Pickup** on the order page; Woolix's own Delivery mode on that page currently rejects addresses, so a cart built that way just asks for the address in Discord. Phone numbers are redacted from logs and order timelines; the address is kept for support and shown on the receipt. Woolix bills credits on the food subtotal only, so delivery doesn't change the cost, but if it ever bills more than the quote you get a DM.
+- **Delivery** (all but Wingstop and Cold Stone, which Woolix only offers for pickup): after the quote, the customer can press **Deliver it instead** and enter a street address, apt/suite, city, state + ZIP and a 10-digit phone for the driver. The bot re-quotes for delivery: the store's delivery fee (about $8.50) and an optional driver tip ($0/$2/$3/$5) are added to the total, so the price follows. The store's delivery minimum (often $15 before tax) and range are checked before anything is charged, and **Pick it up instead** switches back. The cart is always built as **Pickup** on the order page; Woolix's own Delivery mode on that page currently rejects addresses, so a cart built that way just asks for the address in Discord. Phone numbers are redacted from logs and order timelines; the address is kept for support and shown on the receipt. Woolix bills credits on the food subtotal only, so delivery doesn't change the cost, but if it ever bills more than the quote you get a DM.
 - **Pricing**: the customer pays a percent of the store's total including tax (default **40%**, minimum $2.00). Woolix bills `max(2, round(subtotal × 0.80))` credits, about 18.5% of the subtotal; the bot never charges less than that, and records the real cost from the credits used. Change it in `/shopadmin` → Pricing.
 - **Order page links**: Woolix allows 10 new links an hour per key, each lasting an hour and holding 10 cart codes, so the bot shares one link per restaurant and makes a new one when it's nearly used up or about to expire. If the limit is hit, customers are asked to try again later and you get a DM.
 - Woolix cart codes and Nova cart codes are different and not interchangeable.
 - There's no free dry run for Food Pickup (`/woolixcheck` only checks stores); place one small real order to test. A placement that fails clearly is refunded; an unclear one (network error) is held for you, since the API has no idempotency key.
 
-#### Wingstop, Raising Cane's and Black Rock Coffee (Nova Labs)
+#### Raising Cane's and Black Rock Coffee (Nova Labs)
 
-With `NOVA_API` set, the shop sells **Wingstop, Raising Cane's** and **Black Rock Coffee** through the [Nova Labs API](https://novalabs.solutions/docs). All start **disabled**; turn them on in `/shopadmin` → Services.
+With `NOVA_API` set, the shop sells **Raising Cane's** and **Black Rock Coffee** through the [Nova Labs API](https://novalabs.solutions/docs). All start **disabled**; turn them on in `/shopadmin` → Services.
 
 - The customer builds their order on the [Nova pickup cart site](https://pickup-cart-production.up.railway.app/) (store, items, pickup name), presses **Order** in Discord and pastes the cart code. Nova prices it and the bot shows a review (store, items, pickup name, price). **Nothing is charged until they press Confirm.** The receipt (order number, ready time, tracking link) arrives by DM.
-- **Pricing.** Restaurants: the customer pays a **percent of the menu total** (default **40%**, minimum charge $2.00); Nova's own fee is 20% of the total, so the default keeps half. Black Rock is one drink per order at a flat price (default **$3.00**; Nova's fee is $1.50). Change both in `/shopadmin` → Pricing. The bot never charges less than Nova's fee for that order.
-- Limits from Nova: $40 food subtotal per Wingstop / Raising Cane's order (`over_limit`), 3 orders in progress at once, and a review expires after 5 minutes (the bot cancels it at Nova when the customer walks away).
+- **Pricing.** Restaurants: the customer pays a **percent of the menu total** (default **40%**, minimum charge $2.00); Nova's own fee is 20% of the total, so the default keeps half. (Wingstop moved to Woolix; its saved on/off switch and percent carry over, and old Nova Wingstop receipts still show as before.) Black Rock is one drink per order at a flat price (default **$3.00**; Nova's fee is $1.50). Change both in `/shopadmin` → Pricing. The bot never charges less than Nova's fee for that order.
+- Limits from Nova: $40 food subtotal per Raising Cane's order (`over_limit`), 3 orders in progress at once, and a review expires after 5 minutes (the bot cancels it at Nova when the customer walks away).
 - **Balance.** Before charging a customer, the bot checks that your Nova balance covers the fee; if not, the customer isn't charged and you get a DM. You're also warned when the balance drops under $5.
 - **Safety.** The Nova order id is saved with the charge. If the confirm times out, the bot restarts, or a deploy interrupts it, the reconciler (every 30s) finishes it: a charged review is confirmed, a failure is refunded, and `placement_unknown` / `placement_unconfirmed` (may have gone through) are **held** for you instead of refunded. Check the Nova bot's placed orders, then `/refund` if it didn't go through.
 - `NOVA_CART_SITE` overrides the cart site link; `NOVA_API_BASE` the API base URL.
@@ -257,11 +257,11 @@ DATA_PATH=/path/to/persistent/data
 # Shop: oh-my-otp API key (required for purchases)
 OTP_API_KEY=your_oh_my_otp_key
 
-# Shop: Woolix API key for the food services (free items + Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Cold Stone)
+# Shop: Woolix API key for the food services (free items + Five Guys, Carl's Jr., Hardee's, Smoothie King, Red Robin, Wingstop, Cold Stone)
 WOOLIX_API_KEY=your_woolix_key
 # WOOLIX_OWNER_ID=   (optional) WOOLIX_API_BASE=https://woolix.net
 
-# Shop: Nova Labs API key for Wingstop, Raising Cane's + Black Rock Coffee (hidden if unset)
+# Shop: Nova Labs API key for Raising Cane's + Black Rock Coffee (hidden if unset)
 NOVA_API=your_nova_key
 # NOVA_CART_SITE=https://pickup-cart-production.up.railway.app/   (optional) NOVA_API_BASE=https://api.novalabs.solutions/v1
 
