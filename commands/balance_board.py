@@ -4,7 +4,8 @@ It lives in ``SHOP_BALANCE_CHANNEL_ID`` and is edited in place (the message id i
 restart reuses it; if it's deleted a new one is posted). It refreshes:
 
 * a few seconds after any order settles (``ShopDB.on_order_finished``); a burst of orders makes one refresh
-* every ``SHOP_BALANCE_REFRESH_SECONDS``, to catch orders placed outside the bot
+* on a timer, to catch orders placed outside the bot: every 30 min from noon to 2 AM Eastern, every 2 h
+  overnight (``SHOP_BALANCE_DAY_MINUTES`` / ``SHOP_BALANCE_NIGHT_MINUTES``); any refresh restarts the timer
 * when an admin presses **Refresh**
 
 A supplier that can't be read keeps showing its last known balance, marked with when it was read.
@@ -15,12 +16,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import tasks
 
-from config import SHOP_BALANCE_CHANNEL_ID, SHOP_BALANCE_REFRESH_SECONDS
+from config import SHOP_BALANCE_CHANNEL_ID, SHOP_BALANCE_DAY_MINUTES, SHOP_BALANCE_NIGHT_MINUTES
 from utils.shop_utils import fmt
 from utils.woolix_client import credits_cost_cents
 
@@ -36,6 +39,10 @@ READ_TIMEOUT_SECONDS = 25
 WOOLIX_LOW_CREDITS = 40      # about $9 of Woolix credits
 NOVA_LOW_CENTS = 500         # same as Nova's own low-balance DM
 
+EASTERN = ZoneInfo("America/New_York")   # follows EST/EDT
+DAY_START_HOUR, DAY_END_HOUR = 12, 2     # "day" is noon to 2 AM Eastern; the rest is night
+TICK_SECONDS = 60
+
 COLOR_OK = 0x2ECC71
 COLOR_WARN = 0xF1C40F
 
@@ -43,6 +50,19 @@ COLOR_WARN = 0xF1C40F
 def _shop_mod():
     from commands import shop as shop_mod
     return shop_mod
+
+
+def is_daytime(now: float | None = None) -> bool:
+    hour = datetime.fromtimestamp(time.time() if now is None else now, EASTERN).hour
+    return hour >= DAY_START_HOUR or hour < DAY_END_HOUR
+
+
+def poll_interval_seconds(now: float | None = None) -> int:
+    return (SHOP_BALANCE_DAY_MINUTES if is_daytime(now) else SHOP_BALANCE_NIGHT_MINUTES) * 60
+
+
+def _every(minutes: int) -> str:
+    return f"{minutes // 60} h" if minutes % 60 == 0 else f"{minutes} min"
 
 
 def _err_text(exc: BaseException) -> str:
@@ -59,8 +79,8 @@ class BalanceBoard:
         self.readings: dict[str, dict] = {}
         self._lock = asyncio.Lock()
         self._poke_pending = False
-        self._last_run = 0.0
-        self.loop = tasks.loop(seconds=SHOP_BALANCE_REFRESH_SECONDS)(self._tick)
+        self._last_run = 0.0          # monotonic time of the last read (any trigger)
+        self.loop = tasks.loop(seconds=TICK_SECONDS)(self._tick)
 
     @property
     def channel_id(self) -> int | None:
@@ -77,9 +97,12 @@ class BalanceBoard:
             self.loop.cancel()
 
     async def _tick(self) -> None:
+        """Every minute: read the suppliers if the day/night interval has passed since the last read."""
         if self.shop.draining:
             return
-        await self.refresh()
+        if self._last_run and time.monotonic() - self._last_run < poll_interval_seconds():
+            return
+        await self.refresh(force=True)
 
     def poke(self, _order_id: int | None = None) -> None:
         """An order settled: refresh shortly. Safe to call from anywhere (no-op without a running event loop)."""
@@ -172,8 +195,9 @@ class BalanceBoard:
             e.description = "No supplier API keys are set."
         else:
             e.description = (f"Total ≈ **{fmt(total)}**\n"
-                             f"Updated <t:{now}:R> · refreshes after every order and every "
-                             f"{max(1, SHOP_BALANCE_REFRESH_SECONDS // 60)} min")
+                             f"Updated <t:{now}:R> · refreshes after every order, every "
+                             f"{_every(SHOP_BALANCE_DAY_MINUTES)} from noon to 2 AM ET and every "
+                             f"{_every(SHOP_BALANCE_NIGHT_MINUTES)} overnight")
         if warn:
             e.color = COLOR_WARN
         e.set_footer(text="Woolix credits are valued at your credit cost.")

@@ -128,7 +128,7 @@ With `NOVA_API` set, the shop sells **Wingstop, Raising Cane's** and **Black Roc
 
 #### Supplier balance message
 
-A message in `SHOP_BALANCE_CHANNEL_ID` always shows your balance at each supplier: **oh-my-otp** and **Nova Labs** in dollars, **Woolix** in credits (with the dollar value at your credit cost), plus a total. It updates a few seconds after any order settles (a burst of orders makes one update) and every `SHOP_BALANCE_REFRESH_SECONDS` (default 5 minutes) to catch orders you place yourself outside the bot. Admins can press **🔄 Refresh** for an instant update. A balance under its warning line (oh-my-otp: the low-balance setting, Nova: $5, Woolix: 40 credits) is flagged, and a supplier that can't be reached keeps its last balance with when it was read. The message is edited in place across restarts; if it's deleted, a new one is posted. Woolix has no balance endpoint, so the bot reads it from a free CVS quote (`submit: false`), which charges and reserves nothing. Suppliers without an API key are left out.
+A message in `SHOP_BALANCE_CHANNEL_ID` always shows your balance at each supplier: **oh-my-otp** and **Nova Labs** in dollars, **Woolix** in credits (with the dollar value at your credit cost), plus a total. It updates a few seconds after any order settles (a burst of orders makes one update) and on a timer to catch orders you place yourself outside the bot: every **30 minutes from noon to 2 AM Eastern** and every **2 hours overnight** (any refresh restarts the timer; change with `SHOP_BALANCE_DAY_MINUTES` / `SHOP_BALANCE_NIGHT_MINUTES`). Admins can press **🔄 Refresh** for an instant update. A balance under its warning line (oh-my-otp: the low-balance setting, Nova: $5, Woolix: 40 credits) is flagged, and a supplier that can't be reached keeps its last balance with when it was read. The message is edited in place across restarts; if it's deleted, a new one is posted. Woolix has no balance endpoint, so the bot reads it from a free CVS quote (`submit: false`), which charges and reserves nothing. Suppliers without an API key are left out.
 
 #### Service channels (`/shopchannels`)
 
@@ -217,9 +217,10 @@ NOVA_API=your_nova_key
 # Shop: channel for the permanent shop message, and an optional log channel
 SHOP_CHANNEL_ID=123456789012345678
 SHOP_LOG_CHANNEL_ID=123456789012345678
-# Always-on supplier balance message (has a default; set it empty to turn it off) and how often it re-checks
+# Always-on supplier balance message (has a default; set it empty to turn it off) and its timer
 SHOP_BALANCE_CHANNEL_ID=123456789012345678
-SHOP_BALANCE_REFRESH_SECONDS=300
+SHOP_BALANCE_DAY_MINUTES=30      # noon-2 AM Eastern
+SHOP_BALANCE_NIGHT_MINUTES=120   # 2 AM-noon Eastern
 
 # Shop: Gmail that receives Cash App / Venmo / PayPal / Zelle (Wells Fargo, Capital One) emails
 GMAIL_ADDRESS=you@gmail.com
