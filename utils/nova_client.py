@@ -34,10 +34,11 @@ STATUSES = ("preparing", "review", "placing") + FINAL
 UNCLEAR_CODES = {"placement_unknown", "placement_unconfirmed"}
 
 # Shop service key -> Nova path prefix and display details. Five Guys, Carl's Jr., Hardee's, Smoothie King,
-# Red Robin, Cold Stone and Wingstop moved to Woolix Food Pickup (cheaper); Nova keeps Raising Cane's and
-# Black Rock. "kind" is "pickup" (priced as a % of the food total)
+# Red Robin and Cold Stone moved to Woolix Food Pickup (cheaper); Nova keeps Wingstop, Raising Cane's and Black Rock. "kind" is "pickup" (priced as a % of the food total)
 # or "drink" (Black Rock: one drink, flat fee, so a flat price).
 SERVICES: dict[str, dict] = {
+    "wingstop": {"prefix": "/ws", "name": "Wingstop", "emoji": "\U0001f357", "kind": "pickup",
+                 "description": "Wings, tenders and sides for pickup."},
     "canes": {"prefix": "/cn", "name": "Raising Cane's", "emoji": "\U0001f414", "kind": "pickup",
               "description": "Chicken fingers, Box Combos and sides for pickup."},
     "blackrock": {"prefix": "/br", "name": "Black Rock Coffee", "emoji": "\u2615", "kind": "drink",
