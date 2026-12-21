@@ -208,6 +208,9 @@ def _now() -> float:
 class ShopDB:
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        # Called with the order id after an order is settled (delivered, failed, refunded): the balance board
+        # uses it to re-read the suppliers' balances.
+        self.on_order_finished: Callable[[int], None] | None = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
@@ -721,10 +724,16 @@ class ShopDB:
                         previous_status=row["status"], delivered_qty=delivered_qty, qty=row["qty"],
                         cost_cents=cost_cents, refund_cents=refund_cents, error=error, track_ids=track_ids,
                         items_count=len(items))
+            new_balance = None
             if refund_cents > 0:
-                return self._apply_delta(c, row["user_id"], refund_cents, "refund", f"order:{order_id}",
-                                         "automatic refund for undelivered items", None)
-        return None
+                new_balance = self._apply_delta(c, row["user_id"], refund_cents, "refund", f"order:{order_id}",
+                                                "automatic refund for undelivered items", None)
+        if self.on_order_finished is not None:
+            try:
+                self.on_order_finished(order_id)
+            except Exception:
+                logging.getLogger("zrbot.shop.db").exception("on_order_finished hook failed")
+        return new_balance
 
     def refund_order(self, order_id: int, amount_cents: int | None, *, actor_id: int, note: str | None) -> tuple[int, int] | None:
         """Refund (part of) an order to the wallet. Returns (refunded, new_balance) or None."""
