@@ -188,14 +188,19 @@ class NovaShop:
         return max(base, floor, 1), max(floor + review.delivery_fee + review.tip, 1)
 
     def apply_discounts(self, review: Review, off: dict, *, promo_code: str | None = None):
-        base, floor = self._base_and_floor(review, off)
+        fees = review.delivery_fee + review.tip
+        total_base, total_floor = self._base_and_floor(review, off)
+        food_base = max(1, total_base - fees)
+        food_floor = max(1, total_floor - fees)
         promo = None
         if promo_code:
-            promo, _ = validate_promo(self.shop.db, promo_code, review.user_id, review.service_key, base)
+            promo, _ = validate_promo(self.shop.db, promo_code, review.user_id, review.service_key, food_base)
         bd = compute_price_breakdown(
-            self.shop.settings(), base, floor, service_key=review.service_key,
+            self.shop.settings(), food_base, food_floor, service_key=review.service_key,
             is_vip=self.shop.is_vip(review.user_id), promo=promo,
         )
+        bd.base_cents = food_base + fees
+        bd.final_cents = bd.final_cents + fees
         review.base_price_cents = bd.base_cents
         review.discount_cents = bd.discount_cents
         review.promo_code = bd.promo_code

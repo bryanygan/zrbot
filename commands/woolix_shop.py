@@ -848,18 +848,22 @@ class WoolixShop:
 
     def price_breakdown_for(self, sess: Session, off: dict, user_id: int | None = None,
                             guild: discord.Guild | None = None):
-        """Base price + retention discounts (floored at supplier cost + minimum margin)."""
-        base = self.price_for(sess, off)
-        floor = max(sess.fee_cents, off.get("cost_cents", 0)) + off.get("margin_cents", 0)
-        floor += sess.delivery_fee_cents + sess.tip_cents   # passed through in full, never discounted
+        """Base price + retention discounts on the food portion only (delivery fee & tip pass through untouched)."""
+        fees = sess.delivery_fee_cents + sess.tip_cents
+        total_base = self.price_for(sess, off)
+        food_base = max(1, total_base - fees)
+        food_floor = max(sess.fee_cents, off.get("cost_cents", 0)) + off.get("margin_cents", 0)
         uid = user_id if user_id is not None else sess.user_id
         promo = None
         if sess.promo_code:
-            promo, _ = validate_promo(self.shop.db, sess.promo_code, uid, sess.service_key, base)
+            promo, _ = validate_promo(self.shop.db, sess.promo_code, uid, sess.service_key, food_base)
         is_vip = self.shop.is_vip(uid, guild) if uid else False
-        return compute_price_breakdown(
-            self.shop.settings(), base, floor, service_key=sess.service_key, is_vip=is_vip, promo=promo,
+        bd = compute_price_breakdown(
+            self.shop.settings(), food_base, food_floor, service_key=sess.service_key, is_vip=is_vip, promo=promo,
         )
+        bd.base_cents = food_base + fees
+        bd.final_cents = bd.final_cents + fees
+        return bd
 
     def confirm_screen(self, user_id: int, sess: Session, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
         shop_mod = _shop_mod()
