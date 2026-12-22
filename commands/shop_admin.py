@@ -452,7 +452,8 @@ async def services_screen(shop: "Shop", interaction: discord.Interaction) -> Non
         status = _service_status(shop, key, svc)
         not_ready |= status not in (ON, OFF)
         enabled_offers = [off["label"] for _, off in _shop_mod().sorted_offers(svc) if off.get("enabled")]
-        via = f" · via {PROVIDER_LABELS[svc['provider']]}" if key in sdb.SWITCHABLE else ""
+        via = (f" · via {PROVIDER_LABELS[svc['provider']]}"
+               if key in sdb.SWITCHABLE or key in sdb.ALT_OF else "")
         lines.append(f"{status} {svc.get('emoji', '')} **{svc['name']}** · ".replace("  ", " ")
                      + (", ".join(enabled_offers) or "no offers on") + via)
     add_chunked_field(embed, "Services", "\n".join(lines))
@@ -497,13 +498,18 @@ async def suppliers_screen(shop: "Shop", interaction: discord.Interaction, note:
         title="🔀 Suppliers", color=COLOR_ADMIN,
         description="These restaurants are sold by both **Woolix** and **Nova**. Pick one below to move it to the "
                     "other supplier. Customers get that supplier's order steps right away; orders already placed "
-                    "stay with the supplier that has them. The service's on/off switch and price carry over.")
+                    "stay with the supplier that has them. The service's on/off switch and price carry over.\n"
+                    "Each one also has a **2** channel (e.g. Wingstop 2) that always uses the *other* supplier, "
+                    "so moving one swaps its 2 as well. The 2s have their own on/off switch and prices in Services.")
     lines = []
     for key in sdb.SWITCHABLE:
         svc = s["services"].get(key)
         if svc:
+            alt = s["services"].get(sdb.alt_key(key)) or {}
             lines.append(f"{svc.get('emoji', '')} **{svc['name']}**: {PROVIDER_LABELS[svc['provider']]}"
-                         + ("" if svc.get("enabled") else " (off)"))
+                         + ("" if svc.get("enabled") else " (off)")
+                         + (f" · **2**: {PROVIDER_LABELS[alt['provider']]}" + ("" if alt.get("enabled") else " (off)")
+                            if alt else ""))
     add_chunked_field(embed, "Now", "\n".join(lines) or "None")
     if note:
         embed.add_field(name="\u200b", value=note[:1024], inline=False)
@@ -547,7 +553,8 @@ class SupplierSwitchSelect(discord.ui.Select):
         await suppliers_screen(self.shop, interaction,
                                f"{ON} **{svc['name']}** now goes through **{PROVIDER_LABELS[new]}**.")
         await self.shop.log(f"\U0001f500 {interaction.user.mention} moved **{svc['name']}** from "
-                            f"{PROVIDER_LABELS[old]} to {PROVIDER_LABELS[new]}")
+                            f"{PROVIDER_LABELS[old]} to {PROVIDER_LABELS[new]} (its 2 channel now uses "
+                            f"{PROVIDER_LABELS[old]})")
         await self.shop.refresh_dashboard_soon()
 
 

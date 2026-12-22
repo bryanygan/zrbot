@@ -150,6 +150,34 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(db.get_order(legacy["id"])["provider"], "woolix")
             db._conn.close()
 
+    def test_second_services_use_the_other_supplier(self):
+        import os
+        import tempfile
+        from utils.shop_db import ALT_OF, DEFAULT_SETTINGS, ShopDB, partner_key
+        self.assertEqual(set(ALT_OF), {f"{k}_2" for k in set(MOVED) | {"wingstop"}})
+        self.assertEqual((partner_key("wingstop"), partner_key("wingstop_2"), partner_key("canes")),
+                         ("wingstop_2", "wingstop", None))
+        self.assertFalse(any(DEFAULT_SETTINGS["services"][k]["enabled"] for k in ALT_OF))
+        self.assertIs(SERVICES["fiveguys_2"], SERVICES["fiveguys"])           # same Woolix brand
+        with tempfile.TemporaryDirectory() as d:
+            db = ShopDB(os.path.join(d, "s.db"))
+            s = db.get_settings()["services"]
+            self.assertEqual((s["fiveguys"]["provider"], s["fiveguys_2"]["provider"]), ("woolix", "nova"))
+            self.assertEqual((s["wingstop"]["provider"], s["wingstop_2"]["provider"]), ("nova", "woolix"))
+            self.assertEqual(s["fiveguys_2"]["name"], "Five Guys 2")
+            self.assertEqual(s["fiveguys_2"]["description"], "Burgers, fries and shakes for pickup.")   # Nova's
+            # Moving the main one swaps its 2; the 2 keeps its own switch and price.
+            db.update_settings(lambda st: st["services"]["fiveguys_2"].update(enabled=True))
+            db.update_settings(lambda st: st["services"]["fiveguys_2"]["offers"]["1"].update(price_cents=300))
+            db.update_settings(lambda st: st["services"]["fiveguys"].update(provider_choice="nova"))
+            db.update_settings(lambda st: st["services"]["fiveguys_2"].update(provider_choice="nova"))   # ignored
+            s = db.get_settings()["services"]
+            self.assertEqual((s["fiveguys"]["provider"], s["fiveguys_2"]["provider"]), ("nova", "woolix"))
+            self.assertTrue(s["fiveguys_2"]["enabled"])
+            self.assertFalse(s["fiveguys"]["enabled"])
+            self.assertEqual(s["fiveguys_2"]["offers"]["1"]["price_cents"], 300)
+            db._conn.close()
+
     def test_saved_provider_follows_code(self):
         import os
         import tempfile
@@ -397,7 +425,7 @@ class TestFreeItems(WoolixFlowCase):
     def test_all_new_services_registered(self):
         for key in ("wb", "sevenbrew", "phut", "nbc", "cfa", *MOVED):
             self.assertIn(key, SERVICES)
-        self.assertLessEqual(len(SERVICES), 25)                    # /woolixcheck choices limit
+        self.assertLessEqual(len([k for k in SERVICES if k not in sdb.ALT_OF]), 25)   # /woolixcheck choices limit
 
 
 ADDR = {"street": "1600 Amphitheatre Pkwy", "building": "Apt 2", "city": "Mountain View", "state": "CA",
@@ -483,6 +511,29 @@ class TestSwitchMidOrder(FoodCase):
         self.assertIn("switched ordering systems", out.message)
         self.assertEqual(self.db.get_balance(42), 5000)
         self.assertEqual(self.fake.placed, [])
+
+
+class TestSecondChannelOrder(FoodCase):
+    async def test_order_from_the_2_channel_goes_through_woolix_under_its_own_key(self):
+        # fiveguys is on Woolix, so its 2 is Nova; move fiveguys to Nova and the Woolix one becomes fiveguys_2.
+        self.db.update_settings(lambda st: st["services"]["fiveguys"].update(provider_choice="nova"))
+        self.db.update_settings(lambda st: st["services"]["fiveguys_2"].update(enabled=True))
+        sess = Session("fiveguys_2", user_id=42, cart_code="3f9a2c", first_name="Sam", last_name="Lee")
+        self.db.adjust_balance(42, 1000, "topup")
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, sess)
+        self.assertEqual(sess.total_cents, 1507)
+        out = await self.shop.woolix.place(self.user, sess, expected_price=603)
+        self.assertTrue(out.ok, out.message)
+        self.assertEqual(self.fake.placed[0][0], "fiveguys_2")
+        self.assertEqual((out.order["service"], out.order["provider"]), ("fiveguys_2", "woolix"))
+        self.assertIn("fiveguys_2", self.shop.woolix.service_keys)        # so tracking picks it up
+        # The main channel is Nova now, so a Woolix session for it is refused without charging.
+        main = Session("fiveguys", user_id=42, cart_code="3f9a2c", first_name="Sam", last_name="Lee")
+        self.db.update_settings(lambda st: st["services"]["fiveguys"].update(enabled=True))
+        out = await self.shop.woolix.place(self.user, main, expected_price=603)
+        self.assertFalse(out.ok)
+        self.assertIn("switched ordering systems", out.message)
 
 
 class TestDeliveryFlow(FoodCase):

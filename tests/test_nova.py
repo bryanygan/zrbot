@@ -408,6 +408,9 @@ class FakeChannel:
             raise discord.NotFound(MagicMock(status=404), "gone")
         return self.messages[mid]
 
+    async def move(self, *, before=None, after=None, reason=None):
+        self.moved = ("before", before.id) if before else ("after", after.id)
+
     def get_partial_message(self, mid):
         return self.messages.get(mid) or MagicMock(edit=AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "x")))
 
@@ -455,6 +458,29 @@ class TestServiceChannels(NovaCase):
         self.assertIn("chevron", everything)
         self.assertIn("taco", everything)
         self.assertIn("canes", everything)
+
+    async def test_second_channels_pair_up(self):
+        # wingstop is on Nova here, so wingstop_2 is the Woolix one; each gets its own channel, side by side.
+        self.shop.woolix.service_ready = lambda k: True
+        self.db.update_settings(lambda st: st["services"]["wingstop_2"].update(enabled=True))
+        svc = self.shop.settings()["services"]
+        self.assertEqual((svc["wingstop"]["provider"], svc["wingstop_2"]["provider"]), ("nova", "woolix"))
+        keys = self.shop.channels.candidates(include_food=False, include_disabled=False)
+        self.assertEqual(keys[keys.index("wingstop") + 1], "wingstop_2")
+        cat = FakeCategory(self.guild)
+        await self.shop.channels.setup(cat, ["wingstop", "wingstop_2"])
+        main = self.guild.channels[self.shop.channels.channel_for("wingstop")]
+        alt = self.guild.channels[self.shop.channels.channel_for("wingstop_2")]
+        self.assertTrue(alt.name.endswith("wingstop-2"), alt.name)
+        self.assertNotIn("2", main.name)
+        self.assertEqual(alt.moved, ("after", main.id))
+        await self.shop.channels.refresh(force=True)
+        main_text = str(next(iter(main.messages.values())).embed.to_dict())
+        alt_text = str(next(iter(alt.messages.values())).embed.to_dict())
+        self.assertIn(alt.mention, main_text)                   # each points at the other
+        self.assertIn(main.mention, alt_text)
+        self.assertIn("Wingstop 2", alt_text)
+        self.assertIn("cart code", alt_text)                    # the Woolix steps
 
     async def test_setup_creates_read_only_channels_and_is_idempotent(self):
         cat = FakeCategory(self.guild)

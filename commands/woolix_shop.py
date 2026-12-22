@@ -1664,7 +1664,8 @@ class ConfirmOrderButton(discord.ui.Button):
 
 def setup(bot, shop: "Shop") -> None:
     bot.add_dynamic_items(CheckInButton)
-    choices = [app_commands.Choice(name=spec["name"], value=key) for key, spec in SERVICES.items()]
+    choices = [app_commands.Choice(name=spec["name"], value=key) for key, spec in SERVICES.items()
+               if key not in sdb.ALT_OF]
 
     @bot.tree.command(name="woolixcheck", description="Dry-run a Woolix service end to end (free: no food, no credits)")
     @app_commands.describe(service="Which service", zip="A US ZIP code to search around")
