@@ -119,6 +119,24 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "verify_timeout_minutes": 30,
     "provider_low_balance_cents": 500,
     "topup_requests_per_hour": 5,
+    "retention": {
+        "loyalty_enabled": False,
+        "cashback_percent": 0.0,
+        "cashback_min_profit_cents": 25,
+        "referral_enabled": False,
+        "referral_referrer_cents": 0,
+        "referral_referee_cents": 0,
+        "referral_min_order_cents": 300,
+        "happy_hour_enabled": False,
+        "happy_hour_percent": 0.0,
+        "happy_hour_start_hour": 14,
+        "happy_hour_end_hour": 17,
+        "happy_hour_services": [],
+        "vip_enabled": False,
+        "vip_role_id": "",
+        "vip_discount_percent": 0.0,
+        "max_total_discount_percent": 25.0,
+    },
 }
 
 # Woolix services: one offer each ("1"; Burger King has two price tiers), so /shopadmin pricing
@@ -395,12 +413,83 @@ class ShopDB:
                     outcome TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS user_prefs (
+                    user_id INTEGER PRIMARY KEY,
+                    favorites TEXT NOT NULL DEFAULT '[]',
+                    default_zip TEXT,
+                    default_pickup_name TEXT,
+                    preferred_fulfillment TEXT,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS checkout_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    service TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    expected_total_cents INTEGER NOT NULL,
+                    payment_id INTEGER,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS checkout_sessions_user ON checkout_sessions(user_id, id);
+                CREATE TABLE IF NOT EXISTS promo_codes (
+                    code TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    value INTEGER NOT NULL,
+                    min_order_cents INTEGER NOT NULL DEFAULT 0,
+                    max_discount_cents INTEGER NOT NULL DEFAULT 0,
+                    max_uses INTEGER NOT NULL DEFAULT 0,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    per_user_limit INTEGER NOT NULL DEFAULT 1,
+                    services TEXT NOT NULL DEFAULT '[]',
+                    expires_at REAL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_by INTEGER,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS promo_redemptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    order_id INTEGER,
+                    discount_cents INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS promo_redemptions_code_user ON promo_redemptions(code, user_id);
+                CREATE TABLE IF NOT EXISTS referral_codes (
+                    user_id INTEGER PRIMARY KEY,
+                    code TEXT NOT NULL UNIQUE,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS referrals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    referrer_id INTEGER NOT NULL,
+                    referee_id INTEGER NOT NULL UNIQUE,
+                    code TEXT NOT NULL,
+                    order_id INTEGER,
+                    reward_cents INTEGER NOT NULL DEFAULT 0,
+                    referee_reward_cents INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at REAL NOT NULL,
+                    rewarded_at REAL
+                );
                 """
             )
             # Which supplier placed an order, so a service moved between Woolix and Nova keeps its old orders
             # with the supplier that has them. Older rows are filled in from what each supplier saves.
-            if "provider" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(orders)")}:
+            order_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(orders)")}
+            if "provider" not in order_cols:
                 self._conn.execute("ALTER TABLE orders ADD COLUMN provider TEXT")
+            for name, decl in (
+                ("list_price_cents", "INTEGER"),
+                ("discount_cents", "INTEGER NOT NULL DEFAULT 0"),
+                ("promo_code", "TEXT"),
+                ("cashback_cents", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in order_cols:
+                    self._conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {decl}")
             self._conn.execute("UPDATE orders SET provider = 'nova' WHERE provider IS NULL AND items LIKE '%\"nova_id\"%'")
             self._conn.execute("UPDATE orders SET provider = 'woolix' WHERE provider IS NULL AND items LIKE '%\"job_id\"%'")
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(payments)")}
@@ -743,7 +832,9 @@ class ShopDB:
         return d
 
     def create_order_and_charge(self, user_id: int, service: str, offer: str, qty: int,
-                                unit_price_cents: int, provider: str | None = None) -> dict | None:
+                                unit_price_cents: int, provider: str | None = None, *,
+                                list_price_cents: int | None = None, discount_cents: int = 0,
+                                promo_code: str | None = None) -> dict | None:
         """Create an order and debit the wallet atomically. None if funds are insufficient.
 
         ``provider``: the supplier placing it ("woolix" / "nova"); None for oh-my-otp.
@@ -754,15 +845,25 @@ class ShopDB:
             with self._tx() as c:
                 cur = c.execute(
                     "INSERT INTO orders(user_id, service, offer, qty, unit_price_cents, total_cents, status, created_at, "
-                    "updated_at, provider) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (user_id, service, str(offer), qty, unit_price_cents, total, ORDER_PROCESSING, now, now, provider),
+                    "updated_at, provider, list_price_cents, discount_cents, promo_code) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, service, str(offer), qty, unit_price_cents, total, ORDER_PROCESSING, now, now, provider,
+                     list_price_cents, max(0, int(discount_cents or 0)), promo_code),
                 )
                 oid = cur.lastrowid
                 if self._apply_delta(c, user_id, -total, "purchase", f"order:{oid}",
                                      f"{qty}x {service} {offer}", None) is None:
                     raise _Insufficient()  # rolls back the order row too
+                if promo_code:
+                    c.execute("UPDATE promo_codes SET uses = uses + 1 WHERE code = ?", (promo_code.upper(),))
+                    c.execute(
+                        "INSERT INTO promo_redemptions(code, user_id, order_id, discount_cents, created_at) "
+                        "VALUES(?, ?, ?, ?, ?)",
+                        (promo_code.upper(), user_id, oid, max(0, int(discount_cents or 0)), now),
+                    )
                 self._event(c, "order_created", order_id=oid, user_id=user_id, service=service, offer=str(offer),
-                            qty=qty, unit_price_cents=unit_price_cents, total_cents=total, provider=provider)
+                            qty=qty, unit_price_cents=unit_price_cents, total_cents=total, provider=provider,
+                            list_price_cents=list_price_cents, discount_cents=discount_cents, promo_code=promo_code)
         except _Insufficient:
             return None
         return self.get_order(oid)
@@ -851,9 +952,329 @@ class ShopDB:
     def get_order(self, order_id: int) -> dict | None:
         return self._order_row(self._query_one("SELECT * FROM orders WHERE id = ?", (order_id,)))
 
-    def orders_for_user(self, user_id: int, limit: int = 10) -> list[dict]:
-        rows = self._query("SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit))
+    def orders_for_user(self, user_id: int, limit: int = 10, *, offset: int = 0,
+                        active_only: bool = False) -> list[dict]:
+        if active_only:
+            rows = self._query(
+                "SELECT * FROM orders WHERE user_id = ? AND status IN (?, ?) ORDER BY id DESC LIMIT ? OFFSET ?",
+                (user_id, ORDER_PROCESSING, ORDER_HELD, limit, offset),
+            )
+        else:
+            rows = self._query(
+                "SELECT * FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                (user_id, limit, offset),
+            )
         return [self._order_row(r) for r in rows]
+
+    def count_orders_for_user(self, user_id: int, *, active_only: bool = False) -> int:
+        if active_only:
+            row = self._query_one(
+                "SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND status IN (?, ?)",
+                (user_id, ORDER_PROCESSING, ORDER_HELD),
+            )
+        else:
+            row = self._query_one("SELECT COUNT(*) AS n FROM orders WHERE user_id = ?", (user_id,))
+        return int(row["n"]) if row else 0
+
+    def user_stats(self, user_id: int) -> dict:
+        row = self._query_one(
+            "SELECT COUNT(*) AS total_orders, "
+            "SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) AS delivered_orders, "
+            "COALESCE(SUM(CASE WHEN status IN (?, ?) THEN total_cents - refunded_cents ELSE 0 END), 0) AS net_spent_cents, "
+            "COALESCE(SUM(CASE WHEN status = ? AND list_price_cents IS NOT NULL AND list_price_cents > (total_cents - refunded_cents) "
+            "    THEN list_price_cents - (total_cents - refunded_cents) "
+            "    WHEN status = ? THEN discount_cents ELSE 0 END), 0) AS savings_cents, "
+            "COALESCE(SUM(cashback_cents), 0) AS cashback_cents "
+            "FROM orders WHERE user_id = ?",
+            (ORDER_DELIVERED, ORDER_DELIVERED, ORDER_PARTIAL, ORDER_DELIVERED, ORDER_DELIVERED, user_id),
+        )
+        recent_rows = self._query(
+            "SELECT service, MAX(id) AS last_id FROM orders WHERE user_id = ? AND status = ? "
+            "GROUP BY service ORDER BY last_id DESC LIMIT 5",
+            (user_id, ORDER_DELIVERED),
+        )
+        ref = self.referral_stats(user_id)
+        return {
+            "total_orders": int((row["total_orders"] if row else 0) or 0),
+            "delivered_orders": int((row["delivered_orders"] if row else 0) or 0),
+            "net_spent_cents": int((row["net_spent_cents"] if row else 0) or 0),
+            "savings_cents": int((row["savings_cents"] if row else 0) or 0),
+            "cashback_cents": int((row["cashback_cents"] if row else 0) or 0),
+            "referral_earnings_cents": ref["earnings_cents"],
+            "recent_services": [r["service"] for r in recent_rows],
+        }
+
+    # ── user preferences & favorites ────────────────────────────────────
+
+    def get_user_prefs(self, user_id: int) -> dict:
+        row = self._query_one("SELECT * FROM user_prefs WHERE user_id = ?", (user_id,))
+        if not row:
+            return {"user_id": user_id, "favorites": [], "default_zip": None,
+                    "default_pickup_name": None, "preferred_fulfillment": None}
+        d = dict(row)
+        try:
+            d["favorites"] = json.loads(d["favorites"] or "[]")
+        except ValueError:
+            d["favorites"] = []
+        return d
+
+    def update_user_prefs(self, user_id: int, **fields: Any) -> dict:
+        cur = self.get_user_prefs(user_id)
+        for k in ("favorites", "default_zip", "default_pickup_name", "preferred_fulfillment"):
+            if k in fields:
+                cur[k] = fields[k]
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO user_prefs(user_id, favorites, default_zip, default_pickup_name, preferred_fulfillment, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET favorites = excluded.favorites, default_zip = excluded.default_zip, "
+                "default_pickup_name = excluded.default_pickup_name, preferred_fulfillment = excluded.preferred_fulfillment, "
+                "updated_at = excluded.updated_at",
+                (user_id, json.dumps(cur["favorites"]), cur["default_zip"], cur["default_pickup_name"],
+                 cur["preferred_fulfillment"], _now()),
+            )
+        return self.get_user_prefs(user_id)
+
+    def toggle_favorite(self, user_id: int, service_key: str) -> bool:
+        """Toggle ``service_key`` in favorites. Returns True if now favorited."""
+        prefs = self.get_user_prefs(user_id)
+        favs = list(prefs["favorites"])
+        if service_key in favs:
+            favs.remove(service_key)
+            now_fav = False
+        else:
+            favs.append(service_key)
+            now_fav = True
+        self.update_user_prefs(user_id, favorites=favs[-25:])
+        return now_fav
+
+    # ── persistent checkout sessions (Phase 5) ──────────────────────────
+
+    @staticmethod
+    def _checkout_row(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["payload"] = json.loads(d["payload"] or "{}")
+        return d
+
+    def create_checkout_session(self, user_id: int, provider: str, service: str, payload: dict,
+                                expected_total_cents: int, *, ttl_seconds: float = 7200) -> dict:
+        now = _now()
+        with self._tx() as c:
+            cur = c.execute(
+                "INSERT INTO checkout_sessions(user_id, provider, service, payload, expected_total_cents, "
+                "status, created_at, expires_at) VALUES(?, ?, ?, ?, ?, 'active', ?, ?)",
+                (user_id, provider, service, json.dumps(payload), int(expected_total_cents), now, now + ttl_seconds),
+            )
+            sid = cur.lastrowid
+        return self.get_checkout_session(sid)
+
+    def get_checkout_session(self, session_id: int) -> dict | None:
+        return self._checkout_row(self._query_one("SELECT * FROM checkout_sessions WHERE id = ?", (session_id,)))
+
+    def update_checkout_session(self, session_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        if "payload" in fields and fields["payload"] is not None:
+            fields["payload"] = json.dumps(fields["payload"])
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._tx() as c:
+            c.execute(f"UPDATE checkout_sessions SET {cols} WHERE id = ?", (*fields.values(), session_id))
+
+    def consume_checkout_session(self, session_id: int, *, status: str = "consumed") -> bool:
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE checkout_sessions SET status = ? WHERE id = ? AND status = 'active'",
+                (status, session_id),
+            )
+            return cur.rowcount == 1
+
+    # ── promo codes (Phase 10) ──────────────────────────────────────────
+
+    @staticmethod
+    def _promo_row(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        d = dict(row)
+        d["services"] = json.loads(d["services"] or "[]")
+        d["active"] = bool(d["active"])
+        return d
+
+    def upsert_promo(self, code: str, kind: str, value: int, *, min_order_cents: int = 0,
+                     max_discount_cents: int = 0, max_uses: int = 0, per_user_limit: int = 1,
+                     services: list[str] | None = None, expires_at: float | None = None,
+                     active: bool = True, created_by: int | None = None) -> dict:
+        norm = code.strip().upper()
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO promo_codes(code, kind, value, min_order_cents, max_discount_cents, max_uses, uses, "
+                "per_user_limit, services, expires_at, active, created_by, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(code) DO UPDATE SET kind = excluded.kind, value = excluded.value, "
+                "min_order_cents = excluded.min_order_cents, max_discount_cents = excluded.max_discount_cents, "
+                "max_uses = excluded.max_uses, per_user_limit = excluded.per_user_limit, "
+                "services = excluded.services, expires_at = excluded.expires_at, active = excluded.active",
+                (norm, kind, int(value), max(0, int(min_order_cents)), max(0, int(max_discount_cents)),
+                 max(0, int(max_uses)), max(0, int(per_user_limit)), json.dumps(services or []),
+                 expires_at, 1 if active else 0, created_by, _now()),
+            )
+        return self.get_promo(norm)
+
+    def get_promo(self, code: str) -> dict | None:
+        return self._promo_row(self._query_one("SELECT * FROM promo_codes WHERE code = ?", (code.strip().upper(),)))
+
+    def list_promos(self, *, active_only: bool = False) -> list[dict]:
+        sql = "SELECT * FROM promo_codes" + (" WHERE active = 1" if active_only else "") + " ORDER BY created_at DESC"
+        return [self._promo_row(r) for r in self._query(sql)]
+
+    def has_active_promos(self) -> bool:
+        now = _now()
+        row = self._query_one(
+            "SELECT 1 FROM promo_codes WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?) "
+            "AND (max_uses = 0 OR uses < max_uses) AND kind != 'wallet_credit' LIMIT 1",
+            (now,),
+        )
+        return row is not None
+
+    def delete_promo(self, code: str) -> bool:
+        with self._tx() as c:
+            cur = c.execute("DELETE FROM promo_codes WHERE code = ?", (code.strip().upper(),))
+            return cur.rowcount == 1
+
+    def count_promo_uses_by_user(self, code: str, user_id: int) -> int:
+        row = self._query_one(
+            "SELECT COUNT(*) AS n FROM promo_redemptions WHERE code = ? AND user_id = ?",
+            (code.strip().upper(), user_id),
+        )
+        return int(row["n"]) if row else 0
+
+    def redeem_wallet_promo(self, code: str, user_id: int) -> tuple[int, int] | None:
+        """Atomically redeem a ``wallet_credit`` promo code. Returns (credited_cents, new_balance) or None."""
+        norm = code.strip().upper()
+        now = _now()
+        with self._tx() as c:
+            p = c.execute("SELECT * FROM promo_codes WHERE code = ?", (norm,)).fetchone()
+            if not p or not p["active"] or p["kind"] != "wallet_credit":
+                return None
+            if p["expires_at"] and now > float(p["expires_at"]):
+                return None
+            if p["max_uses"] > 0 and p["uses"] >= p["max_uses"]:
+                return None
+            used = c.execute("SELECT COUNT(*) AS n FROM promo_redemptions WHERE code = ? AND user_id = ?",
+                             (norm, user_id)).fetchone()["n"]
+            if p["per_user_limit"] > 0 and used >= p["per_user_limit"]:
+                return None
+            credit = int(p["value"])
+            if credit <= 0:
+                return None
+            c.execute("UPDATE promo_codes SET uses = uses + 1 WHERE code = ?", (norm,))
+            c.execute(
+                "INSERT INTO promo_redemptions(code, user_id, order_id, discount_cents, created_at) VALUES(?, ?, NULL, ?, ?)",
+                (norm, user_id, credit, now),
+            )
+            new_bal = self._apply_delta(c, user_id, credit, "promo", f"promo:{norm}", f"Promo code {norm}", None)
+            return (credit, new_bal)
+
+    # ── referrals & cashback (Phase 10) ─────────────────────────────────
+
+    def get_or_create_referral_code(self, user_id: int) -> str:
+        row = self._query_one("SELECT code FROM referral_codes WHERE user_id = ?", (user_id,))
+        if row:
+            return row["code"]
+        with self._tx() as c:
+            row = c.execute("SELECT code FROM referral_codes WHERE user_id = ?", (user_id,)).fetchone()
+            if row:
+                return row["code"]
+            for _ in range(20):
+                code = "REF-" + "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+                if not c.execute("SELECT 1 FROM referral_codes WHERE code = ?", (code,)).fetchone():
+                    break
+            else:  # pragma: no cover
+                raise RuntimeError("could not generate referral code")
+            c.execute("INSERT INTO referral_codes(user_id, code, created_at) VALUES(?, ?, ?)", (user_id, code, _now()))
+            return code
+
+    def get_referrer_by_code(self, code: str) -> int | None:
+        row = self._query_one("SELECT user_id FROM referral_codes WHERE code = ?", (code.strip().upper(),))
+        return int(row["user_id"]) if row else None
+
+    def get_referral_for_referee(self, referee_id: int) -> dict | None:
+        row = self._query_one("SELECT * FROM referrals WHERE referee_id = ?", (referee_id,))
+        return dict(row) if row else None
+
+    def link_referral(self, referee_id: int, code: str) -> tuple[bool, str]:
+        norm = code.strip().upper()
+        referrer_id = self.get_referrer_by_code(norm)
+        if not referrer_id:
+            return False, f"Referral code `{norm}` wasn't found."
+        if referrer_id == referee_id:
+            return False, "You can't use your own referral code."
+        if self.count_orders_for_user(referee_id) > 0:
+            return False, "Referral codes can only be applied before your first order."
+        with self._tx() as c:
+            existing = c.execute("SELECT 1 FROM referrals WHERE referee_id = ?", (referee_id,)).fetchone()
+            if existing:
+                return False, "You've already applied a referral code."
+            c.execute(
+                "INSERT INTO referrals(referrer_id, referee_id, code, status, created_at) VALUES(?, ?, ?, 'pending', ?)",
+                (referrer_id, referee_id, norm, _now()),
+            )
+            self._event(c, "referral_linked", user_id=referee_id, referrer_id=referrer_id, code=norm)
+        return True, f"Referral code `{norm}` applied! You'll earn your reward after your first qualifying order."
+
+    def referral_stats(self, user_id: int) -> dict:
+        row = self._query_one(
+            "SELECT COUNT(*) AS total, "
+            "SUM(CASE WHEN status = 'rewarded' THEN 1 ELSE 0 END) AS rewarded, "
+            "COALESCE(SUM(CASE WHEN status = 'rewarded' THEN reward_cents ELSE 0 END), 0) AS earned "
+            "FROM referrals WHERE referrer_id = ?",
+            (user_id,),
+        )
+        as_referee = self._query_one(
+            "SELECT COALESCE(referee_reward_cents, 0) AS earned FROM referrals WHERE referee_id = ? AND status = 'rewarded'",
+            (user_id,),
+        )
+        return {
+            "total": int((row["total"] if row else 0) or 0),
+            "rewarded": int((row["rewarded"] if row else 0) or 0),
+            "earnings_cents": int((row["earned"] if row else 0) or 0) + int((as_referee["earned"] if as_referee else 0) or 0),
+        }
+
+    def credit_order_cashback(self, order_id: int, cashback_cents: int) -> bool:
+        """Atomically credit cashback for a delivered order once."""
+        if cashback_cents <= 0:
+            return False
+        with self._tx() as c:
+            row = c.execute("SELECT user_id, status, cashback_cents FROM orders WHERE id = ?", (order_id,)).fetchone()
+            if not row or row["status"] != ORDER_DELIVERED or int(row["cashback_cents"] or 0) > 0:
+                return False
+            c.execute("UPDATE orders SET cashback_cents = ?, updated_at = ? WHERE id = ?",
+                      (int(cashback_cents), _now(), order_id))
+            self._apply_delta(c, row["user_id"], int(cashback_cents), "cashback", f"order:{order_id}",
+                              f"Cashback for order #{order_id}", None)
+            return True
+
+    def reward_referral(self, referee_id: int, order_id: int, referrer_cents: int, referee_cents: int) -> bool:
+        """Atomically reward both parties for a referee's qualifying first order."""
+        with self._tx() as c:
+            ref = c.execute("SELECT * FROM referrals WHERE referee_id = ? AND status = 'pending'",
+                            (referee_id,)).fetchone()
+            if not ref:
+                return False
+            now = _now()
+            c.execute(
+                "UPDATE referrals SET status = 'rewarded', order_id = ?, reward_cents = ?, referee_reward_cents = ?, "
+                "rewarded_at = ? WHERE id = ?",
+                (order_id, max(0, int(referrer_cents)), max(0, int(referee_cents)), now, ref["id"]),
+            )
+            if referrer_cents > 0:
+                self._apply_delta(c, ref["referrer_id"], int(referrer_cents), "referral", f"order:{order_id}",
+                                  "Referral reward", None)
+            if referee_cents > 0:
+                self._apply_delta(c, referee_id, int(referee_cents), "referral", f"order:{order_id}",
+                                  "Welcome referral bonus", None)
+            return True
 
     # ── processed emails ────────────────────────────────────────────────
 

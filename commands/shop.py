@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import contextlib
 import logging
 import os
@@ -37,13 +38,18 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from config import (
-    GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
+    GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, GUILD_ID, OTP_API_BASE, OTP_API_KEY,
     OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, ZELLE_GMAIL_ADDRESS, ZELLE_GMAIL_APP_PASSWORD, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
 from utils.logsafe import safe_json
+from utils.order_helpers import (
+    CATEGORY_META, CATEGORY_ORDER, fulfillment_badge, search_services,
+    service_category, service_fulfillment, service_price_summary,
+)
 from utils.otp_client import MAX_QTY_PER_REQUEST, OTPClient, OTPError, parse_money_value
 from utils.payment_verifier import GmailWatcher, PaymentEmail, evaluate_match, is_connection_limit
+from utils.retention import apply_order_rewards, compute_price_breakdown, is_happy_hour_now, retention_settings, validate_promo
 from utils.shop_db import PAYMENT_METHOD_ORDER, ShopDB
 from utils.shop_utils import (
     DIRECT_METHOD_NOTES, PAYMENT_EMOJIS, card_charge_cents, fmt, method_instructions, method_with_emoji, parse_money,
@@ -497,6 +503,48 @@ class Shop:
         if svc.get("provider") == "nova":
             return self.nova.service_ready(key)
         return True
+
+    def is_vip(self, user: discord.abc.User | int, guild: discord.Guild | None = None) -> bool:
+        """True when VIP pricing is enabled and the user holds the configured Discord role."""
+        r = retention_settings(self.settings())
+        role_id_str = str(r.get("vip_role_id") or "").strip()
+        if not r.get("vip_enabled") or not role_id_str.isdigit():
+            return False
+        role_id = int(role_id_str)
+        roles = getattr(user, "roles", None)
+        if roles is not None:
+            return any(getattr(role, "id", None) == role_id for role in roles)
+        uid = getattr(user, "id", user)
+        g = guild or (self.bot.get_guild(int(GUILD_ID)) if GUILD_ID else None)
+        if g and hasattr(g, "get_member"):
+            member = g.get_member(uid)
+            if member and getattr(member, "roles", None):
+                return any(getattr(role, "id", None) == role_id for role in member.roles)
+        return False
+
+    async def award_order_rewards(self, order_id: int) -> None:
+        """Idempotently credit loyalty cashback & referral bonuses after delivery and DM the user(s)."""
+        try:
+            res = apply_order_rewards(self.db, order_id)
+        except Exception:
+            logger.exception("Applying rewards for order %s failed", order_id)
+            return
+        cb = int(res.get("cashback_cents") or 0)
+        if cb > 0:
+            await self.dm(
+                self.db.get_order(order_id)["user_id"],
+                content=f"\u2728 You earned **{fmt(cb)}** loyalty cashback from order #{order_id}!",
+            )
+        ref_id = res.get("referrer_id")
+        rr_amt = int(res.get("referrer_reward") or 0)
+        re_amt = int(res.get("referee_reward") or 0)
+        if ref_id and rr_amt > 0:
+            await self.dm(ref_id, content=f"\U0001f91d A friend completed their first order! You earned **{fmt(rr_amt)}** referral credit.")
+        if re_amt > 0:
+            await self.dm(
+                self.db.get_order(order_id)["user_id"],
+                content=f"\U0001f91d Welcome bonus! You earned **{fmt(re_amt)}** referral credit from order #{order_id}.",
+            )
 
     def enabled_methods(self, s: dict) -> list[tuple[str, dict]]:
         out = []
@@ -1207,17 +1255,29 @@ class Shop:
         view = discord.ui.View(timeout=None)
         intent = p.get("intent")
         s = self.settings()
-        svc, off = self.offer_info(s, intent["service"], intent["offer"]) if intent else (None, None)
-        if intent and svc and off:
-            total = off["price_cents"] * intent["qty"]
+        summary = None
+        if intent and intent.get("session_id"):
+            cs = self.db.get_checkout_session(int(intent["session_id"]))
+            if cs and cs["status"] == "active" and time.time() < cs["expires_at"]:
+                svc = s["services"].get(cs["service"])
+                name = svc["name"] if svc else cs["service"]
+                summary = f"**{name}** for about **{fmt(cs['expected_total_cents'])}**"
+        elif intent:
+            svc, off = self.offer_info(s, intent["service"], intent["offer"])
+            if svc and off:
+                total = off["price_cents"] * intent["qty"]
+                summary = f"**{intent['qty']}× {svc['name']} {off['label']}** for **{fmt(total)}**"
+        if summary:
             cont = discord.Embed(
                 title="\U0001f6d2 Finish your order",
-                description=(f"**{intent['qty']}× {svc['name']} {off['label']}** for **{fmt(total)}**\n"
-                             "Press the button below to complete it now."),
+                description=(f"{summary}\n"
+                             "Press **Continue Checkout** below to review availability & pricing and confirm."),
                 color=COLOR_SHOP,
             )
             embeds.append(cont)
             view.add_item(ResumeOrderButton(p["id"]))
+            view.add_item(discord.ui.Button(label="Wallet", emoji="\U0001f45b",
+                                            style=discord.ButtonStyle.secondary, custom_id="shop:dash:wallet"))
         else:
             embeds.append(self.services_embed("\U0001f6cd️ What would you like?"))
             view = DashboardView()
@@ -1295,10 +1355,13 @@ class Shop:
     # ═══════════════════════════════════════════════════════════════════
 
     async def purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int,
-                       expected_unit_cents: int | None = None) -> PurchaseOutcome:
+                       expected_unit_cents: int | None = None, *, promo_code: str | None = None,
+                       guild: discord.Guild | None = None) -> PurchaseOutcome:
         self.trace("purchase_requested", user_id=user.id, source="otp", service=service_key, offer=str(offer), qty=qty,
-                   expected_unit_cents=expected_unit_cents, wallet_cents=self.db.get_balance(user.id))
-        out = await self._purchase(user, service_key, offer, qty, expected_unit_cents)
+                   expected_unit_cents=expected_unit_cents, promo_code=promo_code,
+                   wallet_cents=self.db.get_balance(user.id))
+        out = await self._purchase(user, service_key, offer, qty, expected_unit_cents,
+                                   promo_code=promo_code, guild=guild)
         self.trace_outcome(out, user.id, "otp")
         return out
 
@@ -1312,7 +1375,8 @@ class Shop:
                    wallet_cents=getattr(out, "balance_cents", None))
 
     async def _purchase(self, user: discord.abc.User, service_key: str, offer: str, qty: int,
-                        expected_unit_cents: int | None = None) -> PurchaseOutcome:
+                        expected_unit_cents: int | None = None, *, promo_code: str | None = None,
+                        guild: discord.Guild | None = None) -> PurchaseOutcome:
         s = self.settings()
         svc, off = self.offer_info(s, service_key, offer)
         if not s["shop_open"]:
@@ -1325,9 +1389,25 @@ class Shop:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
         if off["price_cents"] < off.get("cost_cents", 0) + off.get("margin_cents", 0):
             return PurchaseOutcome(False, "Price under review", "This item needs a pricing update.")
-        if expected_unit_cents is not None and off["price_cents"] != expected_unit_cents:
+
+        base_total = off["price_cents"] * qty
+        floor_total = (off.get("cost_cents", 0) + off.get("margin_cents", 0)) * qty
+        promo = None
+        if promo_code:
+            promo, p_err = validate_promo(self.db, promo_code, user.id, service_key, base_total)
+            if p_err:
+                return PurchaseOutcome(False, "Promo code invalid", f"{p_err} You have **not** been charged.")
+        bd = compute_price_breakdown(
+            s, base_total, floor_total, service_key=service_key,
+            is_vip=self.is_vip(user, guild), promo=promo,
+        )
+        effective_unit = math.ceil(bd.final_cents / qty) if qty > 0 else off["price_cents"]
+        total = effective_unit * qty
+        discount_applied = max(0, base_total - total)
+
+        if expected_unit_cents is not None and effective_unit != expected_unit_cents:
             return PurchaseOutcome(False, "Price changed",
-                                   f"The price just changed to **{fmt(off['price_cents'])}** each. "
+                                   f"The price just changed to **{fmt(effective_unit)}** each. "
                                    "Please review your order again. You have **not** been charged.")
         if not self.otp.configured:
             await self.alert_owner("otp-missing", "⚠️ **Shop:** a customer tried to buy but `OTP_API_KEY` is not set.")
@@ -1337,8 +1417,7 @@ class Shop:
         if lock.locked():
             return PurchaseOutcome(False, "Please wait", "You already have a purchase in progress.")
         async with lock:
-            unit = off["price_cents"]
-            total = unit * qty
+            unit = effective_unit
             balance = self.db.get_balance(user.id)
             if balance < total:
                 return PurchaseOutcome(False, "Not enough funds",
@@ -1377,7 +1456,13 @@ class Shop:
             async with self.critical():
                 if self.draining:   # checked inside the critical section, so shutdown either waits or we stop
                     return PurchaseOutcome(False, "Updating", UPDATING_MESSAGE)
-                order = self.db.create_order_and_charge(user.id, service_key, str(offer), qty, unit)
+                list_price = base_total
+                order = self.db.create_order_and_charge(
+                    user.id, service_key, str(offer), qty, unit,
+                    list_price_cents=list_price,
+                    discount_cents=discount_applied,
+                    promo_code=bd.promo_code if discount_applied > 0 else None,
+                )
                 if order is None:
                     balance = self.db.get_balance(user.id)
                     return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
@@ -1391,6 +1476,8 @@ class Shop:
                                        "The supplier couldn't fill this order. You were **not** charged "
                                        f"(refunded {fmt(refund)}). Please try again later or contact staff.",
                                        order=order, balance_cents=balance)
+            if status == sdb.ORDER_DELIVERED:
+                self.spawn(self.award_order_rewards(order["id"]))
             msg = f"**{delivered}× {svc['name']} {off['label']}** for **{fmt(unit * delivered)}**."
             if refund:
                 msg += f"\nOnly {delivered} of {qty} could be filled, so **{fmt(refund)}** was refunded to your wallet."
@@ -1545,10 +1632,22 @@ class Shop:
         batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
         # Woolix extras: a pickup QR code image and Chick-fil-A's "I'm here" button, on the last message.
         qr, view = None, None
-        if self.db.order_provider(order) == "woolix":
+        provider = self.db.order_provider(order)
+        if provider == "woolix":
             qr, view = await self.woolix.receipt_attachments(order)
             if qr and embeds:
                 embeds[0].set_image(url="attachment://pickup-qr.png")
+        if provider in ("woolix", "nova") and order["status"] == sdb.ORDER_DELIVERED:
+            from commands.my_orders import receipt_tracking_view
+            from utils.order_helpers import order_meta_from_order
+            db_meta = self.db.kv_get(f"{provider}_meta:{order['id']}") or {}
+            om = order_meta_from_order(order, db_meta)
+            view = receipt_tracking_view(
+                order,
+                store="" if om["is_delivery"] else om["store"],
+                track_url=om["track_url"],
+                include_checkin=(provider == "woolix" and order["service"] == "cfa"),
+            )
 
         def extras(i: int) -> dict:
             if i != len(batches) - 1:
@@ -1653,13 +1752,155 @@ class Shop:
             embed = discord.Embed(title="\U0001f534 Shop closed", description="The shop is temporarily closed. Check back soon!",
                                   color=COLOR_ERR)
             return await self._show(interaction, edit=edit, embed=embed, view=None)
+        uid = interaction.user.id
         services = self.enabled_services(s)
-        embed = self.services_embed()
-        embed.description = f"\U0001f45b Wallet: **{fmt(self.db.get_balance(interaction.user.id))}**"
+        bal = self.db.get_balance(uid)
+        stats = self.db.user_stats(uid)
+        active_n = self.db.count_orders_for_user(uid, active_only=True)
+        prefs = self.db.get_user_prefs(uid)
+
+        embed = discord.Embed(title="\U0001f6cd\ufe0f Munchies Shop", color=COLOR_SHOP)
+        header_lines = [f"\U0001f7e2 **Shop open** · \U0001f45b Balance: **{fmt(bal)}**"]
+        if stats["savings_cents"] > 0:
+            header_lines.append(f"\U0001f4b0 Lifetime savings: **{fmt(stats['savings_cents'])}**")
+        if active_n:
+            header_lines.append(f"\U0001f7e1 You have **{active_n}** active order(s) — press **My Orders** to track.")
+        if is_happy_hour_now(s):
+            hh_pct = float(retention_settings(s)["happy_hour_percent"])
+            header_lines.append(f"\U0001f389 **Happy Hour is live!** {hh_pct:g}% off eligible services.")
+        embed.description = "\n".join(header_lines) + "\n\nChoose a category below, or search for a store."
+
+        # Group enabled services by category
+        by_cat: dict[str, list[tuple[str, dict]]] = {c: [] for c in CATEGORY_ORDER}
+        for key, svc in services:
+            by_cat.setdefault(service_category(key, svc), []).append((key, svc))
+
+        cat_lines = []
+        for cat in CATEGORY_ORDER:
+            items = by_cat.get(cat) or []
+            if not items:
+                continue
+            meta = CATEGORY_META[cat]
+            shown_n = len([k for k, _ in items if k not in sdb.ALT_OF])
+            cat_lines.append(f"{meta['emoji']} **{meta['label']}** ({shown_n}) — {meta['description']}")
+        if cat_lines:
+            embed.add_field(name="Categories", value="\n".join(cat_lines)[:1024], inline=False)
+        else:
+            embed.add_field(name="Catalog", value="No services are available right now.", inline=False)
+
+        svc_map = dict(services)
+        favs = [svc_map[k]["name"] for k in prefs["favorites"] if k in svc_map]
+        if favs:
+            embed.add_field(name="\u2b50 Favorites", value=" · ".join(favs[:6]), inline=False)
+        recent = [svc_map[k]["name"] for k in stats["recent_services"] if k in svc_map]
+        if recent and not favs:
+            embed.add_field(name="\U0001f552 Recently ordered", value=" · ".join(recent[:5]), inline=False)
+
         view = ShopView()
-        if services:
-            view.add_item(ServicePicker(services))
+        for cat in CATEGORY_ORDER:
+            items = by_cat.get(cat) or []
+            if not items:
+                continue
+            meta = CATEGORY_META[cat]
+            view.add_item(CategoryButton(cat, meta["label"], meta["emoji"]))
+        view.add_item(SearchButton())
+        if prefs["favorites"]:
+            view.add_item(FavoritesButton())
+        view.add_item(NavButton("My Orders", "myorders", emoji="\U0001f4e6"))
+        view.add_item(NavButton("Top Up", "topup", emoji="\U0001f4b0", style=discord.ButtonStyle.success))
         view.add_item(NavButton("Wallet", "wallet", emoji="\U0001f45b"))
+        view.add_item(NavButton("Rewards", "rewards", emoji="\U0001f381"))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def open_category(self, interaction: discord.Interaction, category: str, *, page: int = 0,
+                            filter_mode: str = "all", edit: bool = True) -> None:
+        s = self.settings()
+        services = [
+            (k, v) for k, v in self.enabled_services(s)
+            if service_category(k, v) == category and k not in sdb.ALT_OF
+        ]
+        if filter_mode in ("pickup", "delivery"):
+            services = [(k, v) for k, v in services if filter_mode in service_fulfillment(k, v)]
+        services.sort(key=lambda kv: (kv[1].get("name") or kv[0]).lower())
+
+        meta = CATEGORY_META.get(category, {"label": category.title(), "emoji": "\U0001f6cd\ufe0f"})
+        prefs = self.db.get_user_prefs(interaction.user.id)
+        fav_set = set(prefs["favorites"])
+        per_page = 12
+        pages = max(1, math.ceil(len(services) / per_page))
+        page = max(0, min(page, pages - 1))
+        shown = services[page * per_page:(page + 1) * per_page]
+
+        embed = discord.Embed(title=f"{meta['emoji']} {meta['label']}", color=COLOR_SHOP)
+        bal = self.db.get_balance(interaction.user.id)
+        flt_label = f" · Filter: **{filter_mode.title()}**" if filter_mode != "all" else ""
+        embed.description = f"\U0001f45b Balance: **{fmt(bal)}**{flt_label}"
+
+        if not shown:
+            embed.add_field(name="No services", value="Nothing matches this filter right now.", inline=False)
+        else:
+            lines = []
+            for key, svc in shown:
+                star = "\u2b50 " if key in fav_set else ""
+                price = service_price_summary(svc)
+                badge = fulfillment_badge(key, svc)
+                lines.append(f"{star}{svc.get('emoji', '')} **{svc['name']}** — {price} · {badge}".strip())
+            embed.add_field(name=f"Available ({page + 1}/{pages})", value="\n".join(lines)[:1024], inline=False)
+
+        view = ShopView()
+        if shown:
+            view.add_item(ServicePicker(shown))
+        if category == "restaurants":
+            for mode, lbl in (("all", "All"), ("pickup", "Pickup"), ("delivery", "Delivery")):
+                view.add_item(FilterButton(
+                    category, mode, lbl,
+                    style=discord.ButtonStyle.primary if filter_mode == mode else discord.ButtonStyle.secondary,
+                ))
+        if pages > 1:
+            view.add_item(CategoryPageButton(category, page - 1, filter_mode, "Prev", disabled=page <= 0))
+            view.add_item(CategoryPageButton(category, page + 1, filter_mode, "Next", disabled=page >= pages - 1))
+        view.add_item(SearchButton())
+        view.add_item(NavButton("Back", "shop", emoji="\u2b05\ufe0f"))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def open_search(self, interaction: discord.Interaction, query: str, *, edit: bool = False) -> None:
+        s = self.settings()
+        all_svcs = [(k, v) for k, v in self.enabled_services(s) if k not in sdb.ALT_OF]
+        matches = search_services(all_svcs, query)
+        embed = discord.Embed(title=f"\U0001f50d Search: {query[:60]}", color=COLOR_SHOP)
+        if not matches:
+            embed.description = "No matching services found. Try a shorter name or browse by category."
+        else:
+            lines = [
+                f"{svc.get('emoji', '')} **{svc['name']}** — {service_price_summary(svc)} · {fulfillment_badge(k, svc)}".strip()
+                for k, svc in matches[:15]
+            ]
+            embed.description = "\n".join(lines)[:4000]
+        view = ShopView()
+        if matches:
+            view.add_item(ServicePicker(matches[:25]))
+        view.add_item(SearchButton())
+        view.add_item(NavButton("Back", "shop", emoji="\u2b05\ufe0f"))
+        await self._show(interaction, edit=edit, embed=embed, view=view)
+
+    async def open_favorites(self, interaction: discord.Interaction, *, edit: bool = True) -> None:
+        s = self.settings()
+        svc_map = dict(self.enabled_services(s))
+        prefs = self.db.get_user_prefs(interaction.user.id)
+        favs = [(k, svc_map[k]) for k in prefs["favorites"] if k in svc_map]
+        embed = discord.Embed(title="\u2b50 Your Favorites", color=COLOR_SHOP)
+        if not favs:
+            embed.description = "You haven't favorited any services yet.\nUse `/shop favorites` to add or remove favorites."
+        else:
+            lines = [
+                f"{svc.get('emoji', '')} **{svc['name']}** — {service_price_summary(svc)} · {fulfillment_badge(k, svc)}".strip()
+                for k, svc in favs[:25]
+            ]
+            embed.description = "\n".join(lines)[:4000]
+        view = ShopView()
+        if favs:
+            view.add_item(ServicePicker(favs[:25]))
+        view.add_item(NavButton("Back", "shop", emoji="\u2b05\ufe0f"))
         await self._show(interaction, edit=edit, embed=embed, view=view)
 
     async def start_service(self, interaction: discord.Interaction, service_key: str, *, fresh: bool = False) -> None:
@@ -1712,42 +1953,68 @@ class Shop:
         await interaction.edit_original_response(embed=embed, view=view)
 
     def confirm_screen(self, user_id: int, service_key: str, offer: str, qty: int,
-                       note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
+                       note: str | None = None, *, promo_code: str | None = None,
+                       is_vip: bool = False) -> tuple[discord.Embed, discord.ui.View]:
         s = self.settings()
         svc, off = self.offer_info(s, service_key, offer)
-        unit = off["price_cents"]
+        base_unit = off["price_cents"]
+        base_total = base_unit * qty
+        floor_total = (off.get("cost_cents", 0) + off.get("margin_cents", 0)) * qty
+        promo = None
+        if promo_code:
+            promo, p_err = validate_promo(self.db, promo_code, user_id, service_key, base_total)
+            if p_err:
+                note = f"\u26a0\ufe0f {p_err}" + (f"\n{note}" if note else "")
+        bd = compute_price_breakdown(
+            s, base_total, floor_total, service_key=service_key, is_vip=is_vip, promo=promo,
+        )
+        unit = math.ceil(bd.final_cents / qty) if qty > 0 else base_unit
         total = unit * qty
+        discount = max(0, base_total - total)
         balance = self.db.get_balance(user_id)
-        embed = discord.Embed(title="\U0001f9fe Confirm your order", color=COLOR_SHOP)
+        embed = discord.Embed(title="\U0001f9fe Review Your Order", color=COLOR_SHOP)
         if note:
             embed.description = note
         embed.add_field(name="Item", value=f"{svc['name']} {off['label']}", inline=True)
         embed.add_field(name="Quantity", value=str(qty), inline=True)
         embed.add_field(name="Price each", value=fmt(unit), inline=True)
-        embed.add_field(name="Total", value=f"**{fmt(total)}**", inline=True)
+        if discount > 0:
+            embed.add_field(name="Subtotal", value=f"~~{fmt(base_total)}~~", inline=True)
+            embed.add_field(name="Discounts", value=f"-{fmt(discount)}\n" + ", ".join(bd.labels), inline=True)
+        embed.add_field(name="You pay", value=f"**{fmt(total)}**", inline=True)
         embed.add_field(name="Wallet", value=fmt(balance), inline=True)
         view = ShopView()
         if balance >= total:
-            embed.add_field(name="After purchase", value=fmt(balance - total), inline=True)
-            view.add_item(ConfirmPurchaseButton(service_key, offer, qty, unit))
+            embed.add_field(name="Remaining balance", value=fmt(balance - total), inline=True)
+            view.add_item(ConfirmPurchaseButton(service_key, offer, qty, unit, promo_code=bd.promo_code))
         else:
             shortfall = total - balance
             topup = max(shortfall, s["topup_min_cents"])
-            embed.add_field(name="You need", value=f"**{fmt(shortfall)}** more", inline=True)
+            embed.add_field(name="Amount needed", value=f"**{fmt(shortfall)}** more", inline=True)
+            embed.description = (f"{note}\n\n" if note else "") + f"You're **{fmt(shortfall)}** away from completing this order."
             embed.color = COLOR_WARN
-            intent = {"service": service_key, "offer": str(offer), "qty": qty}
+            cs = self.db.create_checkout_session(
+                user_id, "otp", service_key,
+                {"service": service_key, "offer": str(offer), "qty": qty, "promo_code": bd.promo_code},
+                total,
+            )
+            intent = {"session_id": cs["id"], "service": service_key, "offer": str(offer), "qty": qty}
             if topup <= s["topup_max_cents"]:
                 view.add_item(TopUpForOrderButton(topup, intent))
             view.add_item(OtherTopUpButton(intent, topup))
+        if self.db.has_active_promos():
+            view.add_item(ApplyPromoOtpButton(service_key, offer, qty))
         view.add_item(BackToOffersButton(service_key))
         return embed, view
 
     async def confirm_purchase(self, interaction: discord.Interaction, service_key: str, offer: str, qty: int,
-                               unit_cents: int | None = None) -> None:
+                               unit_cents: int | None = None, *, promo_code: str | None = None) -> None:
         await interaction.response.defer()
         await interaction.edit_original_response(
             embed=discord.Embed(title="⏳ Processing your order…", color=COLOR_INFO), view=None)
-        outcome = await self.purchase(interaction.user, service_key, offer, qty, expected_unit_cents=unit_cents)
+        outcome = await self.purchase(interaction.user, service_key, offer, qty,
+                                      expected_unit_cents=unit_cents, promo_code=promo_code,
+                                      guild=interaction.guild)
         await self._show_outcome(interaction, outcome, service_key, offer, qty)
 
     async def _show_outcome(self, interaction: discord.Interaction, outcome: PurchaseOutcome,
@@ -1925,25 +2192,45 @@ class Shop:
         if not intent:
             return await _safe_respond(interaction, "This order was already placed or is no longer available. "
                                                     "Use the shop to buy again.")
-        self.db.update_payment(p["id"], intent=None)  # one click = one order
+        sid = intent.get("session_id")
+        if sid:
+            cs = self.db.get_checkout_session(int(sid))
+            if not cs or cs["user_id"] != interaction.user.id or cs["status"] != "active":
+                self.db.update_payment(p["id"], intent=None)
+                return await _safe_respond(interaction, "This checkout session was already used or cancelled. You haven't been charged.")
+            if time.time() > cs["expires_at"]:
+                self.db.consume_checkout_session(cs["id"], status="expired")
+                self.db.update_payment(p["id"], intent=None)
+                return await _safe_respond(interaction, "Your saved checkout session expired. You haven't been charged — press **Shop** to start again.")
+            self.db.consume_checkout_session(cs["id"], status="consumed")
+            self.db.update_payment(p["id"], intent=None)
+            provider = cs["provider"]
+            payload = cs["payload"]
+            if provider == "otp":
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                embed, view = self.confirm_screen(
+                    interaction.user.id, payload["service"], payload["offer"], int(payload["qty"]),
+                    note="\u2705 Payment received! Review your order and press **Confirm** to complete it.",
+                    promo_code=payload.get("promo_code"),
+                    is_vip=self.is_vip(interaction.user, interaction.guild),
+                )
+                return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            if provider == "woolix":
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                return await self.woolix.resume_session(interaction, cs["service"], payload)
+            if provider == "nova":
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                return await self.nova.resume_session(interaction, cs["service"], payload)
+
+        # Legacy intent fallback (no session_id): re-present confirm screen before charging.
+        self.db.update_payment(p["id"], intent=None)
         await interaction.response.defer(ephemeral=True, thinking=True)
-        outcome = await self.purchase(interaction.user, intent["service"], intent["offer"], int(intent["qty"]))
-        if not outcome.ok:
-            self.db.update_payment(p["id"], intent=intent)
-        if outcome.insufficient:
-            embed, view = self.confirm_screen(interaction.user.id, intent["service"], intent["offer"], int(intent["qty"]),
-                                              note=f"⚠️ {outcome.message}")
-            return await interaction.followup.send(embed=embed, view=view, ephemeral=True)
-        if not outcome.ok:
-            return await interaction.followup.send(embed=discord.Embed(title=f"❌ {outcome.title}",
-                                                                       description=outcome.message, color=COLOR_ERR),
-                                                   ephemeral=True)
-        where = await self.deliver(interaction.user, outcome.order, fallback=interaction.followup)
-        embed = discord.Embed(title=outcome.title, description=outcome.message, color=COLOR_OK)
-        embed.add_field(name="\U0001f45b Wallet balance", value=fmt(outcome.balance_cents), inline=False)
-        if where == "failed":
-            embed.add_field(name="Delivery", value="Couldn't DM you. Open your DMs and use **Wallet → Resend**.", inline=False)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        embed, view = self.confirm_screen(
+            interaction.user.id, intent["service"], intent["offer"], int(intent["qty"]),
+            note="\u2705 Payment received! Review your order and press **Confirm** to complete it.",
+            is_vip=self.is_vip(interaction.user, interaction.guild),
+        )
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
         try:
             await interaction.message.edit(view=None)
         except (discord.HTTPException, AttributeError):
@@ -1966,9 +2253,16 @@ class Shop:
                      f"· {ts(r['created_at'])}" for r in ledger]
             embed.add_field(name="Recent activity", value="\n".join(lines)[:1024], inline=False)
         orders = [o for o in self.db.orders_for_user(uid, 10) if o["delivered_qty"] > 0]
+        stats = self.db.user_stats(uid)
+        desc = f"Balance: **{fmt(balance)}**"
+        if stats["savings_cents"] > 0:
+            desc += f"\n\U0001f4b0 Lifetime savings: **{fmt(stats['savings_cents'])}**"
+        embed.description = desc
         view = ShopView()
         view.add_item(NavButton("Top Up", "topup", emoji="\U0001f4b0", style=discord.ButtonStyle.success))
         view.add_item(NavButton("Shop", "shop", emoji="\U0001f6d2", style=discord.ButtonStyle.primary))
+        view.add_item(NavButton("My Orders", "myorders", emoji="\U0001f4e6"))
+        view.add_item(NavButton("Rewards", "rewards", emoji="\U0001f381"))
         if active:
             view.add_item(NavButton("View top up", "topup", emoji="\U0001f9fe"))
         if orders:
@@ -2017,6 +2311,16 @@ class DashboardView(discord.ui.View):
     async def wallet(self, interaction: discord.Interaction, button: discord.ui.Button):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
+    @discord.ui.button(label="My Orders", emoji="\U0001f4e6", style=discord.ButtonStyle.secondary, custom_id="shop:dash:orders")
+    async def orders(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from commands.my_orders import show_my_orders
+        await run_safely(interaction, show_my_orders(get_shop(), interaction))
+
+    @discord.ui.button(label="Rewards", emoji="\U0001f381", style=discord.ButtonStyle.secondary, custom_id="shop:dash:rewards")
+    async def rewards(self, interaction: discord.Interaction, button: discord.ui.Button):
+        from commands.rewards import show_rewards
+        await run_safely(interaction, show_rewards(get_shop(), interaction))
+
 
 class NavButton(discord.ui.Button):
     def __init__(self, label: str, target: str, *, emoji: str | None = None,
@@ -2031,9 +2335,95 @@ class NavButton(discord.ui.Button):
             coro = shop.open_shop(interaction, edit=True)
         elif self.target == "topup":
             coro = shop.open_topup(interaction, edit=True, intent=self.intent)
+        elif self.target == "myorders":
+            from commands.my_orders import show_my_orders
+            coro = show_my_orders(shop, interaction, edit=True)
+        elif self.target == "rewards":
+            from commands.rewards import show_rewards
+            coro = show_rewards(shop, interaction, edit=True)
         else:
             coro = shop.show_wallet(interaction, edit=True)
         await run_safely(interaction, coro)
+
+
+class CategoryButton(discord.ui.Button):
+    def __init__(self, category: str, label: str, emoji: str):
+        super().__init__(label=label, emoji=emoji, style=discord.ButtonStyle.primary)
+        self.category = category
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_category(interaction, self.category, edit=True))
+
+
+class FilterButton(discord.ui.Button):
+    def __init__(self, category: str, mode: str, label: str, *, style: discord.ButtonStyle):
+        super().__init__(label=label, style=style)
+        self.category, self.mode = category, mode
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_category(interaction, self.category, filter_mode=self.mode, edit=True))
+
+
+class CategoryPageButton(discord.ui.Button):
+    def __init__(self, category: str, target_page: int, filter_mode: str, label: str, *, disabled: bool = False):
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled)
+        self.category, self.target_page, self.filter_mode = category, target_page, filter_mode
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(
+            interaction,
+            get_shop().open_category(interaction, self.category, page=max(0, self.target_page),
+                                     filter_mode=self.filter_mode, edit=True),
+        )
+
+
+class SearchButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Search", emoji="\U0001f50d", style=discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(SearchModal())
+
+
+class SearchModal(discord.ui.Modal, title="Search the shop"):
+    query = discord.ui.TextInput(label="Store or item name", placeholder="e.g. Five Guys, coffee, delivery, CVS", max_length=60)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_search(interaction, self.query.value, edit=not is_public_message(interaction)))
+
+
+class FavoritesButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Favorites", emoji="\u2b50", style=discord.ButtonStyle.secondary)
+
+    async def callback(self, interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_favorites(interaction, edit=True))
+
+
+class ApplyPromoOtpButton(discord.ui.Button):
+    def __init__(self, service_key: str, offer: str, qty: int):
+        super().__init__(label="Apply Promo", emoji="\U0001f39f\ufe0f", style=discord.ButtonStyle.secondary)
+        self.service_key, self.offer, self.qty = service_key, offer, qty
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ApplyPromoOtpModal(self.service_key, self.offer, self.qty))
+
+
+class ApplyPromoOtpModal(discord.ui.Modal, title="Apply promo code"):
+    code = discord.ui.TextInput(label="Promo code", placeholder="Enter code", max_length=32)
+
+    def __init__(self, service_key: str, offer: str, qty: int):
+        super().__init__()
+        self.service_key, self.offer, self.qty = service_key, offer, qty
+
+    async def on_submit(self, interaction: discord.Interaction):
+        shop = get_shop()
+        embed, view = shop.confirm_screen(
+            interaction.user.id, self.service_key, self.offer, self.qty,
+            promo_code=self.code.value.strip().upper(),
+            is_vip=shop.is_vip(interaction.user, interaction.guild),
+        )
+        await run_safely(interaction, interaction.response.edit_message(embed=embed, view=view))
 
 
 class ServicePicker(discord.ui.Select):
@@ -2083,13 +2473,22 @@ class QuantityModal(discord.ui.Modal):
 
 
 class ConfirmPurchaseButton(discord.ui.Button):
-    def __init__(self, service_key: str, offer: str, qty: int, unit_cents: int | None = None):
+    def __init__(self, service_key: str, offer: str, qty: int, unit_cents: int | None = None,
+                 *, promo_code: str | None = None):
         super().__init__(label="Confirm purchase", emoji="✅", style=discord.ButtonStyle.success)
         self.service_key, self.offer, self.qty, self.unit_cents = service_key, offer, qty, unit_cents
+        self.promo_code = promo_code
+        self._clicked = False
 
     async def callback(self, interaction: discord.Interaction):
-        await run_safely(interaction, get_shop().confirm_purchase(interaction, self.service_key, self.offer, self.qty,
-                                                                  self.unit_cents))
+        if self._clicked:
+            return await interaction.response.send_message("Order already submitted — please wait.", ephemeral=True)
+        self._clicked = True
+        self.disabled = True
+        await run_safely(interaction, get_shop().confirm_purchase(
+            interaction, self.service_key, self.offer, self.qty,
+            self.unit_cents, promo_code=self.promo_code,
+        ))
 
 
 class BackToOffersButton(discord.ui.Button):
@@ -2356,12 +2755,59 @@ def setup(bot: commands.Bot) -> Shop:
     async def wallet_cmd(interaction: discord.Interaction):
         await run_safely(interaction, get_shop().show_wallet(interaction))
 
-    from commands import service_channels, shop_admin, shop_logs, woolix_shop
+    shop_group = app_commands.Group(
+        name="shop",
+        description="Browse the shop, search stores, or manage favorites",
+        allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
+    )
+
+    @shop_group.command(name="browse", description="Open the categorized shop menu")
+    async def shop_browse_cmd(interaction: discord.Interaction):
+        await run_safely(interaction, get_shop().open_shop(interaction))
+
+    @shop_group.command(name="search", description="Search restaurants, drinks, and coupons")
+    @app_commands.describe(query="Store or item name (e.g. Five Guys, coffee, delivery)")
+    async def shop_search_cmd(interaction: discord.Interaction, query: str):
+        await run_safely(interaction, get_shop().open_search(interaction, query))
+
+    @shop_group.command(name="favorites", description="View your favorites or toggle a service")
+    @app_commands.describe(toggle="Optional: service key to add/remove from favorites")
+    async def shop_favorites_cmd(interaction: discord.Interaction, toggle: str | None = None):
+        shop = get_shop()
+        if toggle:
+            key = toggle.strip().lower()
+            s = shop.settings()
+            if key not in s["services"]:
+                return await interaction.response.send_message("Service not found.", ephemeral=True)
+            now_fav = shop.db.toggle_favorite(interaction.user.id, key)
+            name = s["services"][key]["name"]
+            return await interaction.response.send_message(
+                (f"\u2b50 Added **{name}** to your favorites!" if now_fav
+                 else f"Removed **{name}** from your favorites."),
+                ephemeral=True,
+            )
+        await run_safely(interaction, shop.open_favorites(interaction, edit=False))
+
+    @shop_favorites_cmd.autocomplete("toggle")
+    async def _fav_ac(interaction: discord.Interaction, current: str):
+        q = current.lower()
+        s = get_shop().settings()
+        return [
+            app_commands.Choice(name=svc["name"], value=k)
+            for k, svc in s["services"].items()
+            if k not in sdb.ALT_OF and (q in k or q in svc["name"].lower())
+        ][:25]
+
+    bot.tree.add_command(shop_group)
+
+    from commands import my_orders, rewards, service_channels, shop_admin, shop_logs, woolix_shop
     shop_admin.setup(bot, _shop)
     from commands import card_admin
     card_admin.setup(bot, _shop)
     shop_logs.setup(bot, _shop)
     service_channels.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)
-    logger.info("Shop registered (wallet + admin commands)")
+    my_orders.setup(bot, _shop)
+    rewards.setup(bot, _shop)
+    logger.info("Shop registered (wallet + shop + myorders + rewards + admin commands)")
     return _shop

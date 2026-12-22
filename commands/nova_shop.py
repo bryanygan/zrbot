@@ -32,6 +32,7 @@ from utils import shop_db as sdb
 from utils.nova_client import (
     FINAL, SERVICES, UNCLEAR_CODES, WORKING, NovaClient, NovaError, normalize_cart_code,
 )
+from utils.retention import compute_price_breakdown, validate_promo
 from utils.shop_utils import fmt
 
 if TYPE_CHECKING:
@@ -98,6 +99,9 @@ class Review:
     subtotal: int = 0
     created: float = field(default_factory=time.time)
     done: bool = False          # confirmed or cancelled: the timeout must not cancel it at Nova
+    promo_code: str | None = None
+    discount_cents: int = 0
+    base_price_cents: int = 0
 
 
 @dataclass
@@ -177,13 +181,44 @@ class NovaShop:
                 "**2.** Press **Order** here and paste the code\n"
                 "**3.** Check the price and press **Confirm**. Your order number arrives in your DMs")
 
+    def _base_and_floor(self, review: Review, off: dict) -> tuple[int, int]:
+        base = price_for(off, review.total_cents - review.delivery_fee, 0) + review.delivery_fee + review.tip
+        floor = review.fee_cents + off.get("margin_cents", 0)
+        return max(base, floor, 1), max(floor, 1)
+
+    def apply_discounts(self, review: Review, off: dict, *, promo_code: str | None = None):
+        base, floor = self._base_and_floor(review, off)
+        promo = None
+        if promo_code:
+            promo, _ = validate_promo(self.shop.db, promo_code, review.user_id, review.service_key, base)
+        bd = compute_price_breakdown(
+            self.shop.settings(), base, floor, service_key=review.service_key,
+            is_vip=self.shop.is_vip(review.user_id), promo=promo,
+        )
+        review.base_price_cents = bd.base_cents
+        review.discount_cents = bd.discount_cents
+        review.promo_code = bd.promo_code
+        review.price_cents = bd.final_cents
+        return bd
+
+    async def resume_session(self, interaction: discord.Interaction, key: str, payload: dict) -> None:
+        """Re-price a saved Nova cart code after a top-up so the customer gets a fresh review to confirm."""
+        code = payload.get("cart_code") or ""
+        tip = int(payload.get("tip") or 0)
+        if not code:
+            return await self._edit(interaction, self._error("Your saved cart code is missing. Paste it again to start over." + NOT_CHARGED))
+        return await self._begin_after_defer(interaction, key, code, tip)
+
     async def begin(self, interaction: discord.Interaction, key: str, raw_code: str, tip: int = 0) -> None:
-        shop_mod = _shop_mod()
         code = normalize_cart_code(raw_code)
         if not code:
             return await interaction.response.send_message(
                 "That doesn't look like a cart code. It's 6 letters and numbers, like `TG443E`.", ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
+        await self._begin_after_defer(interaction, key, code, tip)
+
+    async def _begin_after_defer(self, interaction: discord.Interaction, key: str, code: str, tip: int = 0) -> None:
+        shop_mod = _shop_mod()
         why = self._available(key)
         if why:
             return await self._edit(interaction, self._error(why))
@@ -242,7 +277,8 @@ class NovaShop:
 
     def review_screen(self, review: Review, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
         shop_mod = _shop_mod()
-        svc, _off = self._service(review.service_key)
+        svc, off = self._service(review.service_key)
+        bd = self.apply_discounts(review, off, promo_code=review.promo_code) if off else None
         balance = self.shop.db.get_balance(review.user_id)
         e = discord.Embed(title=f"\U0001f9fe Confirm your {svc['name']} order", color=shop_mod.COLOR_SHOP)
         e.description = note or ""
@@ -255,6 +291,10 @@ class NovaShop:
         e.add_field(name="Recipient" if review.address else "Name for pickup", value=review.pickup_name or "—", inline=True)
         if svc.get("offers", {}).get(OFFER_KEY, {}).get("percent") is not None:
             e.add_field(name="Menu price", value=f"~~{fmt(review.total_cents)}~~", inline=True)
+            if review.total_cents > review.price_cents:
+                e.add_field(name="You save", value=f"**{fmt(review.total_cents - review.price_cents)}**", inline=True)
+        if bd and bd.discount_cents > 0:
+            e.add_field(name="Discounts", value=f"-{fmt(bd.discount_cents)} ({', '.join(bd.labels)})", inline=True)
         e.add_field(name="You pay", value=f"**{fmt(review.price_cents)}**", inline=True)
         e.add_field(name="Wallet", value=fmt(balance), inline=True)
         view = NovaReviewView(review)
@@ -262,10 +302,25 @@ class NovaShop:
             e.add_field(name="After purchase", value=fmt(balance - review.price_cents), inline=True)
             view.add_item(ConfirmButton(review))
         else:
+            s = self.shop.settings()
+            shortfall = review.price_cents - balance
+            topup = max(shortfall, s["topup_min_cents"])
             e.color = shop_mod.COLOR_WARN
-            e.add_field(name="You need", value=f"**{fmt(review.price_cents - balance)}** more", inline=True)
-            view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕", style=discord.ButtonStyle.primary))
-            e.set_footer(text="After topping up, paste the same cart code again.")
+            e.add_field(name="You need", value=f"**{fmt(shortfall)}** more", inline=True)
+            cs = self.shop.db.create_checkout_session(
+                review.user_id, "nova", review.service_key,
+                {"cart_code": review.cart_code, "tip": review.tip, "service_key": review.service_key},
+                review.price_cents,
+            )
+            intent = {"session_id": cs["id"], "service": review.service_key, "offer": OFFER_KEY, "qty": 1}
+            if topup <= s["topup_max_cents"]:
+                view.add_item(shop_mod.TopUpForOrderButton(topup, intent))
+            else:
+                view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕",
+                                                 style=discord.ButtonStyle.primary, intent=intent))
+            e.set_footer(text="Your cart code is saved! After topping up, press Continue Checkout in your DM.")
+        if self.shop.db.has_active_promos():
+            view.add_item(ApplyPromoNovaButton(review))
         if review.expires:
             e.add_field(name="Review expires", value=f"<t:{int(review.expires)}:R>")
         view.add_item(CancelButton(review))
@@ -354,9 +409,10 @@ class NovaShop:
         if (review.expires and time.time() >= review.expires) or time.time() - review.created > REVIEW_SECONDS + 20:
             return NovaOutcome(False, "Review expired", "This review expired. Paste the cart code again." + NOT_CHARGED)
         svc, off = self._service(review.service_key)
-        price = max(price_for(off, review.total_cents - review.delivery_fee, 0) + review.delivery_fee + review.tip,
-                    review.fee_cents + off.get("margin_cents", 0))
-        if price != review.price_cents:
+        expected = review.price_cents
+        bd = self.apply_discounts(review, off, promo_code=review.promo_code)
+        price = bd.final_cents
+        if price != expected:
             review.price_cents = price
             return NovaOutcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please check it again.",
                                reconfirm=True)
@@ -386,8 +442,12 @@ class NovaShop:
             try:
                 if self.shop.draining:
                     return NovaOutcome(False, "Updating", _shop_mod().UPDATING_MESSAGE)
-                order = self.shop.db.create_order_and_charge(user.id, review.service_key, OFFER_KEY, 1, price,
-                                                             provider="nova")
+                order = self.shop.db.create_order_and_charge(
+                    user.id, review.service_key, OFFER_KEY, 1, price, provider="nova",
+                    list_price_cents=review.total_cents if review.total_cents > 0 else bd.base_cents,
+                    discount_cents=bd.discount_cents,
+                    promo_code=bd.promo_code,
+                )
                 if order is None:
                     return NovaOutcome(False, "Not enough funds", "Your wallet changed. Please check again.", reconfirm=True)
                 self.shop.db.set_order_tracking(order["id"], [review.nova_id])
@@ -469,6 +529,7 @@ class NovaShop:
                                       track_ids=order["track_ids"],
                                       cost_cents=fee if fee is not None else int(meta.get("fee_cents") or 0),
                                       refund_cents=0, error=None)
+            self.shop.spawn(self.shop.award_order_rewards(order_id))
             cost = fee if fee is not None else int(meta.get("fee_cents") or 0)
             await self.shop.log(f"\U0001f354 Nova order #{order_id}: <@{uid}> {name} for {fmt(order['total_cents'])} (placed)"
                                 f" · cost {fmt(cost)} · profit {fmt(order['total_cents'] - cost)} · "
@@ -654,6 +715,34 @@ class NovaReviewView(discord.ui.View):
         await _shop_mod()._safe_respond(interaction, "⚠️ Something went wrong. Please try again.")
 
 
+class ApplyPromoNovaButton(discord.ui.Button):
+    def __init__(self, review: Review):
+        super().__init__(label="Apply Promo", emoji="\U0001f39f\ufe0f", style=discord.ButtonStyle.secondary)
+        self.review = review
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ApplyPromoNovaModal(self.review))
+
+
+class ApplyPromoNovaModal(discord.ui.Modal, title="Apply promo code"):
+    code = discord.ui.TextInput(label="Promo code", placeholder="Enter code", max_length=32)
+
+    def __init__(self, review: Review):
+        super().__init__()
+        self.review = review
+
+    async def on_submit(self, interaction: discord.Interaction):
+        norm = self.code.value.strip().upper()
+        _, off = _flow()._service(self.review.service_key)
+        base, _ = _flow()._base_and_floor(self.review, off)
+        promo, err = validate_promo(_flow().shop.db, norm, interaction.user.id, self.review.service_key, base)
+        if err or not promo:
+            return await interaction.response.send_message(f"\u274c {err or 'Invalid code.'}", ephemeral=True)
+        self.review.promo_code = promo["code"]
+        embed, view = _flow().review_screen(self.review, note=f"\u2705 Applied promo `{promo['code']}`.")
+        await _shop_mod().run_safely(interaction, interaction.response.edit_message(embed=embed, view=view))
+
+
 class ConfirmButton(discord.ui.Button):
     def __init__(self, review: Review):
         super().__init__(label=f"Confirm · {fmt(review.price_cents)}", emoji="✅", style=discord.ButtonStyle.success)
@@ -663,6 +752,7 @@ class ConfirmButton(discord.ui.Button):
         if self.review.done:
             return await interaction.response.send_message("This order was already confirmed or cancelled.", ephemeral=True)
         self.review.done = True
+        self.disabled = True
         await _shop_mod().run_safely(interaction, _flow().confirm_review(interaction, self.review))
 
 

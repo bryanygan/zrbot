@@ -43,6 +43,8 @@ from config import WOOLIX_API_BASE, WOOLIX_API_KEY, WOOLIX_OWNER_ID
 from utils import card_pool as cp
 from utils import shop_db as sdb
 from utils.card_pool import CardPool
+from utils.order_helpers import format_error_message
+from utils.retention import compute_price_breakdown, validate_promo
 from utils.shop_utils import fmt
 from utils.woolix_client import (
     FINAL_STATUSES, FOOD_MAX_TOTAL_CENTS, SERVICES, clean_pickup_time, TACO_ITEMS, ZIP_RE, WoolixClient, WoolixError,
@@ -127,6 +129,7 @@ class Session:
     variants: list = field(default_factory=list)
     listing: list = field(default_factory=list)     # the items on screen, for paging
     page: int = 0
+    promo_code: str | None = None
 
     def selection(self) -> dict:
         return {"zip": self.zip, "store": self.store, "item_id": self.item_id, "item_name": self.item_name,
@@ -153,6 +156,71 @@ class Session:
                 d.update(deliver_to=self.delivery_address, delivery_fee_cents=self.delivery_fee_cents,
                          tip_cents=self.tip_cents)
         return {k: v for k, v in d.items() if v not in ("", None, [])}
+
+    def to_payload(self) -> dict:
+        """Serializable subset of this session for persistent checkout resume (never stores cards)."""
+        return {
+            "service_key": self.service_key,
+            "zip": self.zip,
+            "store": self.store,
+            "store_label": self.store_label,
+            "item_id": self.item_id,
+            "item_name": self.item_name,
+            "option_id": self.option_id,
+            "extra_id": self.extra_id,
+            "extra_name": self.extra_name,
+            "slot_at": self.slot_at,
+            "slot_label": self.slot_label,
+            "first_name": self.first_name,
+            "last_name": self.last_name,
+            "tier": self.tier,
+            "variant_label": self.variant_label,
+            "pickup_method": self.pickup_method,
+            "cart_code": self.cart_code,
+            "quoted_code": self.quoted_code,
+            "items": list(self.items),
+            "subtotal_cents": self.subtotal_cents,
+            "total_cents": self.total_cents,
+            "fee_cents": self.fee_cents,
+            "delivery": dict(self.delivery),
+            "delivery_fee_cents": self.delivery_fee_cents,
+            "tip_cents": self.tip_cents,
+            "ready": self.ready,
+            "promo_code": self.promo_code,
+        }
+
+    @classmethod
+    def from_payload(cls, user_id: int, data: dict) -> "Session":
+        return cls(
+            service_key=data["service_key"],
+            user_id=user_id,
+            zip=data.get("zip", ""),
+            store=data.get("store", ""),
+            store_label=data.get("store_label", ""),
+            item_id=data.get("item_id", ""),
+            item_name=data.get("item_name", ""),
+            option_id=data.get("option_id", ""),
+            extra_id=data.get("extra_id", ""),
+            extra_name=data.get("extra_name", ""),
+            slot_at=data.get("slot_at", ""),
+            slot_label=data.get("slot_label", ""),
+            first_name=data.get("first_name", ""),
+            last_name=data.get("last_name", ""),
+            tier=data.get("tier", ""),
+            variant_label=data.get("variant_label", ""),
+            pickup_method=data.get("pickup_method", ""),
+            cart_code=data.get("cart_code", ""),
+            quoted_code=data.get("quoted_code", ""),
+            items=list(data.get("items") or []),
+            subtotal_cents=int(data.get("subtotal_cents") or 0),
+            total_cents=int(data.get("total_cents") or 0),
+            fee_cents=int(data.get("fee_cents") or 0),
+            delivery=dict(data.get("delivery") or {}),
+            delivery_fee_cents=int(data.get("delivery_fee_cents") or 0),
+            tip_cents=int(data.get("tip_cents") or 0),
+            ready=data.get("ready", ""),
+            promo_code=data.get("promo_code"),
+        )
 
     @property
     def is_food(self) -> bool:
@@ -455,6 +523,11 @@ class WoolixShop:
         view = _shop_mod().ShopView()
         if retry_zip and sess is not None:
             view.add_item(ChangeZipButton(sess))
+        if sess is not None:
+            partner = sdb.partner_key(sess.service_key)
+            p_svc = self.shop.settings()["services"].get(partner) if partner else None
+            if partner and p_svc and p_svc.get("enabled") and self.shop.service_ready(partner, p_svc):
+                view.add_item(TryPartnerButton(partner, p_svc["name"]))
         view.add_item(_shop_mod().NavButton("Shop", "shop", emoji="\U0001f6d2"))
         return e, view
 
@@ -679,10 +752,25 @@ class WoolixShop:
         view.add_item(BackToStoresButton(sess))
         await self._edit(interaction, e, view)
 
+    def price_breakdown_for(self, sess: Session, off: dict, user_id: int | None = None,
+                            guild: discord.Guild | None = None):
+        """Base price + retention discounts (floored at supplier cost + minimum margin)."""
+        base = self.price_for(sess, off)
+        floor = max(sess.fee_cents, off.get("cost_cents", 0)) + off.get("margin_cents", 0)
+        uid = user_id if user_id is not None else sess.user_id
+        promo = None
+        if sess.promo_code:
+            promo, _ = validate_promo(self.shop.db, sess.promo_code, uid, sess.service_key, base)
+        is_vip = self.shop.is_vip(uid, guild) if uid else False
+        return compute_price_breakdown(
+            self.shop.settings(), base, floor, service_key=sess.service_key, is_vip=is_vip, promo=promo,
+        )
+
     def confirm_screen(self, user_id: int, sess: Session, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
         shop_mod = _shop_mod()
         svc, off = self._service(sess.service_key, sess.offer)
-        price = self.price_for(sess, off)
+        bd = self.price_breakdown_for(sess, off, user_id=user_id)
+        price = bd.final_cents
         balance = self.shop.db.get_balance(user_id)
         e = discord.Embed(title="\U0001f9fe Confirm your order", color=shop_mod.COLOR_SHOP)
         if note:
@@ -714,6 +802,10 @@ class WoolixShop:
         if sess.is_food:
             e.add_field(name="Menu price" + (" (with fees & tip)" if sess.is_delivery else ""),
                         value=f"~~{fmt(sess.total_cents)}~~", inline=True)
+            if sess.total_cents > price:
+                e.add_field(name="You save", value=f"**{fmt(sess.total_cents - price)}**", inline=True)
+        if bd.discount_cents > 0:
+            e.add_field(name="Discounts", value=f"-{fmt(bd.discount_cents)} ({', '.join(bd.labels)})", inline=True)
         e.add_field(name="Price", value=f"**{fmt(price)}**", inline=True)
         e.add_field(name="Wallet", value=fmt(balance), inline=True)
         view = shop_mod.ShopView()
@@ -721,10 +813,21 @@ class WoolixShop:
             e.add_field(name="After purchase", value=fmt(balance - price), inline=True)
             view.add_item(ConfirmOrderButton(sess, price))
         else:
+            s = self.shop.settings()
+            shortfall = price - balance
+            topup = max(shortfall, s["topup_min_cents"])
             e.color = shop_mod.COLOR_WARN
-            e.add_field(name="You need", value=f"**{fmt(price - balance)}** more", inline=True)
-            view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕", style=discord.ButtonStyle.primary))
-            e.set_footer(text="After topping up, open the shop again to place this order.")
+            e.add_field(name="You need", value=f"**{fmt(shortfall)}** more", inline=True)
+            cs = self.shop.db.create_checkout_session(
+                user_id, "woolix", sess.service_key, sess.to_payload(), price,
+            )
+            intent = {"session_id": cs["id"], "service": sess.service_key, "offer": sess.offer, "qty": 1}
+            if topup <= s["topup_max_cents"]:
+                view.add_item(shop_mod.TopUpForOrderButton(topup, intent))
+            else:
+                view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕",
+                                                 style=discord.ButtonStyle.primary, intent=intent))
+            e.set_footer(text="Your order is saved! After topping up, press Continue Checkout in your DM.")
         if not sess.is_food:     # Food Pickup already asked for the name with the cart code
             view.add_item(PickupNameButton(sess))
         elif sess.can_deliver and sess.is_delivery:
@@ -734,8 +837,26 @@ class WoolixShop:
             view.add_item(DropoffPicker(sess))
         elif sess.can_deliver:
             view.add_item(DeliveryButton(sess))
+        if self.shop.db.has_active_promos():
+            view.add_item(ApplyPromoWoolixButton(sess))
         view.add_item(BackToStoresButton(sess))
         return e, view
+
+    async def resume_session(self, interaction: discord.Interaction, service_key: str, payload: dict) -> None:
+        """Restore a saved Woolix checkout after a top-up, re-verify availability/price, and ask to confirm."""
+        sess = Session.from_payload(interaction.user.id, payload)
+        if sess.is_food and sess.cart_code:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title="⏳ Re-checking your cart…", color=_shop_mod().COLOR_INFO), view=None)
+            return await self.food_review(interaction, sess, code=sess.cart_code, first=sess.first_name,
+                                          last=sess.last_name, slot=sess.slot_at, delivery=sess.delivery or {})
+        ok, why = self._available(sess.service_key, sess.offer)
+        if not ok:
+            embed, view = self._error_screen(format_error_message(why, charged=False, next_step="Browse the shop for alternatives."), sess)
+            return await interaction.edit_original_response(embed=embed, view=view)
+        embed, view = self.confirm_screen(interaction.user.id, sess,
+                                          note="\u2705 Payment received! Review your order and press **Confirm order**.")
+        await interaction.edit_original_response(embed=embed, view=view)
 
     async def show_confirm(self, interaction: discord.Interaction, sess: Session, note: str | None = None) -> None:
         self.shop.trace("confirm_shown", user_id=sess.user_id, source="woolix", note=note, **sess.summary())
@@ -796,7 +917,8 @@ class WoolixShop:
             problem = await self.requote_food(sess)
             if problem:
                 return Outcome(False, "Cart changed", problem + NOT_CHARGED)
-        price = self.price_for(sess, off)
+        bd = self.price_breakdown_for(sess, off, user_id=user.id)
+        price = bd.final_cents
         if expected_price is not None and price != expected_price:
             return Outcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please review your order again."
                            + NOT_CHARGED, reconfirm=True)
@@ -814,7 +936,13 @@ class WoolixShop:
             try:
                 if self.shop.draining:
                     return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
-                order = self.shop.db.create_order_and_charge(user.id, sess.service_key, offer, 1, price, provider="woolix")
+                list_price = sess.total_cents if sess.is_food and sess.total_cents > 0 else bd.base_cents
+                order = self.shop.db.create_order_and_charge(
+                    user.id, sess.service_key, offer, 1, price, provider="woolix",
+                    list_price_cents=list_price,
+                    discount_cents=bd.discount_cents,
+                    promo_code=bd.promo_code,
+                )
                 if order is None:
                     return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.",
                                    reconfirm=True)
@@ -997,6 +1125,7 @@ class WoolixShop:
             self.shop.db.finish_order(order_id, status=sdb.ORDER_DELIVERED, delivered_qty=1, items=[item],
                                       track_ids=order["track_ids"], cost_cents=cost, refund_cents=0, error=None)
             order = self.shop.db.get_order(order_id)
+            self.shop.spawn(self.shop.award_order_rewards(order_id))
             await self.shop.log(f"\U0001f32e Woolix order #{order_id}: <@{user_id}> {svc['name'] if svc else order['service']} "
                                 f"for {fmt(order['total_cents'])} (confirmed) · cost {fmt(cost)} · profit "
                                 f"{fmt(order['total_cents'] - cost)} · {meta.get('store') or '?'} · "
@@ -1744,12 +1873,54 @@ class PickupNameButton(discord.ui.Button):
         await interaction.response.send_modal(PickupNameModal(self.sess))
 
 
+class TryPartnerButton(discord.ui.Button):
+    def __init__(self, partner_key: str, partner_name: str):
+        super().__init__(label=f"Try {partner_name}", emoji="\U0001f501", style=discord.ButtonStyle.primary)
+        self.partner_key = partner_key
+
+    async def callback(self, interaction: discord.Interaction):
+        await _run(interaction, _shop_mod().get_shop().start_service(interaction, self.partner_key))
+
+
+class ApplyPromoWoolixButton(discord.ui.Button):
+    def __init__(self, sess: Session):
+        super().__init__(label="Apply Promo", emoji="\U0001f39f\ufe0f", style=discord.ButtonStyle.secondary)
+        self.sess = sess
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ApplyPromoWoolixModal(self.sess))
+
+
+class ApplyPromoWoolixModal(discord.ui.Modal, title="Apply promo code"):
+    code = discord.ui.TextInput(label="Promo code", placeholder="Enter code", max_length=32)
+
+    def __init__(self, sess: Session):
+        super().__init__()
+        self.sess = sess
+
+    async def on_submit(self, interaction: discord.Interaction):
+        norm = self.code.value.strip().upper()
+        svc, off = _flow()._service(self.sess.service_key, self.sess.offer)
+        base = _flow().price_for(self.sess, off)
+        promo, err = validate_promo(_flow().shop.db, norm, interaction.user.id, self.sess.service_key, base)
+        if err or not promo:
+            return await interaction.response.send_message(f"\u274c {err or 'Invalid code.'}", ephemeral=True)
+        self.sess.promo_code = promo["code"]
+        embed, view = _flow().confirm_screen(interaction.user.id, self.sess, note=f"\u2705 Applied promo `{promo['code']}`.")
+        await _run(interaction, interaction.response.edit_message(embed=embed, view=view))
+
+
 class ConfirmOrderButton(discord.ui.Button):
     def __init__(self, sess: Session, price_cents: int):
         super().__init__(label="Confirm order", emoji="✅", style=discord.ButtonStyle.success)
         self.sess, self.price_cents = sess, price_cents
+        self._clicked = False
 
     async def callback(self, interaction: discord.Interaction):
+        if self._clicked:
+            return await interaction.response.send_message("Order already submitted — please wait.", ephemeral=True)
+        self._clicked = True
+        self.disabled = True
         await _run(interaction, _flow().confirm_order(interaction, self.sess, self.price_cents))
 
 
