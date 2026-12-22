@@ -21,6 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from utils import shop_db as sdb
 from utils.shop_utils import fmt
 
 if TYPE_CHECKING:
@@ -117,6 +118,13 @@ class ServiceChannels:
             e.add_field(name="How it works", value="**1.** Press **Top Up** to add funds to your wallet\n"
                                                    "**2.** Press **Buy** and pick what you want\n"
                                                    "**3.** It arrives instantly in your DMs", inline=False)
+        partner = sdb.partner_key(key)
+        partner_channel = self.channel_for(partner) if partner else None
+        partner_svc = s["services"].get(partner) if partner else None
+        if partner_channel and partner_svc and self.available(partner, partner_svc):
+            e.add_field(name="\U0001f501 Second option",
+                        value=f"{svc['name']} is also in <#{partner_channel}> through a different ordering system. "
+                              "If an order doesn't go through here, try it there.", inline=False)
         methods = " · ".join(shop_mod.method_with_emoji(k, m["label"]) for k, m in self.shop.enabled_methods(s))
         e.add_field(name="\U0001f4b3 Top up with", value=methods or "None available", inline=False)
         e.set_footer(text="Keep your DMs open so the bot can deliver your order. This message updates automatically.")
@@ -139,7 +147,8 @@ class ServiceChannels:
             if p in ("otp", "nova"):
                 return True
             return p == "woolix" and (include_food or any(o.get("percent") is not None for o in v["offers"].values()))
-        return [k for k, v in s["services"].items() if wanted(v) and (include_disabled or v.get("enabled"))]
+        return sdb.pair_order([k for k, v in s["services"].items()
+                               if wanted(v) and (include_disabled or v.get("enabled"))])
 
     async def setup(self, category: discord.CategoryChannel, keys: list[str]) -> list[str]:
         """Create (or reuse) a channel per service and post its message. Returns a line per service."""
@@ -167,11 +176,28 @@ class ServiceChannels:
                     reason="Shop: service channel")
                 created = True
                 entry = {"channel_id": channel.id}
+                await self._place_after_partner(guild, key, channel, data)
             msg = await self._post_or_edit(channel, key, entry.get("message_id"))
             data[key] = {"channel_id": channel.id, "message_id": msg.id}
             self._save(data)
             report.append(f"{'➕ created' if created else '♻️ updated'} {channel.mention} ({svc['name']})")
         return report
+
+    async def _place_after_partner(self, guild: discord.Guild, key: str, channel: discord.TextChannel,
+                                   data: dict) -> None:
+        """Put a new "2" channel right under its main one (and a new main one right above its 2)."""
+        partner = sdb.partner_key(key)
+        entry = data.get(partner) if partner else None
+        other = guild.get_channel(int(entry["channel_id"])) if entry and entry.get("channel_id") else None
+        if other is None or not hasattr(other, "move") or getattr(other, "category", None) != channel.category:
+            return
+        try:
+            if key in sdb.ALT_OF:
+                await channel.move(after=other, reason="Shop: keep a restaurant's two channels together")
+            else:
+                await channel.move(before=other, reason="Shop: keep a restaurant's two channels together")
+        except discord.HTTPException as exc:
+            logger.warning("Couldn't move the %s channel next to %s: %s", key, partner, exc)
 
     async def _post_or_edit(self, channel: discord.TextChannel, key: str, message_id) -> discord.Message:
         embed = await self.embed_for(key)

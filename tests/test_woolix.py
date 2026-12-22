@@ -360,7 +360,7 @@ class TestRecoveryAndVisibility(WoolixFlowCase):
         fresh = fresh_db.get_settings()
         for key in SERVICES:
             self.assertFalse(fresh["services"][key]["enabled"], key)
-            self.assertEqual(fresh["services"][key]["provider"], "nova" if key == "wingstop" else "woolix")
+            self.assertEqual(fresh["services"][key]["provider"], sdb.default_provider(key), key)
         self.assertTrue(fresh["services"]["cvs"]["enabled"])
 
     async def test_get_stock_skips_woolix(self):

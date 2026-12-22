@@ -128,10 +128,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # starts on its default supplier; the admin's pick is saved as "provider_choice".
 SWITCHABLE: tuple[str, ...] = tuple(k for k in WOOLIX_SERVICES if k in NOVA_SERVICES)
 PROVIDERS = ("woolix", "nova")
+ALT_SUFFIX = "_2"
+ALT_OF: dict[str, str] = {f"{k}{ALT_SUFFIX}": k for k in SWITCHABLE}
 _DEFAULT_PROVIDER = {"wingstop": "nova"}   # the rest of SWITCHABLE start on Woolix
 
 
 def default_provider(key: str) -> str | None:
+    if key in ALT_OF:
+        return other_provider(default_provider(ALT_OF[key]))
     if key in SWITCHABLE:
         return _DEFAULT_PROVIDER.get(key, "woolix")
     if key in WOOLIX_SERVICES:
@@ -145,44 +149,75 @@ def provider_spec(key: str, provider: str) -> dict | None:
     return (WOOLIX_SERVICES if provider == "woolix" else NOVA_SERVICES if provider == "nova" else {}).get(key)
 
 
-for _key, _spec in WOOLIX_SERVICES.items():
-    if default_provider(_key) != "woolix":
-        continue
-    DEFAULT_SETTINGS["services"][_key] = {
-        "name": _spec["name"],
-        "emoji": _spec["emoji"],
-        "api_service": _key,
-        "provider": "woolix",
-        "enabled": False,
-        "description": _spec["description"],
-        "offers": {
-            okey: {**o, "enabled": True}
-            for okey, o in (_spec.get("offers") or {"1": {
-                "label": "Free order",
-                "price_cents": _spec.get("price_cents", DEFAULT_PRICE_CENTS),
-                "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()
-        },
-    }
-
 # Nova Labs services. Pickup restaurants are priced as a percent of the store's food total (Nova's own fee is
 # 20% of it), with price_cents as the minimum charge; Black Rock is one drink at a flat price (Nova's fee: $1.50).
-# They start disabled.
 NOVA_PICKUP_PERCENT = 40
-for _key, _spec in NOVA_SERVICES.items():
-    if default_provider(_key) != "nova":
-        continue
-    _offer = ({"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
-              if _spec["kind"] == "pickup" else
-              {"label": "Drink", "price_cents": 300, "cost_cents": 150, "enabled": True})
-    DEFAULT_SETTINGS["services"][_key] = {
-        "name": _spec["name"],
-        "emoji": _spec["emoji"],
-        "api_service": _key,
-        "provider": "nova",
-        "enabled": False,
-        "description": _spec["description"],
-        "offers": {"1": _offer},
-    }
+
+
+def _default_offers(key: str, provider: str) -> dict:
+    spec = provider_spec(key, provider)
+    if provider == "woolix":
+        return {okey: {**o, "enabled": True} for okey, o in (spec.get("offers") or {"1": {
+            "label": "Free order",
+            "price_cents": spec.get("price_cents", DEFAULT_PRICE_CENTS),
+            "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()}
+    return {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
+            if spec["kind"] == "pickup" else
+            {"label": "Drink", "price_cents": 300, "cost_cents": 150, "enabled": True}}
+
+
+def _service_entry(key: str, provider: str) -> dict:
+    """A service's starting settings (disabled) on this supplier."""
+    spec = provider_spec(key, provider)
+    return {"name": spec["name"], "emoji": spec["emoji"], "api_service": key, "provider": provider,
+            "enabled": False, "description": spec["description"], "offers": _default_offers(key, provider)}
+
+
+# Woolix and Nova services start disabled on their default supplier.
+for _key in {**WOOLIX_SERVICES, **NOVA_SERVICES}:
+    DEFAULT_SETTINGS["services"][_key] = _service_entry(_key, default_provider(_key))
+
+# Second channels: every switchable restaurant also has a "<key>_2" service that always runs on the supplier
+# its main service is NOT on (so "wingstop" on Woolix means "wingstop_2" on Nova, and switching the main one in
+# /shopadmin -> Suppliers flips the second one too). It has its own on/off switch and prices, and orders are
+# saved under the "_2" key. The supplier specs are registered under the "_2" key as well, so the order flows
+# and supplier clients treat it like any other service.
+def base_key(key: str) -> str:
+    """The restaurant behind a service key ("wingstop_2" -> "wingstop")."""
+    return ALT_OF.get(key, key)
+
+
+def alt_key(key: str) -> str | None:
+    return f"{key}{ALT_SUFFIX}" if key in SWITCHABLE else None
+
+
+def partner_key(key: str) -> str | None:
+    """The other channel of a switchable restaurant: "wingstop" <-> "wingstop_2"."""
+    return ALT_OF.get(key) or alt_key(key)
+
+
+def pair_order(keys: list[str]) -> list[str]:
+    """``keys`` with each "_2" service moved to right after its main one (if that's in the list)."""
+    present = set(keys)
+    out = []
+    for k in keys:
+        if k in ALT_OF and ALT_OF[k] in present:
+            continue
+        out.append(k)
+        alt = alt_key(k)
+        if alt in present:
+            out.append(alt)
+    return out
+
+
+def other_provider(provider: str) -> str:
+    return "nova" if provider == "woolix" else "woolix"
+
+
+for _alt, _key in ALT_OF.items():
+    WOOLIX_SERVICES.setdefault(_alt, WOOLIX_SERVICES[_key])
+    NOVA_SERVICES.setdefault(_alt, NOVA_SERVICES[_key])
+    DEFAULT_SETTINGS["services"][_alt] = _service_entry(_alt, other_provider(default_provider(_key)))
 
 PAYMENT_METHOD_ORDER = ["cashapp", "venmo", "zelle", "paypal", "card"]
 
@@ -436,15 +471,25 @@ class ShopDB:
         # a rename (e.g. "Taco" -> "Taco Bell") reaches databases that saved the old name.
         # The provider too: it follows the code, except for a switchable restaurant, where the admin's pick
         # ("provider_choice", set in /shopadmin -> Services -> Suppliers) wins.
+        # A "_2" service runs on whichever supplier its main service doesn't.
+        services = settings["services"]
         for key in {**WOOLIX_SERVICES, **NOVA_SERVICES}:
-            svc = settings["services"].get(key)
-            if svc is None:
+            svc = services.get(key)
+            if svc is None or key in ALT_OF:
                 continue
             provider = default_provider(key)
             if key in SWITCHABLE and svc.get("provider_choice") in PROVIDERS:
                 provider = svc["provider_choice"]
             spec = provider_spec(key, provider)
             svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"], provider=provider)
+        for alt, key in ALT_OF.items():
+            svc, main = services.get(alt), services.get(key)
+            if svc is None or main is None:
+                continue
+            provider = other_provider(main["provider"])
+            spec = provider_spec(alt, provider)
+            svc.update(name=f"{spec['name']} 2", emoji=spec["emoji"], description=spec["description"],
+                       provider=provider)
         return settings
 
     def service_provider(self, key: str) -> str | None:

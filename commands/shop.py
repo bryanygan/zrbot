@@ -467,7 +467,8 @@ class Shop:
     def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
         # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set;
         # Nova services until NOVA_API is set.
-        return [(k, v) for k, v in s["services"].items() if v.get("enabled") and self.service_ready(k, v)]
+        keys = [k for k, v in s["services"].items() if v.get("enabled") and self.service_ready(k, v)]
+        return [(k, s["services"][k]) for k in sdb.pair_order(keys)]    # "Wingstop 2" right after "Wingstop"
 
     def service_ready(self, key: str, svc: dict) -> bool:
         if svc.get("provider") == "woolix":
