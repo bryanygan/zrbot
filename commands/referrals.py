@@ -33,18 +33,20 @@ class InviteReferralTracker:
         self._cache: dict[str, int] = {}
 
     def _target_guild(self, guild: discord.Guild | None = None) -> discord.Guild | None:
-        if guild is not None:
-            return guild
-        if GUILD_ID:
-            g = self.shop.bot.get_guild(int(GUILD_ID))
-            if g is not None:
-                return g
+        # The landing channel's server wins: the button can be pressed in other servers (or DMs), and looking
+        # up invites there would replace the user's existing link.
         cid = str(REFERRAL_INVITE_CHANNEL_ID or "").strip()
         if cid.isdigit():
             ch = self.shop.bot.get_channel(int(cid))
             ch_guild = getattr(ch, "guild", None)
             if ch_guild is not None:
                 return ch_guild
+        if GUILD_ID:
+            g = self.shop.bot.get_guild(int(GUILD_ID))
+            if g is not None:
+                return g
+        if guild is not None:
+            return guild
         guilds = getattr(self.shop.bot, "guilds", None) or []
         return guilds[0] if guilds else None
 

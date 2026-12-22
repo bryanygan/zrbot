@@ -184,7 +184,8 @@ class NovaShop:
     def _base_and_floor(self, review: Review, off: dict) -> tuple[int, int]:
         base = price_for(off, review.total_cents - review.delivery_fee, 0) + review.delivery_fee + review.tip
         floor = review.fee_cents + off.get("margin_cents", 0)
-        return max(base, floor, 1), max(floor, 1)
+        # Delivery fee and tip are passed through in full, so discounts only come out of the food share.
+        return max(base, floor, 1), max(floor + review.delivery_fee + review.tip, 1)
 
     def apply_discounts(self, review: Review, off: dict, *, promo_code: str | None = None):
         base, floor = self._base_and_floor(review, off)
@@ -207,7 +208,7 @@ class NovaShop:
         tip = int(payload.get("tip") or 0)
         if not code:
             return await self._edit(interaction, self._error("Your saved cart code is missing. Paste it again to start over." + NOT_CHARGED))
-        return await self._begin_after_defer(interaction, key, code, tip)
+        return await self._begin_after_defer(interaction, key, code, tip, promo_code=payload.get("promo_code"))
 
     async def begin(self, interaction: discord.Interaction, key: str, raw_code: str, tip: int = 0) -> None:
         code = normalize_cart_code(raw_code)
@@ -217,7 +218,8 @@ class NovaShop:
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self._begin_after_defer(interaction, key, code, tip)
 
-    async def _begin_after_defer(self, interaction: discord.Interaction, key: str, code: str, tip: int = 0) -> None:
+    async def _begin_after_defer(self, interaction: discord.Interaction, key: str, code: str, tip: int = 0, *,
+                                 promo_code: str | None = None) -> None:
         shop_mod = _shop_mod()
         why = self._available(key)
         if why:
@@ -272,6 +274,7 @@ class NovaShop:
         review = Review(key, interaction.user.id, code, o["id"], rv["store"], rv["items"], total, fee,
                         rv["pickup_name"], max(price_for(off, total - delivery_fee, 0) + delivery_fee + tip,
                         fee + off.get("margin_cents", 0)), rv.get("address", ""), delivery_fee, tip, expires, subtotal)
+        review.promo_code = promo_code
         self._reviews[review.nova_id] = expires
         await self._show_review(interaction, review)
 
@@ -309,7 +312,8 @@ class NovaShop:
             e.add_field(name="You need", value=f"**{fmt(shortfall)}** more", inline=True)
             cs = self.shop.db.create_checkout_session(
                 review.user_id, "nova", review.service_key,
-                {"cart_code": review.cart_code, "tip": review.tip, "service_key": review.service_key},
+                {"cart_code": review.cart_code, "tip": review.tip, "service_key": review.service_key,
+                 "promo_code": review.promo_code},
                 review.price_cents,
             )
             intent = {"session_id": cs["id"], "service": review.service_key, "offer": OFFER_KEY, "qty": 1}
@@ -449,7 +453,7 @@ class NovaShop:
                     promo_code=bd.promo_code,
                 )
                 if order is None:
-                    return NovaOutcome(False, "Not enough funds", "Your wallet changed. Please check again.", reconfirm=True)
+                    return NovaOutcome(False, "Not enough funds", "Your wallet or promo code changed. Please check again.", reconfirm=True)
                 self.shop.db.set_order_tracking(order["id"], [review.nova_id])
                 self._remember_meta(order["id"], {"cart_code": review.cart_code, "nova_id": review.nova_id,
                                                   "store": review.store, "items": review.items,

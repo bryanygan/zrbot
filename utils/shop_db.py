@@ -510,6 +510,8 @@ class ShopDB:
                     self._conn.execute(f"ALTER TABLE payments ADD COLUMN {name} {decl}")
             # The timeline is for support: a year is plenty, and it keeps the database small.
             self._conn.execute("DELETE FROM events WHERE ts < ?", (_now() - EVENT_RETENTION_SECONDS,))
+            # Saved checkouts can hold a delivery address and phone: drop them a day after they expire.
+            self._conn.execute("DELETE FROM checkout_sessions WHERE expires_at < ?", (_now() - 86400,))
 
     # ── event timeline (support / debugging) ────────────────────────────
 
@@ -862,6 +864,14 @@ class ShopDB:
                      list_price_cents, max(0, int(discount_cents or 0)), promo_code),
                 )
                 oid = cur.lastrowid
+                if promo_code:   # re-checked here: two buyers can both pass validation before either is charged
+                    promo = c.execute("SELECT uses, max_uses, per_user_limit FROM promo_codes WHERE code = ?",
+                                      (promo_code.upper(),)).fetchone()
+                    mine = c.execute("SELECT COUNT(*) AS n FROM promo_redemptions WHERE code = ? AND user_id = ?",
+                                     (promo_code.upper(), user_id)).fetchone()["n"]
+                    if promo and ((promo["max_uses"] > 0 and promo["uses"] >= promo["max_uses"])
+                                  or mine >= (promo["per_user_limit"] or 1)):
+                        raise _Insufficient()
                 if self._apply_delta(c, user_id, -total, "purchase", f"order:{oid}",
                                      f"{qty}x {service} {offer}", None) is None:
                     raise _Insufficient()  # rolls back the order row too
@@ -892,6 +902,11 @@ class ShopDB:
                 (status, delivered_qty, json.dumps(items), json.dumps(track_ids), cost_cents,
                  refund_cents, error, _now(), order_id),
             )
+            # Nothing was delivered, so the customer gets their promo back.
+            if status == ORDER_FAILED and row["promo_code"]:
+                if c.execute("DELETE FROM promo_redemptions WHERE order_id = ?", (order_id,)).rowcount:
+                    c.execute("UPDATE promo_codes SET uses = MAX(0, uses - 1) WHERE code = ?",
+                              (row["promo_code"].upper(),))
             self._event(c, "order_finished", order_id=order_id, user_id=row["user_id"], status=status,
                         previous_status=row["status"], delivered_qty=delivered_qty, qty=row["qty"],
                         cost_cents=cost_cents, refund_cents=refund_cents, error=error, track_ids=track_ids,

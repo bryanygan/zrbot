@@ -38,7 +38,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from config import (
-    GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, GUILD_ID, OTP_API_BASE, OTP_API_KEY,
+    GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
     OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, ZELLE_GMAIL_ADDRESS, ZELLE_GMAIL_APP_PASSWORD, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
 )
 from utils import shop_db as sdb
@@ -511,15 +511,14 @@ class Shop:
         if not r.get("vip_enabled") or not role_id_str.isdigit():
             return False
         role_id = int(role_id_str)
-        roles = getattr(user, "roles", None)
-        if roles is not None:
-            return any(getattr(role, "id", None) == role_id for role in roles)
+        if any(getattr(role, "id", None) == role_id for role in getattr(user, "roles", None) or []):
+            return True
+        # DMs and supplier repricing only know the user id: ask the server that owns the role.
         uid = getattr(user, "id", user)
-        g = guild or (self.bot.get_guild(int(GUILD_ID)) if GUILD_ID else None)
-        if g and hasattr(g, "get_member"):
-            member = g.get_member(uid)
-            if member and getattr(member, "roles", None):
-                return any(getattr(role, "id", None) == role_id for role in member.roles)
+        for g in ([guild] if guild else []) + list(self.bot.guilds):
+            if getattr(g, "get_role", None) and g.get_role(role_id):
+                member = g.get_member(uid)
+                return any(getattr(role, "id", None) == role_id for role in getattr(member, "roles", None) or [])
         return False
 
     async def award_order_rewards(self, order_id: int) -> None:
@@ -1465,6 +1464,9 @@ class Shop:
                 )
                 if order is None:
                     balance = self.db.get_balance(user.id)
+                    if bd.promo_code and balance >= total:
+                        return PurchaseOutcome(False, "Promo code unavailable",
+                                               "That promo code was just used up. You have **not** been charged.")
                     return PurchaseOutcome(False, "Not enough funds", f"Your wallet has **{fmt(balance)}**.",
                                            shortfall_cents=max(total - balance, 1), balance_cents=balance)
 
@@ -1476,8 +1478,6 @@ class Shop:
                                        "The supplier couldn't fill this order. You were **not** charged "
                                        f"(refunded {fmt(refund)}). Please try again later or contact staff.",
                                        order=order, balance_cents=balance)
-            if status == sdb.ORDER_DELIVERED:
-                self.spawn(self.award_order_rewards(order["id"]))
             msg = f"**{delivered}× {svc['name']} {off['label']}** for **{fmt(unit * delivered)}**."
             if refund:
                 msg += f"\nOnly {delivered} of {qty} could be filled, so **{fmt(refund)}** was refunded to your wallet."
@@ -1539,6 +1539,8 @@ class Shop:
         status = sdb.ORDER_DELIVERED if delivered == qty else (sdb.ORDER_FAILED if delivered == 0 else sdb.ORDER_PARTIAL)
         self.db.finish_order(order["id"], status=status, delivered_qty=delivered, items=items,
                              track_ids=track_ids, cost_cents=cost_cents, refund_cents=refund, error=error)
+        if status == sdb.ORDER_DELIVERED:   # here, so orders replayed after a restart earn rewards too
+            self.spawn(self.award_order_rewards(order["id"]))
         order = self.db.get_order(order["id"])
         balance = self.db.get_balance(order["user_id"])
 

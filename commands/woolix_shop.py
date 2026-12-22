@@ -757,6 +757,7 @@ class WoolixShop:
         """Base price + retention discounts (floored at supplier cost + minimum margin)."""
         base = self.price_for(sess, off)
         floor = max(sess.fee_cents, off.get("cost_cents", 0)) + off.get("margin_cents", 0)
+        floor += sess.delivery_fee_cents + sess.tip_cents   # passed through in full, never discounted
         uid = user_id if user_id is not None else sess.user_id
         promo = None
         if sess.promo_code:
@@ -944,7 +945,7 @@ class WoolixShop:
                     promo_code=bd.promo_code,
                 )
                 if order is None:
-                    return Outcome(False, "Not enough funds", "Your wallet changed. Please review your order again.",
+                    return Outcome(False, "Not enough funds", "Your wallet or promo code changed. Please review your order again.",
                                    reconfirm=True)
                 self._active.add(order["id"])
                 try:

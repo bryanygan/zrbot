@@ -9,7 +9,7 @@ from discord.ext import commands
 
 from config import DISCORD_TOKEN, OWNER_ID, GUILD_ID, REACTION_CHANNEL_ID
 
-from utils.logsafe import setup_logging
+from utils.logsafe import redact, setup_logging
 setup_logging()   # console + /data/logs/zrbot.log, with secrets and card numbers redacted
 logger = logging.getLogger("zrbot")
 
@@ -139,7 +139,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             description=(
                 f"**Command:** `/{cmd_name}`\n"
                 f"**User:** {interaction.user} (`{interaction.user.id}`)\n"
-                f"**Error:**\n```{error}```"
+                f"**Error:**\n```{redact(str(error))}```"
             )[:4000],
             color=0xED4245,
             timestamp=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
@@ -162,7 +162,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 async def on_error(event: str, *args, **kwargs):
     """Catch unhandled errors in event handlers and DM the owner."""
     import traceback
-    error_tb = traceback.format_exc()
+    error_tb = redact(traceback.format_exc())
     logger.error("Unhandled error in event %s:\n%s", event, error_tb)
     try:
         owner = await bot.fetch_user(OWNER_ID)

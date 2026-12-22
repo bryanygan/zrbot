@@ -1,6 +1,7 @@
 """Context menu command for converting a message's address to shipping CSV."""
 
 import asyncio
+import math
 from datetime import datetime, timezone
 
 import discord
@@ -42,7 +43,9 @@ def _pop_parsed(modal_id: str) -> dict | None:
 
 
 def _escape_csv_field(value: str) -> str:
-    return f'"{value}"' if ',' in value else value
+    if any(c in value for c in ',"\r\n'):
+        return '"' + value.replace('"', '""') + '"'
+    return value
 
 
 def _is_authorized(interaction: discord.Interaction) -> bool:
@@ -115,7 +118,7 @@ def setup(bot: commands.Bot):
         weight_raw = fields.get("weight", "").strip()
         try:
             weight = float(weight_raw)
-            if weight <= 0:
+            if not math.isfinite(weight) or weight <= 0:
                 raise ValueError
         except (ValueError, TypeError):
             return await interaction.response.send_message(

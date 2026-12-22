@@ -30,7 +30,7 @@ def setup(bot: commands.Bot):
     async def qc_command(
         interaction: discord.Interaction,
         url: str,
-        max_images: int = None,
+        max_images: app_commands.Range[int, 1, MAX_IMAGES_DEFAULT] = None,
     ):
         if interaction.user.id not in AUTHORIZED_IDS:
             return await interaction.response.send_message(
