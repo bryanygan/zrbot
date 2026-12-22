@@ -32,7 +32,7 @@ CATEGORY_META: dict[str, dict[str, str]] = {
 
 DRINK_KEYS = {"blackrock", "dbros", "ellianos", "sevenbrew"}
 DELIVERY_WOOLIX_KEYS = {"fiveguys", "carlsjr", "hardees", "wingstop", "smoothieking", "redrobin"}
-DELIVERY_NOVA_KEYS = {"fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"}
+DELIVERY_NOVA_KEYS = {"fiveguys", "carlsjr", "hardees", "wingstop", "smoothieking", "redrobin"}
 
 
 def _base_key(key: str) -> str:

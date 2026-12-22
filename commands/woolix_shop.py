@@ -1021,6 +1021,32 @@ class WoolixShop:
             if not any(row["id"] == sess.item_id and row.get("extra_id", "") == sess.extra_id
                        and row["cost"] == sess.fee_cents and row.get("retail", 0) == sess.total_cents for row in menu):
                 return Outcome(False, "Menu changed", "Please choose your item again." + NOT_CHARGED)
+            if sess.service_key == "cheesecake":
+                # Free dry-run validates live Birthday Slice discount & exact card total before charging anything.
+                try:
+                    dry_job = await self.client.place_order(
+                        "cheesecake", sess.selection(), submit=False,
+                        first_name=sess.first_name, last_name=sess.last_name,
+                    )
+                    dry_snap = await self.client.wait_for_order("cheesecake", dry_job, timeout=60, interval=3)
+                except WoolixError:
+                    return Outcome(False, "Quote unavailable", "Couldn't verify live Cheesecake Factory pricing right now." + NOT_CHARGED)
+                if dry_snap.get("status") not in ("dry_run", "confirmed"):
+                    err = dry_snap.get("error") or "This store couldn't validate the Birthday Slice offer right now."
+                    return Outcome(False, "Unavailable", f"{err}{NOT_CHARGED}")
+                from utils.woolix_client import _price_cents
+                raw_total = (dry_snap.get("receipt") or {}).get("total")
+                live_extra_cents = _price_cents(raw_total) if raw_total not in (None, "") else None
+                if live_extra_cents is not None:
+                    cap = int(g["max_ccf_extra_cents"])
+                    if live_extra_cents > cap:
+                        return Outcome(
+                            False, "Price above limit",
+                            f"This store's live total ({fmt(live_extra_cents)}) exceeds our safety limit ({fmt(cap)}). Try another location." + NOT_CHARGED,
+                        )
+                    sess.fee_cents = 48 + live_extra_cents
+                    self.shop.trace("ccf_dry_run_ok", user_id=user.id, source="woolix",
+                                    live_total_cents=live_extra_cents, cap_cents=cap)
         if sess.is_food:
             problem = await self.requote_food(sess)
             if problem:
@@ -1325,7 +1351,7 @@ class WoolixShop:
         return embeds
 
     async def receipt_attachments(self, order: dict) -> tuple[bytes | None, discord.ui.View | None]:
-        """Extras for the receipt DM: the pickup QR code (Chick-fil-A, 7 Brew) and Chick-fil-A's "I'm here" button."""
+        """Extras for the receipt DM: pickup QR (Chick-fil-A, 7 Brew), confirmation PNG (Food Pickup), and CFA check-in."""
         if order["status"] != sdb.ORDER_DELIVERED or not order.get("track_ids"):
             return None, None
         qr = None
@@ -1334,6 +1360,11 @@ class WoolixShop:
                 qr = await self.client.qr_png(order["service"], order["track_ids"][0])
             except Exception:
                 logger.debug("QR fetch failed for order %s", order["id"], exc_info=True)
+        elif SERVICES.get(order["service"], {}).get("kind") == "food":
+            try:
+                qr = await self.client.food_receipt_png(order["track_ids"][0])
+            except Exception:
+                logger.debug("Receipt PNG fetch failed for order %s", order["id"], exc_info=True)
         view = None
         if order["service"] == "cfa":
             view = discord.ui.View(timeout=None)

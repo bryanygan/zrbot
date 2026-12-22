@@ -745,6 +745,37 @@ class WoolixClient:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return None
 
+    async def live_food_status(self, job_id: str) -> dict:
+        """GET /food/api/v1/orders/{id}/live — real-time pickup/delivery status and courier tracking links."""
+        data = await self._request("GET", f"/food/api/v1/orders/{job_id}/live", retries=1)
+        def _https(val):
+            return val if isinstance(val, str) and val.startswith("https://") else None
+        return {
+            "status": scrub(data.get("status") or "", 40),
+            "delivery_mode": scrub(data.get("delivery_mode") or "", 30),
+            "arrival_status": scrub(data.get("arrival_status") or "", 60),
+            "pos_reference": scrub(data.get("pos_reference") or "", 60),
+            "ready_time": scrub(data.get("ready_time") or "", 40),
+            "delivery_tracking_url": _https(data.get("delivery_tracking_url")),
+            "delivery_tracking_map_url": _https(data.get("delivery_tracking_map_url")),
+            "total": scrub(str(data.get("total")) if data.get("total") is not None else "", 20),
+        }
+
+    async def food_receipt_png(self, job_id: str) -> bytes | None:
+        """GET /food/api/v1/orders/{id}/receipt.png — branded confirmation PNG for Food Pickup orders."""
+        if not self.configured:
+            return None
+        try:
+            session = await self._get_session()
+            async with session.get(f"{self.base_url}/food/api/v1/orders/{job_id}/receipt.png",
+                                   headers={"Authorization": f"Bearer {self.api_key}"}, allow_redirects=False) as resp:
+                if resp.status != 200 or resp.content_type != "image/png":
+                    return None
+                data = await resp.read()
+                return data if 0 < len(data) <= 2_000_000 else None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+
     # ── Food Pickup (cart codes) ────────────────────────────────────────
 
     async def storefront_link(self, service: str) -> dict:

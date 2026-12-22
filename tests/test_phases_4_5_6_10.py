@@ -51,7 +51,7 @@ class TestOrderHelpers(unittest.TestCase):
         self.assertEqual(service_category("custom", {"provider": "other"}), "other")
         self.assertEqual(service_fulfillment("fiveguys", {"provider": "woolix"}), {"pickup", "delivery"})
         self.assertEqual(service_fulfillment("wingstop", {"provider": "woolix"}), {"pickup", "delivery"})
-        self.assertEqual(service_fulfillment("wingstop", {"provider": "nova"}), {"pickup"})
+        self.assertEqual(service_fulfillment("wingstop", {"provider": "nova"}), {"pickup", "delivery"})
         self.assertEqual(fulfillment_badge("fiveguys", {"provider": "nova"}), "Pickup & Delivery")
         self.assertEqual(fulfillment_badge("cvs", {"provider": None}), "Instant DM")
 

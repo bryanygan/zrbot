@@ -297,14 +297,45 @@ class OrderRefreshButton(discord.ui.DynamicItem[discord.ui.Button],
         order = shop.db.get_order(self.order_id)
         if not order or (order["user_id"] != interaction.user.id and not shop_mod.is_admin(interaction.user.id)):
             return await shop_mod._safe_respond(interaction, "Order not found.")
-        embed, meta = order_detail_embed(shop, order)
-        # If pressed from a DM receipt, reply ephemerally/follow-up so we don't wipe the receipt embeds
-        if interaction.guild is None:
-            view = order_detail_view(shop, order, meta, from_dm=True)
-            await shop_mod.run_safely(interaction, interaction.response.send_message(embed=embed, view=view))
+        from_dm = interaction.guild is None
+        if from_dm:
+            await interaction.response.defer(ephemeral=True, thinking=True)
         else:
-            view = order_detail_view(shop, order, meta, from_dm=False)
-            await shop_mod.run_safely(interaction, interaction.response.edit_message(embed=embed, view=view))
+            await interaction.response.defer()
+        embed, meta = order_detail_embed(shop, order)
+        # Live polling for delivered Woolix Food Pickup/Delivery orders when supported
+        live = None
+        provider = shop.db.order_provider(order)
+        if provider == "woolix" and order["status"] == sdb.ORDER_DELIVERED and order.get("track_ids"):
+            from utils.woolix_client import SERVICES as W_SERVICES
+            if W_SERVICES.get(order["service"], {}).get("kind") == "food":
+                try:
+                    live = await shop.woolix.client.live_food_status(order["track_ids"][0])
+                except Exception:
+                    live = None
+        if isinstance(live, dict) and any(live.values()):
+            parts = []
+            if live.get("status"):
+                parts.append(f"Status: **{live['status']}**")
+            if live.get("arrival_status"):
+                parts.append(f"Arrival: {live['arrival_status']}")
+            if live.get("ready_time"):
+                parts.append(f"Ready: **{live['ready_time']}**")
+            if live.get("pos_reference"):
+                parts.append(f"Order #: `{live['pos_reference']}`")
+            if parts:
+                embed.add_field(name="\U0001f4e1 Live update", value="\n".join(parts)[:1024], inline=False)
+            if live.get("delivery_tracking_url"):
+                meta["track_url"] = live["delivery_tracking_url"]
+        view = order_detail_view(shop, order, meta, from_dm=from_dm)
+        if isinstance(live, dict) and live.get("delivery_tracking_map_url"):
+            view.add_item(discord.ui.Button(
+                label="Live Map", url=live["delivery_tracking_map_url"], emoji="\U0001f697"
+            ))
+        if from_dm:
+            await shop_mod.run_safely(interaction, interaction.followup.send(embed=embed, view=view, ephemeral=True))
+        else:
+            await shop_mod.run_safely(interaction, interaction.edit_original_response(embed=embed, view=view))
 
 
 class OrderResendButton(discord.ui.DynamicItem[discord.ui.Button],

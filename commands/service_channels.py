@@ -97,8 +97,17 @@ class ServiceChannels:
         elif key == "habit":
             from commands.nova_shop import price_text
             e.description = desc
-            e.add_field(name="Price", value=price_text(svc))
-            e.add_field(name="How it works", value="Press Order, enter a ZIP, choose your store and item, then confirm the price.")
+            e.add_field(name="\U0001f4b2 Price", value=price_text(svc), inline=False)
+            e.add_field(name="How it works", value="**1.** Press **Order** and enter your ZIP code\n"
+                                                   "**2.** Choose your store and menu item\n"
+                                                   "**3.** Confirm the price — your pickup details arrive in your DMs", inline=False)
+        elif key == "cheesecake":
+            e.description = desc
+            prices = sorted(o["price_cents"] for o in svc["offers"].values() if o.get("enabled"))
+            e.add_field(name="\U0001f4b2 Price", value=f"**{fmt(prices[0])}** (slice + qualifying extra)" if prices else "—", inline=False)
+            e.add_field(name="How it works", value="**1.** Press **Order** and enter your ZIP code\n"
+                                                   "**2.** Pick a bakery/restaurant and slice + qualifying extra\n"
+                                                   "**3.** We verify the live offer price before charging — pickup details arrive in your DMs", inline=False)
         elif provider == "woolix" and any(o.get("percent") is not None for o in svc["offers"].values()):
             from commands.nova_shop import price_text   # Woolix Food Pickup: a cart code, priced as a share
             e.description = desc

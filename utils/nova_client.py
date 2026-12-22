@@ -50,7 +50,7 @@ SERVICES: dict[str, dict] = {
     "coldstone": {"prefix": "/cs", "name": "Cold Stone", "emoji": "\U0001f366", "kind": "pickup",
                   "description": "Ice cream creations, shakes and cakes for pickup."},
     "wingstop": {"prefix": "/ws", "name": "Wingstop", "emoji": "\U0001f357", "kind": "pickup",
-                 "description": "Wings, tenders and sides for pickup."},
+                 "description": "Wings, tenders and sides for pickup or delivery."},
     "canes": {"prefix": "/cn", "name": "Raising Cane's", "emoji": "\U0001f414", "kind": "pickup",
               "description": "Chicken fingers, Box Combos and sides for pickup."},
     "blackrock": {"prefix": "/br", "name": "Black Rock Coffee", "emoji": "\u2615", "kind": "drink",
@@ -165,8 +165,9 @@ def sanitize_order(o: dict) -> dict:
         }
     od = o.get("order")
     if isinstance(od, dict):
+        dlv = od.get("delivery") if isinstance(od.get("delivery"), dict) else {}
         clean["order"] = {
-            "delivery": str(od.get("fulfillment", "")).lower() == "delivery",
+            "delivery": str(od.get("fulfillment", "")).lower() == "delivery" or bool(dlv),
             "store": scrub(od.get("store") or "", 120),
             "items": _items(od.get("items")),
             "reference": scrub(od.get("reference") or "", 60),
@@ -175,7 +176,10 @@ def sanitize_order(o: dict) -> dict:
             "pickup_name": scrub(od.get("pickup_name") or "", 80),
             "total_cents": to_cents(od.get("total")),
             "fee_cents": to_cents(od.get("nova_fee")),
-            "track_url": _https(od.get("track_url")) or "",
+            "track_url": _https(od.get("track_url") or dlv.get("map_url") or dlv.get("manage_url")) or "",
+            "map_url": _https(dlv.get("map_url")) or "",
+            "manage_url": _https(dlv.get("manage_url")) or "",
+            "progress": scrub(str(od.get("progress") or ""), 60),
         }
     err = o.get("error")
     if isinstance(err, dict):

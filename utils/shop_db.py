@@ -101,6 +101,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "1": {"label": "Account", "price_cents": 300, "cost_cents": 150, "enabled": True},
             },
         },
+        # oh-my-otp Burger King stock accounts (no payment card needed). Starts disabled so owner can opt in.
+        "bk_otp": {
+            "name": "Burger King (Account)",
+            "emoji": "\U0001f354",
+            "api_service": "burgerking",
+            "enabled": False,
+            "description": "Burger King Rewards account (Whopper Jr., Original Chicken Sandwich, Cheeseburger, 8 Pc. Chicken Fries, or Soft Serve — 1 item per account).",
+            "offers": {
+                "1": {"label": "Account", "price_cents": 275, "cost_cents": 150, "enabled": True},
+            },
+        },
     },
     "payment_methods": {
         "cashapp": {"label": "Cash App", "handle": "$bygan", "enabled": True},

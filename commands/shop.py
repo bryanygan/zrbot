@@ -153,6 +153,11 @@ ACCOUNT_SERVICES: dict[str, dict] = {
                    ("email", "Email"), ("password", "Password")],
         "link": ("location_check", "Find a participating station"),
     },
+    "bk_otp": {
+        "how": "Sign in to the Burger King app with the details below to claim 1 available reward item (selection varies by store).",
+        "fields": [("reward", "Reward"), ("email", "Email"), ("password", "Password"), ("phone", "Phone")],
+        "link": (None, None),
+    },
 }
 
 
@@ -1632,13 +1637,17 @@ class Shop:
         embeds = self.coupon_embeds(order)
         header = self.order_header_embed(order)
         batches = [[header] + embeds[:9]] + [embeds[i:i + 10] for i in range(9, len(embeds), 10)]
-        # Woolix extras: a pickup QR code image and Chick-fil-A's "I'm here" button, on the last message.
+        # Woolix extras: a pickup QR code image (CFA/7Brew), confirmation PNG (Food Pickup), and tracking buttons.
         qr, view = None, None
+        img_name = "pickup-qr.png"
         provider = self.db.order_provider(order)
         if provider == "woolix":
+            from utils.woolix_client import SERVICES as W_SERVICES
+            if W_SERVICES.get(order["service"], {}).get("kind") == "food":
+                img_name = "receipt.png"
             qr, view = await self.woolix.receipt_attachments(order)
             if qr and embeds:
-                embeds[0].set_image(url="attachment://pickup-qr.png")
+                embeds[0].set_image(url=f"attachment://{img_name}")
         if provider in ("woolix", "nova") and order["status"] == sdb.ORDER_DELIVERED:
             from commands.my_orders import receipt_tracking_view
             from utils.order_helpers import order_meta_from_order
@@ -1656,7 +1665,7 @@ class Shop:
                 return {}
             kw = {}
             if qr:
-                kw["file"] = discord.File(io.BytesIO(qr), filename="pickup-qr.png")
+                kw["file"] = discord.File(io.BytesIO(qr), filename=img_name)
             if view is not None:
                 kw["view"] = view
             return kw

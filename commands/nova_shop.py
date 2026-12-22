@@ -175,7 +175,7 @@ class NovaShop:
     def how_to_text(self, key: str) -> str:
         spec = SERVICES[key]
         what = "your drink (one drink per order)" if spec["kind"] == "drink" else "your order"
-        if sdb.ALT_OF.get(key, key) in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+        if sdb.ALT_OF.get(key, key) in ("fiveguys", "wingstop", "carlsjr", "hardees", "smoothieking", "redrobin"):
             what = "your pickup or delivery cart (include the delivery address on the site)"
         return (f"**1.** Build {what} at **{spec['name']}** on the [cart site]({NOVA_CART_SITE}) and copy the cart code\n"
                 "**2.** Press **Order** here and paste the code\n"
@@ -269,7 +269,7 @@ class NovaShop:
         if (subtotal > cap or delivery_fee is None or tip is None or not 0 <= delivery_fee <= total or tip < 0
                 or ((tip or delivery_fee) and not rv.get("delivery"))
                 or (rv.get("delivery") and (not rv.get("address") or sdb.ALT_OF.get(key, key) not in
-                    ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin")))):
+                    ("fiveguys", "wingstop", "carlsjr", "hardees", "smoothieking", "redrobin")))):
             self.shop.spawn(self._cancel_quietly(key, o["id"]))
             return await self._edit(interaction, self._error(f"Check your delivery details and the {fmt(cap)} subtotal limit." + NOT_CHARGED))
         try:
@@ -670,8 +670,17 @@ class NovaShop:
                                          ("Items", items_text(r.get("items") or []), False)):
                 if value:
                     e.add_field(name=label, value=str(value)[:1024], inline=inline)
+            if r.get("progress"):
+                e.add_field(name="Live status", value=str(r["progress"])[:100], inline=True)
+            links = []
             if r.get("track_url"):
-                e.description = f"[Track your order]({r['track_url']})"
+                links.append(f"[Track your order]({r['track_url']})")
+            if r.get("map_url") and r.get("map_url") != r.get("track_url"):
+                links.append(f"[Live courier map]({r['map_url']})")
+            if r.get("manage_url") and r.get("manage_url") not in (r.get("track_url"), r.get("map_url")):
+                links.append(f"[Manage delivery]({r['manage_url']})")
+            if links:
+                e.description = " · ".join(links)
             e.set_footer(text=f"Order #{order['id']}")
             embeds.append(e)
         return embeds
@@ -696,7 +705,7 @@ class CartCodeModal(discord.ui.Modal):
         self.code = discord.ui.TextInput(label="Cart code", placeholder="e.g. TG443E", min_length=4, max_length=80)
         self.add_item(self.code)
         self.tip = None
-        if sdb.ALT_OF.get(key, key) in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+        if sdb.ALT_OF.get(key, key) in ("fiveguys", "wingstop", "carlsjr", "hardees", "smoothieking", "redrobin"):
             self.tip = discord.ui.TextInput(label="Delivery tip in dollars (0-5, pickup blank)", required=False, max_length=4)
             self.add_item(self.tip)
 
