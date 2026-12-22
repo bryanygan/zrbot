@@ -2800,7 +2800,7 @@ def setup(bot: commands.Bot) -> Shop:
 
     bot.tree.add_command(shop_group)
 
-    from commands import my_orders, rewards, service_channels, shop_admin, shop_logs, woolix_shop
+    from commands import my_orders, referrals, rewards, service_channels, shop_admin, shop_logs, woolix_shop
     shop_admin.setup(bot, _shop)
     from commands import card_admin
     card_admin.setup(bot, _shop)
@@ -2809,5 +2809,6 @@ def setup(bot: commands.Bot) -> Shop:
     woolix_shop.setup(bot, _shop)
     my_orders.setup(bot, _shop)
     rewards.setup(bot, _shop)
-    logger.info("Shop registered (wallet + shop + myorders + rewards + admin commands)")
+    referrals.setup(bot, _shop)
+    logger.info("Shop registered (wallet + shop + myorders + rewards + referrals + admin commands)")
     return _shop

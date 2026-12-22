@@ -60,10 +60,17 @@ def rewards_embed(shop: "Shop", user: discord.abc.User, *, is_vip: bool = False)
 
     if r["referral_enabled"] and (r["referral_referrer_cents"] > 0 or r["referral_referee_cents"] > 0):
         my_code = shop.db.get_or_create_referral_code(user.id)
+        saved_inv = shop.db.get_referral_invite(user.id)
+        link_line = (
+            f"Your invite link: https://discord.gg/{saved_inv['invite_code']}\n"
+            if saved_inv
+            else "Press **Get My Invite Link** below to generate your personal invite link!\n"
+        )
         e.add_field(
             name="\U0001f91d Referrals",
             value=(
-                f"Your code: **`{my_code}`**\n"
+                f"{link_line}"
+                f"Backup code: `{my_code}` *(if a friend was already in the server)*\n"
                 f"You get **{fmt(r['referral_referrer_cents'])}** and friends get "
                 f"**{fmt(r['referral_referee_cents'])}** after their first order "
                 f"(min {fmt(r['referral_min_order_cents'])}).\n"
@@ -84,12 +91,36 @@ async def show_rewards(shop: "Shop", interaction: discord.Interaction, *, edit: 
     embed = rewards_embed(shop, interaction.user, is_vip=is_vip)
     view = shop_mod.ShopView()
     r = retention_settings(shop.settings())
+    if r["referral_enabled"] and (r["referral_referrer_cents"] > 0 or r["referral_referee_cents"] > 0):
+        view.add_item(GetInviteLinkButton())
     if r["referral_enabled"] and not shop.db.get_referral_for_referee(interaction.user.id) and shop.db.count_orders_for_user(interaction.user.id) == 0:
         view.add_item(ReferralCodeButton())
     view.add_item(RedeemPromoButton())
     view.add_item(shop_mod.NavButton("Shop", "shop", emoji="\U0001f6d2"))
     view.add_item(shop_mod.NavButton("Wallet", "wallet", emoji="\U0001f45b"))
     await shop._show(interaction, edit=edit, embed=embed, view=view)
+
+
+class GetInviteLinkButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="Get My Invite Link", emoji="\U0001f517", style=discord.ButtonStyle.success)
+
+    async def callback(self, interaction: discord.Interaction):
+        shop = _shop_mod().get_shop()
+        r = retention_settings(shop.settings())
+        if not r["referral_enabled"]:
+            return await interaction.response.send_message("Referrals aren't active right now.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        url, err = await shop.referrals.get_or_create_invite(interaction.user.id, interaction.guild)
+        if err or not url:
+            return await interaction.followup.send(f"\u274c {err or 'Could not create invite link.'}", ephemeral=True)
+        await interaction.followup.send(
+            f"\U0001f517 **Your personal referral invite link:**\n{url}\n\n"
+            f"Share this link with friends! Anyone who joins with it is automatically linked to you — "
+            f"you get **{fmt(r['referral_referrer_cents'])}** and they get **{fmt(r['referral_referee_cents'])}** "
+            f"after their first delivered order (**{fmt(r['referral_min_order_cents'])}+**).",
+            ephemeral=True,
+        )
 
 
 class ReferralCodeButton(discord.ui.Button):

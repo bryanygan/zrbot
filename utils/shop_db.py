@@ -475,6 +475,17 @@ class ShopDB:
                     created_at REAL NOT NULL,
                     rewarded_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS referral_invites (
+                    invite_code TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL UNIQUE,
+                    channel_id INTEGER,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS invite_cache (
+                    invite_code TEXT PRIMARY KEY,
+                    uses INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             # Which supplier placed an order, so a service moved between Woolix and Nova keeps its old orders
@@ -1208,6 +1219,9 @@ class ShopDB:
         referrer_id = self.get_referrer_by_code(norm)
         if not referrer_id:
             return False, f"Referral code `{norm}` wasn't found."
+        return self.link_referral_by_user(referee_id, referrer_id, norm)
+
+    def link_referral_by_user(self, referee_id: int, referrer_id: int, code_label: str) -> tuple[bool, str]:
         if referrer_id == referee_id:
             return False, "You can't use your own referral code."
         if self.count_orders_for_user(referee_id) > 0:
@@ -1218,10 +1232,42 @@ class ShopDB:
                 return False, "You've already applied a referral code."
             c.execute(
                 "INSERT INTO referrals(referrer_id, referee_id, code, status, created_at) VALUES(?, ?, ?, 'pending', ?)",
-                (referrer_id, referee_id, norm, _now()),
+                (referrer_id, referee_id, code_label, _now()),
             )
-            self._event(c, "referral_linked", user_id=referee_id, referrer_id=referrer_id, code=norm)
-        return True, f"Referral code `{norm}` applied! You'll earn your reward after your first qualifying order."
+            self._event(c, "referral_linked", user_id=referee_id, referrer_id=referrer_id, code=code_label)
+        return True, f"Referral `{code_label}` applied! You'll earn your reward after your first qualifying order."
+
+    # ── Discord invite-based referrals ──────────────────────────────────
+
+    def get_referral_invite(self, user_id: int) -> dict | None:
+        row = self._query_one("SELECT * FROM referral_invites WHERE user_id = ?", (user_id,))
+        return dict(row) if row else None
+
+    def set_referral_invite(self, user_id: int, invite_code: str, channel_id: int | None) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM referral_invites WHERE user_id = ?", (user_id,))
+            c.execute(
+                "INSERT INTO referral_invites(invite_code, user_id, channel_id, created_at) VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(invite_code) DO UPDATE SET user_id = excluded.user_id, channel_id = excluded.channel_id",
+                (invite_code, user_id, channel_id, _now()),
+            )
+
+    def get_referrer_by_invite(self, invite_code: str) -> int | None:
+        row = self._query_one("SELECT user_id FROM referral_invites WHERE invite_code = ?", (invite_code,))
+        return int(row["user_id"]) if row else None
+
+    def get_invite_cache(self) -> dict[str, int]:
+        rows = self._query("SELECT invite_code, uses FROM invite_cache")
+        return {r["invite_code"]: int(r["uses"]) for r in rows}
+
+    def save_invite_cache(self, mapping: dict[str, int]) -> None:
+        now = _now()
+        with self._tx() as c:
+            c.execute("DELETE FROM invite_cache")
+            c.executemany(
+                "INSERT INTO invite_cache(invite_code, uses, updated_at) VALUES(?, ?, ?)",
+                [(code, int(uses), now) for code, uses in mapping.items()],
+            )
 
     def referral_stats(self, user_id: int) -> dict:
         row = self._query_one(

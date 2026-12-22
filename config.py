@@ -89,3 +89,6 @@ SUPPORT_TICKET_URL = os.getenv(
     'SUPPORT_TICKET_URL',
     'https://discord.com/channels/1350935336435449967/1583714481912029215/1583717049073541121',
 )
+
+# Channel that personal referral invite links point to (guide channel).
+REFERRAL_INVITE_CHANNEL_ID = os.getenv('REFERRAL_INVITE_CHANNEL_ID', '1583711023334952961')
