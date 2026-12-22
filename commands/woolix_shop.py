@@ -679,19 +679,19 @@ class WoolixShop:
                 return await self._show_items(interaction, sess, items, "Choose an item for in-store pickup.")
             if kind == "taco":
                 items = [dict(i) for i in TACO_ITEMS]
-                return await self._show_items(interaction, sess, items, "Pick your free item. Not every store carries every item.")
+                return await self._show_items(interaction, sess, items, "Pick your item. Not every store carries every item.")
             if kind == "kfc":
                 items = self._priced(sess, await self.client.kfc_rewards(sess.store))
                 if not items:
                     return await self._edit(interaction, *self._error_screen(
                         "That store has nothing available right now. Try another store.", sess, retry_zip=True))
-                return await self._show_items(interaction, sess, items, "Pick your free item. It's for carry-out.")
+                return await self._show_items(interaction, sess, items, "Pick your item. It's for carry-out.")
             if kind == "wb":
                 items, sess.pickup_method = await self.client.wb_menu(sess.store)
                 if not items:
                     return await self._edit(interaction, *self._error_screen(
                         "That restaurant isn't offering this right now. Try another one.", sess, retry_zip=True))
-                return await self._show_items(interaction, sess, items, "Pick your free sandwich.")
+                return await self._show_items(interaction, sess, items, "Pick your sandwich.")
             if kind == "phut":
                 items = await self.client.phut_combos()
                 return await self._show_items(interaction, sess, items, "Pick your topping (Personal Pan Pizza).")
@@ -699,7 +699,7 @@ class WoolixShop:
                 items = await self.client.nbc_menu(sess.store)
                 if not items:
                     return await self._edit(interaction, *self._error_screen(
-                        "That bakery has no free flavors in stock right now. Try another one.", sess, retry_zip=True))
+                        "That bakery has no eligible flavors in stock right now. Try another one.", sess, retry_zip=True))
                 return await self._show_items(interaction, sess, items, "Pick your Bundtlet flavor. It's ready at the "
                                               "bakery's next pickup time.")
             if kind == "cfa":
@@ -707,7 +707,7 @@ class WoolixShop:
                 if not items:
                     return await self._edit(interaction, *self._error_screen(
                         "Nothing is available from Chick-fil-A right now. Please try again later.", sess, retry_zip=True))
-                return await self._show_items(interaction, sess, items, "Pick your free item from today's catalog. "
+                return await self._show_items(interaction, sess, items, "Pick your item from today's catalog. "
                                               "It's for carry-out.")
             if kind == "7brew":
                 sess.cats = await self.client.sevenbrew_menu(sess.store)
@@ -733,7 +733,7 @@ class WoolixShop:
                     return await self._edit(interaction, *self._error_screen(
                         "That store isn't offering this right now. Try another store.", sess, retry_zip=True))
                 sess.extras = menu["extras"]
-            await self._show_items(interaction, sess, items, "Pick your free item.")
+            await self._show_items(interaction, sess, items, "Pick your item.")
         except WoolixError as exc:
             logger.warning("Woolix menu failed (%s): %s", sess.service_key, exc)
             await self._api_problem(exc)
@@ -755,7 +755,7 @@ class WoolixShop:
             if not sess.drinks:
                 return await self._edit(interaction, *self._error_screen("No drinks in that category.", sess, retry_zip=True))
             items = [{"id": d["id"], "name": d["name"]} for d in sess.drinks]
-            return await self._show_items(interaction, sess, items, "Pick your free drink.")
+            return await self._show_items(interaction, sess, items, "Pick your drink.")
         try:
             products = await self.client.products(sess.store, sess.category_id)
         except WoolixError as exc:
@@ -765,7 +765,7 @@ class WoolixShop:
         if not products:
             return await self._edit(interaction, *self._error_screen("No reward-size drinks in that category.", sess,
                                                                      retry_zip=True))
-        await self._show_items(interaction, sess, products, "Pick your free drink (Medium).")
+        await self._show_items(interaction, sess, products, "Pick your drink (Medium).")
 
     async def _show_items(self, interaction: discord.Interaction, sess: Session, items: list[dict], blurb: str,
                           page: int = 0) -> None:

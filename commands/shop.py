@@ -133,7 +133,7 @@ def pickup_text(services: list[dict]) -> str:
         if any(off.get("percent") is not None for off in offers):   # Nova / Woolix Food Pickup: a share of the total
             from commands.nova_shop import price_text
             prices = price_text(svc)
-        elif len(offers) == 1 and offers[0]["label"] == "Free order":
+        elif len(offers) == 1 and offers[0]["label"] in ("Order", "Free order"):
             prices = f"**{fmt(offers[0]['price_cents'])}**"
         elif len(offers) > 2:   # e.g. KFC's four tiers: too long to list on one line
             prices = f"from **{fmt(min(off['price_cents'] for off in offers))}**"

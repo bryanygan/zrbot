@@ -195,7 +195,7 @@ def _default_offers(key: str, provider: str) -> dict:
     spec = provider_spec(key, provider)
     if provider == "woolix":
         return {okey: {**o, "enabled": True} for okey, o in (spec.get("offers") or {"1": {
-            "label": "Free order",
+            "label": "Order",
             "price_cents": spec.get("price_cents", DEFAULT_PRICE_CENTS),
             "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()}
     return {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
@@ -613,9 +613,13 @@ class ShopDB:
             spec = provider_spec(alt, provider)
             svc.update(name=f"{spec['name']} 2", emoji=spec["emoji"], description=spec["description"],
                        provider=provider)
-        # Replace the old standard credit estimates, preserving custom costs.
+        # Replace the old standard credit estimates, preserving custom costs, and remove misleading "Free order" labels.
         for key, spec in WOOLIX_SERVICES.items():
             for tier, offer in services[key]["offers"].items():
+                if offer.get("label") == "Free order":
+                    offer["label"] = "Order"
+                if key == "panda" and offer.get("label") == "Gift + extra":
+                    offer["label"] = "Item + extra"
                 old = offer.get("cost_cents")
                 updated = {46: 48, 93: 95, 139: 143, 185: 190, 278: 285}.get(old)
                 if updated and _default_offers(key, "woolix").get(tier, {}).get("cost_cents") == updated:

@@ -274,6 +274,63 @@ class ServiceChannels:
             self._fingerprints[key] = fp
         if changed:
             self._save(data)
+        await self._sync_category_order(data)
+
+    async def _sync_category_order(self, data: dict[str, dict]) -> None:
+        """Keep disabled service channels at the bottom of their category and restore enabled ones to home order."""
+        # Read raw DB settings so transient provider outages don't shuffle channels.
+        raw_services = self.shop.db.get_settings()["services"]
+        by_cat: dict[int, list[tuple[str, discord.TextChannel]]] = {}
+        dirty = False
+
+        for key, entry in list(data.items()):
+            if key not in raw_services or not entry.get("channel_id"):
+                continue
+            ch = self.shop.bot.get_channel(int(entry["channel_id"]))
+            if ch is None or not getattr(ch, "guild", None) or getattr(ch, "category_id", None) is None:
+                continue
+            pos = getattr(ch, "position", None)
+            if not isinstance(pos, int):
+                continue
+            if "home_pos" not in entry or not isinstance(entry["home_pos"], int):
+                entry["home_pos"] = pos
+                dirty = True
+            by_cat.setdefault(int(ch.category_id), []).append((key, ch))
+
+        if dirty:
+            self._save(data)
+
+        for cat_id, items in by_cat.items():
+            if len(items) < 2:
+                continue
+            items_sorted = sorted(items, key=lambda kc: kc[1].position)
+            current_ids = [kc[0] for kc in items_sorted]
+            enabled = [
+                kc for kc in items_sorted
+                if raw_services.get(kc[0], {}).get("enabled")
+            ]
+            disabled = [
+                kc for kc in items_sorted
+                if not raw_services.get(kc[0], {}).get("enabled")
+            ]
+            enabled.sort(key=lambda kc: (data[kc[0]].get("home_pos", kc[1].position), kc[1].position))
+            disabled.sort(key=lambda kc: (data[kc[0]].get("home_pos", kc[1].position), kc[1].position))
+            desired = enabled + disabled
+            desired_ids = [kc[0] for kc in desired]
+            if desired_ids == current_ids:
+                continue
+            # Keep non-service channels (e.g. goodies at the top of backup services) in their existing slots.
+            slots = sorted(kc[1].position for kc in items_sorted)
+            payload = [{"id": str(kc[1].id), "position": slots[i]} for i, kc in enumerate(desired)]
+            guild = items_sorted[0][1].guild
+            http = getattr(getattr(guild, "_state", None), "http", None)
+            if http is None or not hasattr(http, "bulk_channel_update"):
+                continue
+            try:
+                await http.bulk_channel_update(guild.id, payload, reason="Shop: move disabled channels to bottom")
+                logger.info("Reordered %d service channel(s) in category %s", len(desired), cat_id)
+            except discord.HTTPException as exc:
+                logger.warning("Could not reorder service channels in category %s: %s", cat_id, exc)
 
     async def remove(self, keys: list[str] | None = None) -> list[str]:
         data = self.mapping()
@@ -369,7 +426,7 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
 
     @group.command(name="setup", description="Create a channel (with its own buy buttons) for each service")
     @app_commands.describe(category_id="ID of the category to put the channels under",
-                           include_food="Also give the free Woolix items (Taco Bell, KFC, Chick-fil-A…) channels",
+                           include_food="Also give the flat-price Woolix items (Taco Bell, KFC, Chick-fil-A…) channels",
                            include_disabled="Also make channels for services that are turned off (default: no)")
     async def setup_cmd(interaction: discord.Interaction, category_id: str, include_food: bool = False,
                         include_disabled: bool = False):
