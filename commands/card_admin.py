@@ -124,7 +124,7 @@ def setup(bot, shop):
             return await interaction.followup.send("Cannot read this attachment. Please retry.", ephemeral=True)
         await ingest(interaction, packet, persist)
 
-    @group.command(name="status", description="See inventory and the most recent masked card records")
+    @group.command(name="status", description="See inventory, guardrails, and the most recent masked card records")
     async def status(interaction: discord.Interaction):
         if not await owner(interaction):
             return
@@ -132,10 +132,82 @@ def setup(bot, shop):
         lines = [" / ".join(f"{k}: {v}" for k, v in counts.items())]
         saved = pool.persisted_count()
         lines.append(f"Saved across restarts: {saved} / Memory only: {counts[cp.AVAILABLE] - saved}")
+        if callable(getattr(shop.woolix, "card_guardrails", None)):
+            g = shop.woolix.card_guardrails()
+            usage = shop.woolix.card_daily_usage()
+            if isinstance(g, dict) and isinstance(usage, tuple) and len(usage) == 2:
+                today_n, today_spend = usage
+                breaker = "PAUSED (run /cards reset_breaker)" if shop.woolix.card_breaker_paused() else "OK"
+                lines.append(
+                    f"Today: {today_n}/{g['daily_max_orders']} orders · est. extra spend "
+                    f"${today_spend/100:.2f}/${g['daily_spend_cap_cents']/100:.2f} · "
+                    f"failures streak: {shop.woolix.card_consecutive_failures()}/{g['max_consecutive_failures']} · "
+                    f"breaker: {breaker}"
+                )
         if not pool.enabled:
             lines.append("Pool locked. Check CARD_POOL_KEY and the volume before clearing.")
         lines.extend(f"#{r['id']} ending {r['last4']} · {r['status']}" for r in pool.listing(25))
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        await interaction.response.send_message("\n".join(lines)[:1950], ephemeral=True)
+
+    @group.command(name="guardrails", description="View or update spend caps and failure breaker for card-backed services")
+    @app_commands.describe(
+        ccf_extra_cents="Max Cheesecake Factory extra cost in cents (default 250 = $2.50)",
+        panda_extra_cents="Max Panda Express extra cost in cents (default 250 = $2.50)",
+        habit_retail_cents="Max Habit Burger menu price in cents (default 2500 = $25.00)",
+        daily_spend_cents="Daily estimated card extra spend cap in cents (default 2500 = $25.00, 0 = off)",
+        daily_max_orders="Max card-backed orders per UTC day (default 15, 0 = off)",
+        max_failures="Auto-pause after this many consecutive card order failures (default 2)",
+    )
+    async def guardrails(
+        interaction: discord.Interaction,
+        ccf_extra_cents: app_commands.Range[int, 0, 2000] = None,
+        panda_extra_cents: app_commands.Range[int, 0, 2000] = None,
+        habit_retail_cents: app_commands.Range[int, 100, 10000] = None,
+        daily_spend_cents: app_commands.Range[int, 0, 50000] = None,
+        daily_max_orders: app_commands.Range[int, 0, 200] = None,
+        max_failures: app_commands.Range[int, 1, 20] = None,
+    ):
+        if not await owner(interaction):
+            return
+        updates = {}
+        if ccf_extra_cents is not None:
+            updates["max_ccf_extra_cents"] = int(ccf_extra_cents)
+        if panda_extra_cents is not None:
+            updates["max_panda_extra_cents"] = int(panda_extra_cents)
+        if habit_retail_cents is not None:
+            updates["max_habit_retail_cents"] = int(habit_retail_cents)
+        if daily_spend_cents is not None:
+            updates["daily_spend_cap_cents"] = int(daily_spend_cents)
+        if daily_max_orders is not None:
+            updates["daily_max_orders"] = int(daily_max_orders)
+        if max_failures is not None:
+            updates["max_consecutive_failures"] = int(max_failures)
+        if updates:
+            shop.db.update_settings(lambda st: st.setdefault("card_guardrails", {}).update(updates))
+        g = shop.woolix.card_guardrails()
+        today_n, today_spend = shop.woolix.card_daily_usage()
+        breaker = "PAUSED" if shop.woolix.card_breaker_paused() else "OK"
+        msg = (
+            f"**Card Guardrails**\n"
+            f"- Cheesecake Factory max extra: **${g['max_ccf_extra_cents']/100:.2f}**\n"
+            f"- Panda Express max extra: **${g['max_panda_extra_cents']/100:.2f}**\n"
+            f"- Habit Burger max menu price: **${g['max_habit_retail_cents']/100:.2f}**\n"
+            f"- Daily est. extra spend cap: **${g['daily_spend_cap_cents']/100:.2f}** (today: ${today_spend/100:.2f})\n"
+            f"- Daily max card orders: **{g['daily_max_orders']}** (today: {today_n})\n"
+            f"- Consecutive-failure breaker: **{g['max_consecutive_failures']}** "
+            f"(streak: {shop.woolix.card_consecutive_failures()}, status: **{breaker}**)"
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    @group.command(name="reset_breaker", description="Clear the consecutive-failure circuit breaker and resume card services")
+    async def reset_breaker(interaction: discord.Interaction):
+        if not await owner(interaction):
+            return
+        shop.woolix.reset_card_breaker()
+        await interaction.response.send_message(
+            f"Card circuit breaker reset. Available cards: {pool.available_count()}.",
+            ephemeral=True,
+        )
 
     @group.command(name="clear", description="Clear inventory and masked history. Submitted cards stay blocked.")
     @app_commands.describe(confirm="Set true to confirm clearing the entire pool")

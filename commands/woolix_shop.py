@@ -268,12 +268,99 @@ class WoolixShop:
     def service_keys(self) -> list[str]:
         return list(SERVICES)
 
+    def card_guardrails(self) -> dict:
+        defaults = {
+            "max_ccf_extra_cents": 250,
+            "max_panda_extra_cents": 250,
+            "max_habit_retail_cents": 2500,
+            "daily_spend_cap_cents": 2500,
+            "daily_max_orders": 15,
+            "max_consecutive_failures": 2,
+        }
+        return {**defaults, **(self.shop.settings().get("card_guardrails") or {})}
+
+    def card_breaker_paused(self) -> bool:
+        return bool(self.shop.db.kv_get("card_breaker_paused"))
+
+    def card_consecutive_failures(self) -> int:
+        return int(self.shop.db.kv_get("card_consecutive_failures") or 0)
+
+    def reset_card_breaker(self) -> None:
+        self.shop.db.kv_set("card_breaker_paused", False)
+        self.shop.db.kv_set("card_consecutive_failures", 0)
+        self.shop.spawn(self.shop.refresh_dashboard_soon())
+
+    def card_daily_usage(self) -> tuple[int, int]:
+        """Return (order_count, est_card_spend_cents) for card-backed orders placed today (UTC)."""
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        start_ts = datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
+        card_keys = [k for k, v in SERVICES.items() if v.get("card") and k not in sdb.ALT_OF]
+        placeholders = ", ".join("?" for _ in card_keys)
+        rows = self.shop.db._query(
+            f"SELECT id, service, status FROM orders WHERE created_at >= ? AND service IN ({placeholders}) "
+            "AND status IN (?, ?, ?)",
+            (start_ts, *card_keys, sdb.ORDER_PROCESSING, sdb.ORDER_DELIVERED, sdb.ORDER_HELD),
+        )
+        g = self.card_guardrails()
+        count = len(rows)
+        spend = 0
+        for r in rows:
+            meta = self._load_meta(r["id"])
+            if "extra_cost" in meta:
+                spend += max(0, int(meta["extra_cost"] or 0))
+            elif r["service"] == "panda":
+                spend += int(g["max_panda_extra_cents"])
+            elif r["service"] == "cheesecake":
+                spend += int(g["max_ccf_extra_cents"])
+        return count, spend
+
+    def _card_limit_reason(self, service_key: str) -> str | None:
+        if not SERVICES.get(service_key, {}).get("card"):
+            return None
+        if self.card_breaker_paused():
+            return "Card-backed services are temporarily paused after repeated failures."
+        g = self.card_guardrails()
+        count, spend = self.card_daily_usage()
+        max_orders = int(g["daily_max_orders"])
+        spend_cap = int(g["daily_spend_cap_cents"])
+        if max_orders > 0 and count >= max_orders:
+            return f"Daily card order limit ({max_orders}) reached."
+        if spend_cap > 0 and spend >= spend_cap:
+            return f"Daily estimated card spend limit ({fmt(spend_cap)}) reached."
+        return None
+
+    async def _record_card_outcome(self, service_key: str, order_id: int, succeeded: bool, reason: str = "") -> None:
+        if not SERVICES.get(service_key, {}).get("card"):
+            return
+        if succeeded:
+            if self.card_consecutive_failures():
+                self.shop.db.kv_set("card_consecutive_failures", 0)
+            return
+        streak = self.card_consecutive_failures() + 1
+        self.shop.db.kv_set("card_consecutive_failures", streak)
+        limit = max(1, int(self.card_guardrails()["max_consecutive_failures"]))
+        if streak >= limit and not self.card_breaker_paused():
+            self.shop.db.kv_set("card_breaker_paused", True)
+            self.shop.spawn(self.shop.refresh_dashboard_soon())
+            await self.shop.alert_owner(
+                "woolix-card-breaker",
+                f"\U0001f6a8 **Card services auto-paused!** {streak} consecutive card-backed order failures "
+                f"(latest: order #{order_id} `{service_key}` — {reason[:160]}).\n"
+                "Check your cards & Woolix, then run `/cards reset_breaker` when ready to resume.",
+                cooldown=0,
+            )
+
     def service_ready(self, service_key: str) -> bool:
         """Key set, and a payment card too (single-use pool) for the services that need one."""
         spec = SERVICES.get(service_key)
         if not spec or not self.configured:
             return False
-        return not spec.get("card") or self.cards.available_count() > 0
+        if not spec.get("card"):
+            return True
+        if self.cards.available_count() <= 0 or self.card_breaker_paused():
+            return False
+        return self._card_limit_reason(service_key) is None
 
     # ═══════════════════════════════════════════════════════════════════
     # Customer screens
@@ -580,9 +667,15 @@ class WoolixShop:
         kind = SERVICES[sess.service_key]["kind"]
         try:
             if kind in ("habit", "cheesecake"):
-                items = await self.client.pickup_items(sess.service_key, sess.store, sess.zip)
+                g = self.card_guardrails()
+                items = await self.client.pickup_items(
+                    sess.service_key, sess.store, sess.zip,
+                    max_ccf_extra_cents=int(g["max_ccf_extra_cents"]),
+                    max_habit_retail_cents=int(g["max_habit_retail_cents"]),
+                )
                 if not items:
-                    return await self._edit(interaction, *self._error_screen("No eligible items here.", sess, retry_zip=True))
+                    return await self._edit(interaction, *self._error_screen(
+                        "No eligible items within our price guardrails here. Try another store.", sess, retry_zip=True))
                 return await self._show_items(interaction, sess, items, "Choose an item for in-store pickup.")
             if kind == "taco":
                 items = [dict(i) for i in TACO_ITEMS]
@@ -629,7 +722,8 @@ class WoolixShop:
                     return await self._edit(interaction, *self._error_screen(
                         "That store has no reward-eligible drinks right now. Try another store.", sess, retry_zip=True))
                 return await self._show_categories(interaction, sess, cats)
-            menu = await self.client.menu(sess.service_key, sess.store)
+            g = self.card_guardrails()
+            menu = await self.client.menu(sess.service_key, sess.store, max_extra_cents=int(g["max_panda_extra_cents"]))
             items = self._priced(sess, menu["options"])
             if not items:
                 return await self._edit(interaction, *self._error_screen(
@@ -906,9 +1000,18 @@ class WoolixShop:
         if self.shop.draining:
             return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
         svc, off = self._service(sess.service_key, offer)
+        if SERVICES.get(sess.service_key, {}).get("card"):
+            limit_why = self._card_limit_reason(sess.service_key)
+            if limit_why:
+                return Outcome(False, "Temporarily paused", GENERIC_UNAVAILABLE)
         if sess.service_key in ("habit", "cheesecake"):
             try:
-                menu = await self.client.pickup_items(sess.service_key, sess.store, sess.zip)
+                g = self.card_guardrails()
+                menu = await self.client.pickup_items(
+                    sess.service_key, sess.store, sess.zip,
+                    max_ccf_extra_cents=int(g["max_ccf_extra_cents"]),
+                    max_habit_retail_cents=int(g["max_habit_retail_cents"]),
+                )
             except WoolixError:
                 return Outcome(False, "Menu unavailable", "Please check your item again." + NOT_CHARGED)
             if not any(row["id"] == sess.item_id and row.get("extra_id", "") == sess.extra_id
@@ -1006,6 +1109,10 @@ class WoolixShop:
             meta.update(fee_cents=sess.fee_cents)
             if sess.service_key == "cheesecake":
                 meta["extra_cost"] = max(0, sess.fee_cents - 48)
+        if sess.service_key == "panda" and sess.extra_id:
+            extra_row = next((x for x in sess.extras if str(x.get("id")) == str(sess.extra_id)), None)
+            if extra_row and extra_row.get("price_cents") is not None:
+                meta["extra_cost"] = int(extra_row["price_cents"])
         if sess.is_food:
             meta.update(cart_code=sess.cart_code, fee_cents=sess.fee_cents, items=sess.items)
             if sess.is_delivery:
@@ -1068,6 +1175,7 @@ class WoolixShop:
         else:
             msg = exc.message or "The supplier couldn't place this order."
         self._finish_failed(order["id"], f"{exc.status}: {exc.message}"[:300])
+        await self._record_card_outcome(order["service"], order["id"], False, f"{exc.status}: {exc.message}")
         balance = self.shop.db.get_balance(user.id)
         await self.shop.log(f"❌ Woolix order #{order['id']}: <@{user.id}> {svc['name']} failed ({exc.status} {exc.message[:100]}), refunded")
         self.shop.spawn(self.shop.refresh_dashboard_soon())
@@ -1126,6 +1234,7 @@ class WoolixShop:
             self.shop.db.finish_order(order_id, status=sdb.ORDER_DELIVERED, delivered_qty=1, items=[item],
                                       track_ids=order["track_ids"], cost_cents=cost, refund_cents=0, error=None)
             order = self.shop.db.get_order(order_id)
+            await self._record_card_outcome(order["service"], order_id, True)
             self.shop.spawn(self.shop.award_order_rewards(order_id))
             await self.shop.log(f"\U0001f32e Woolix order #{order_id}: <@{user_id}> {svc['name'] if svc else order['service']} "
                                 f"for {fmt(order['total_cents'])} (confirmed) · cost {fmt(cost)} · profit "
@@ -1139,6 +1248,7 @@ class WoolixShop:
                                           else "The supplier couldn't place this order."))[:300]
         self._finish_failed(order_id, error)
         self.cards.burn_for_order(order_id)   # the card may have been declined: don't reuse it blindly
+        await self._record_card_outcome(order["service"], order_id, False, error)
         await self.shop.alert_owner(f"woolix-fail:{order_id}",
                                     f"⚠️ **Shop:** Woolix order #{order_id} ({svc['name'] if svc else order['service']}) for "
                                     f"<@{user_id}> failed: `{error}`. Refunded {fmt(order['total_cents'])}.", cooldown=0)

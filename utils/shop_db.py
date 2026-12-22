@@ -137,6 +137,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "vip_discount_percent": 0.0,
         "max_total_discount_percent": 25.0,
     },
+    "card_guardrails": {
+        "max_ccf_extra_cents": 250,
+        "max_panda_extra_cents": 250,
+        "max_habit_retail_cents": 2500,
+        "daily_spend_cap_cents": 2500,
+        "daily_max_orders": 15,
+        "max_consecutive_failures": 2,
+    },
 }
 
 # Woolix services: one offer each ("1"; Burger King has two price tiers), so /shopadmin pricing

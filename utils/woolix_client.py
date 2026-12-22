@@ -203,8 +203,10 @@ def credits_cost_cents(credits: int) -> int:
     return -(-int(credits) * CREDIT_COST_MILLICENTS // 1000)
 
 
-# Panda: paid extras above this price are hidden (the extra is charged to the owner's card).
+# Panda / Cheesecake paid extras above these caps are hidden (charged to the owner's card).
 MAX_EXTRA_CENTS = 250
+MAX_CCF_EXTRA_CENTS = 250
+MAX_HABIT_RETAIL_CENTS = 2500
 
 
 # KFC reward key (1-18, fixed by the API docs) -> credit tier, used when /rewards doesn't say.
@@ -654,7 +656,9 @@ class WoolixClient:
         data = await self._request("GET", f"{spec['prefix']}/stores", params={"zip": zip_code}, retries=1)
         return normalize_stores(service, data)
 
-    async def pickup_items(self, service, store, zipcode):
+    async def pickup_items(self, service, store, zipcode, *,
+                           max_ccf_extra_cents: int = MAX_CCF_EXTRA_CENTS,
+                           max_habit_retail_cents: int = MAX_HABIT_RETAIL_CENTS):
         params = {"store_id": store}
         if service == "habit":
             params["zip"] = zipcode
@@ -664,17 +668,23 @@ class WoolixClient:
             for row in _as_list(data, "items"):
                 retail = row.get("retail_cents") or row.get("price_cents")
                 credits = row.get("credits")
-                if row.get("item_id") and isinstance(retail, int) and retail > 0 and isinstance(credits, int) and credits > 0:
+                if (row.get("item_id") and isinstance(retail, int) and 0 < retail <= max_habit_retail_cents
+                        and isinstance(credits, int) and credits > 0):
                     items.append({"id": str(row["item_id"]), "name": row["name"], "retail": retail,
                                   "cost": credits_cost_cents(credits), "desc": f"Menu price ${retail/100:.2f}"})
         else:
-            extras = [r for r in _as_list(data, "extras") if r.get("product_id") and isinstance(r.get("cost"), (int, float)) and r["cost"] >= 0]
+            extras = [
+                r for r in _as_list(data, "extras")
+                if r.get("product_id") and isinstance(r.get("cost"), (int, float))
+                and 0 <= round(r["cost"] * 100) <= max_ccf_extra_cents
+            ]
             if extras:
                 extra = min(extras, key=lambda r: r["cost"])
                 for row in _as_list(data, "slices"):
                     if row.get("product_id"):
                         items.append({"id": str(row["product_id"]), "name": row["name"] + " + " + extra["name"],
-                                      "extra_id": str(extra["product_id"]), "cost": 48 + round(extra["cost"] * 100)})
+                                      "extra_id": str(extra["product_id"]), "extra_cost": round(extra["cost"] * 100),
+                                      "cost": 48 + round(extra["cost"] * 100)})
         return items
 
     async def categories(self, vendor_id: str) -> list[dict]:
@@ -796,13 +806,13 @@ class WoolixClient:
         data = await self._request("GET", f"/{spec['brand']}/api/v1/stores", params={"zip": zip_code}, retries=1)
         return len(_as_list(data, "stores"))
 
-    async def menu(self, service: str, store: str) -> dict:
+    async def menu(self, service: str, store: str, *, max_extra_cents: int = MAX_EXTRA_CENTS) -> dict:
         """-> {"options": [{id, name}], "extras": [{id, name, price_cents}]} (extras only for Panda)."""
         spec = service_spec(service)
         if spec["kind"] != "simple":
             raise WoolixError(0, f"{service} has no /options endpoint")
         data = await self._request("GET", f"{spec['prefix']}/options", params={"store": store}, retries=1)
-        return {"options": normalize_options(data), "extras": normalize_extras(data)}
+        return {"options": normalize_options(data), "extras": normalize_extras(data, max_cents=max_extra_cents)}
 
     async def options(self, service: str, store: str) -> list[dict]:
         return (await self.menu(service, store))["options"]
