@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import logging
 import math
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from config import SUPPORT_TICKET_URL
 from utils import shop_db as sdb
 from utils.order_helpers import maps_urls, order_meta_from_order, order_stages
 from utils.shop_utils import fmt
@@ -323,6 +325,95 @@ class OrderResendButton(discord.ui.DynamicItem[discord.ui.Button],
         await shop_mod.run_safely(interaction, shop_mod.get_shop().resend_order(interaction, self.order_id))
 
 
+def build_ticket_summary(shop: "Shop", order: dict) -> str:
+    """Build a non-sensitive copy-paste summary for a customer to paste into a support ticket."""
+    s = shop.settings()
+    svc, off = shop.offer_info(s, order["service"], order["offer"])
+    provider = shop.db.order_provider(order) or "otp"
+    name = (svc or {}).get("name", order["service"])
+    meta = order_meta_from_order(order, _load_db_meta(shop, order))
+    placed = datetime.fromtimestamp(order["created_at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    net = order["total_cents"] - order["refunded_cents"]
+
+    lines = [
+        f"Order: #{order['id']}",
+        f"Service: {name} ({provider})",
+        f"Status: {order['status']}",
+    ]
+    if meta["item_summary"]:
+        lines.append(f"Items: {meta['item_summary']}")
+    elif off:
+        lines.append(f"Items: {order['qty']}x {off.get('label', order['offer'])}")
+    if meta["store"]:
+        lines.append(f"Store: {meta['store']}")
+    if meta["is_delivery"]:
+        lines.append(f"Fulfillment: Delivery" + (f" ({meta['deliver_to']})" if meta["deliver_to"] else ""))
+    if meta["reference"]:
+        lines.append(f"Pickup / Order #: {meta['reference']}")
+    if meta["pickup_name"]:
+        lines.append(f"Name on order: {meta['pickup_name']}")
+    if meta["ready"]:
+        lines.append(f"Ready: {meta['ready']}")
+    paid_line = f"Paid: {fmt(net)}"
+    if order["refunded_cents"] > 0:
+        paid_line += f" (Refunded: {fmt(order['refunded_cents'])})"
+    lines.append(paid_line)
+    lines.append(f"Placed: {placed}")
+    if order.get("error") and order["status"] in (sdb.ORDER_FAILED, sdb.ORDER_HELD):
+        lines.append(f"Bot note: {str(order['error'])[:180]}")
+    lines.append("Issue: ")
+    return "\n".join(lines)
+
+
+def ticket_help_embed_and_view(shop: "Shop", order: dict) -> tuple[discord.Embed, discord.ui.View]:
+    shop_mod = _shop_mod()
+    summary = build_ticket_summary(shop, order)
+    e = discord.Embed(
+        title=f"\U0001f3ab Need help with Order #{order['id']}?",
+        description=(
+            f"**1.** Press **Open Support Ticket** below to go to the ticket bot and create a ticket.\n"
+            f"**2.** Copy & paste the order info below into your ticket *(or tap **Copy Order Info** for easy mobile copying)*.\n"
+            f"**3.** Add a short note explaining what went wrong so we can help you right away!"
+        ),
+        color=shop_mod.COLOR_INFO,
+    )
+    e.add_field(name="Paste this into your ticket", value=f"```text\n{summary[:990]}\n```", inline=False)
+    e.set_footer(text="Staff will review your ticket shortly. Please don't place a duplicate order while we check.")
+
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(
+        label="Open Support Ticket",
+        emoji="\U0001f3ab",
+        style=discord.ButtonStyle.link,
+        url=SUPPORT_TICKET_URL,
+    ))
+    view.add_item(CopyOrderInfoButton(order["id"]))
+    return e, view
+
+
+class CopyOrderInfoButton(discord.ui.DynamicItem[discord.ui.Button],
+                          template=r"shop:order:copyinfo:(?P<oid>\d{1,12})"):
+    def __init__(self, order_id: int):
+        super().__init__(discord.ui.Button(
+            label="Copy Order Info", emoji="\U0001f4cb", style=discord.ButtonStyle.secondary,
+            custom_id=f"shop:order:copyinfo:{order_id}",
+        ))
+        self.order_id = order_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["oid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        shop_mod = _shop_mod()
+        shop = shop_mod.get_shop()
+        order = shop.db.get_order(self.order_id)
+        if not order or (order["user_id"] != interaction.user.id and not shop_mod.is_admin(interaction.user.id)):
+            return await shop_mod._safe_respond(interaction, "Order not found.")
+        summary = build_ticket_summary(shop, order)
+        await interaction.response.send_message(summary[:1990], ephemeral=True)
+
+
 class ReportProblemButton(discord.ui.DynamicItem[discord.ui.Button],
                           template=r"shop:order:report:(?P<oid>\d{1,12})"):
     def __init__(self, order_id: int):
@@ -340,52 +431,15 @@ class ReportProblemButton(discord.ui.DynamicItem[discord.ui.Button],
         shop_mod = _shop_mod()
         shop = shop_mod.get_shop()
         order = shop.db.get_order(self.order_id)
-        if not order or order["user_id"] != interaction.user.id:
+        if not order or (order["user_id"] != interaction.user.id and not shop_mod.is_admin(interaction.user.id)):
             return await shop_mod._safe_respond(interaction, "Order not found.")
-        await interaction.response.send_modal(ReportProblemModal(self.order_id))
-
-
-class ReportProblemModal(discord.ui.Modal):
-    def __init__(self, order_id: int):
-        super().__init__(title=f"Help with Order #{order_id}"[:45])
-        self.order_id = order_id
-        self.issue = discord.ui.TextInput(
-            label="What went wrong?",
-            style=discord.TextStyle.paragraph,
-            placeholder="e.g. Store couldn't find my order, missing item, wrong status…",
-            min_length=5,
-            max_length=500,
-        )
-        self.add_item(self.issue)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        shop_mod = _shop_mod()
-        shop = shop_mod.get_shop()
-        order = shop.db.get_order(self.order_id)
-        if not order or order["user_id"] != interaction.user.id:
-            return await interaction.response.send_message("Order not found.", ephemeral=True)
-        provider = shop.db.order_provider(order) or "otp"
-        details = self.issue.value.strip()
-        shop.trace("customer_report", order_id=self.order_id, user_id=interaction.user.id,
-                   source="support", message=details[:400])
-        await shop.alert_owner(
-            f"report:{self.order_id}:{interaction.user.id}",
-            f"\U0001f198 **Problem report — Order #{self.order_id}**\n"
-            f"Customer: {interaction.user} (`{interaction.user.id}`)\n"
-            f"Service: `{order['service']}` ({provider}) · Status: `{order['status']}` · "
-            f"Paid: {fmt(order['total_cents'] - order['refunded_cents'])}\n"
-            f"Issue: {details}"[:1900],
-            cooldown=120,
-        )
-        await interaction.response.send_message(
-            f"\u2705 Sent to staff for **Order #{self.order_id}**. We'll follow up with you soon.\n"
-            f"You haven't been charged anything extra.",
-            ephemeral=True,
-        )
+        shop.trace("support_help_opened", order_id=self.order_id, user_id=interaction.user.id, source="support")
+        embed, view = ticket_help_embed_and_view(shop, order)
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 def setup(bot: commands.Bot, shop: "Shop") -> None:
-    bot.add_dynamic_items(OrderRefreshButton, OrderResendButton, ReportProblemButton)
+    bot.add_dynamic_items(OrderRefreshButton, OrderResendButton, ReportProblemButton, CopyOrderInfoButton)
 
     @bot.tree.command(name="myorders", description="View your active and recent orders, receipts, and tracking")
     @app_commands.allowed_installs(guilds=True, users=True)

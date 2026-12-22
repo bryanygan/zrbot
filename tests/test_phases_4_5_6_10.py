@@ -258,6 +258,30 @@ class TestCheckoutContinuityAndMyOrders(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(c and c.startswith("shop:order:refresh:") for c in cids))
         self.assertTrue(any(getattr(c, "label", "") == "Directions" for c in v.children))
 
+    async def test_get_help_ticket_summary_and_link(self):
+        self.db.adjust_balance(42, 5000, "topup")
+        o = self.db.create_order_and_charge(42, "wingstop", "1", 1, 1000, provider="woolix")
+        self.db.finish_order(
+            o["id"], status=sdb.ORDER_DELIVERED, delivered_qty=1,
+            items=[{"store": "Wingstop Main St", "pickup_name": "Sam Lee", "item": "10 pc Wings",
+                    "receipt": {"pickup_number": "1847"}}],
+            track_ids=["j1"], cost_cents=400, refund_cents=0, error=None,
+        )
+        o = self.db.get_order(o["id"])
+        summary = my_orders.build_ticket_summary(self.shop, o)
+        self.assertIn(f"Order: #{o['id']}", summary)
+        self.assertIn("Wingstop Main St", summary)
+        self.assertIn("1847", summary)
+        self.assertIn("Paid: $10.00", summary)
+        self.assertIn("Issue:", summary)
+
+        embed, view = my_orders.ticket_help_embed_and_view(self.shop, o)
+        self.assertIn("Open Support Ticket", embed.description)
+        link_btn = view.children[0]
+        self.assertEqual(link_btn.url, "https://discord.com/channels/1350935336435449967/1583714481912029215/1583717049073541121")
+        copy_btn = view.children[1]
+        self.assertTrue(copy_btn.custom_id.startswith(f"shop:order:copyinfo:{o['id']}"))
+
     async def test_favorites_and_command_registration(self):
         self.assertTrue(self.db.toggle_favorite(42, "fiveguys"))
         self.assertIn("fiveguys", self.db.get_user_prefs(42)["favorites"])

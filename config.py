@@ -83,3 +83,9 @@ SHOP_ADMIN_IDS = {OWNER_ID} | {
 NOVA_API_KEY = os.getenv('NOVA_API', '')
 NOVA_API_BASE = os.getenv('NOVA_API_BASE', 'https://api.novalabs.solutions/v1')
 NOVA_CART_SITE = os.getenv('NOVA_CART_SITE', 'https://pickup-cart-production.up.railway.app/')
+
+# Message link to the ticket bot panel shown when customers press "Get Help" on an order.
+SUPPORT_TICKET_URL = os.getenv(
+    'SUPPORT_TICKET_URL',
+    'https://discord.com/channels/1350935336435449967/1583714481912029215/1583717049073541121',
+)
