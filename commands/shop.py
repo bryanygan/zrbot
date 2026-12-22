@@ -462,7 +462,28 @@ class Shop:
     # ── settings helpers ────────────────────────────────────────────────
 
     def settings(self) -> dict:
-        return self.db.get_settings()
+        settings = self.db.get_settings()
+        # Only route before checkout. Provider-specific handlers reject stale reviews.
+        readings = self.balances.readings if hasattr(self, "balances") else {}
+        def unavailable(provider):
+            r = readings.get(provider, {})
+            return r.get("failures", 0) >= 2 or r.get("cents") == 0
+        services = settings["services"]
+        for key in sdb.SWITCHABLE:
+            main, alt = services[key], services[key + sdb.ALT_SUFFIX]
+            if not main.get("enabled") or not main.get("auto_route", not main.get("provider_choice")):
+                continue
+            provider = main["provider"]
+            other = alt["provider"]
+            low = readings.get(provider, {}).get("low") and readings.get(other, {}).get("low") is False
+            if (unavailable(provider) or low or not getattr(self, provider).configured) and (
+                    getattr(self, other).configured and not unavailable(other)):
+                for svc, new in ((main, other), (alt, provider)):
+                    svc.update(provider=new, description=sdb.provider_spec(key, new)["description"])
+        for svc in services.values():
+            if unavailable(svc.get("provider") or "otp"):
+                svc["enabled"] = False
+        return settings
 
     def enabled_services(self, s: dict) -> list[tuple[str, dict]]:
         # Woolix services stay hidden until WOOLIX_API_KEY (and, for Panda / Burger King, the card) is set;
@@ -495,6 +516,8 @@ class Shop:
     def offer_info(self, s: dict, service_key: str, offer: str) -> tuple[dict | None, dict | None]:
         svc = s["services"].get(service_key)
         off = svc["offers"].get(str(offer)) if svc else None
+        if svc and service_key == "chevron" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(offer)):
+            off = {**svc["offers"]["1"], "label": f"Expires {offer}"}
         return svc, off
 
     # ── messaging helpers ───────────────────────────────────────────────
@@ -574,9 +597,16 @@ class Shop:
 
     # ── embeds ──────────────────────────────────────────────────────────
 
+    @staticmethod
+    def dated_catalog(svc, stock):
+        if svc.get("api_service") == "chevron" and stock and "1" not in stock and "1" in svc["offers"]:
+            return {**svc, "offers": {day: {**svc["offers"]["1"], "label": f"Expires {day}"}
+                                      for day in sorted(stock) if stock[day] > 0}}
+        return svc
+
     def catalog_text(self, svc: dict, stock: dict[str, int] | None, *, hide_sold_out: bool = False) -> str:
         lines = []
-        for key, off in sorted_offers(svc):
+        for key, off in sorted_offers(Shop.dated_catalog(svc, stock)):
             if not off.get("enabled"):
                 continue
             n = stock.get(key, 0) if stock is not None else None  # not in the list = not sold
@@ -802,6 +832,7 @@ class Shop:
         if self._started:
             return
         self._started = True
+        self.woolix.enable_card_services()
         self.checker.start()
         self.dashboard_refresher.start()
         self.balances.start()
@@ -835,6 +866,10 @@ class Shop:
 
     async def _dashboard_tick(self) -> None:
         try:
+            await self.woolix.check_pool()
+            if not self.balances.channel_id and time.monotonic() - getattr(self, "_health_at", 0) > 300:
+                self._health_at = time.monotonic()
+                await self.balances.read_all()
             await self.ensure_dashboard()
         except Exception:
             logger.exception("Dashboard tick failed")
@@ -1288,6 +1323,8 @@ class Shop:
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
+        if off["price_cents"] < off.get("cost_cents", 0) + off.get("margin_cents", 0):
+            return PurchaseOutcome(False, "Price under review", "This item needs a pricing update.")
         if expected_unit_cents is not None and off["price_cents"] != expected_unit_cents:
             return PurchaseOutcome(False, "Price changed",
                                    f"The price just changed to **{fmt(off['price_cents'])}** each. "
@@ -1453,9 +1490,13 @@ class Shop:
                 e.add_field(name="Expires", value=str(item["expiration"]), inline=True)
             if item.get("extraCareNumber"):
                 e.add_field(name="ExtraCare #", value=f"`{item['extraCareNumber']}`", inline=True)
-            if item.get("deal") is not None:
+            if item.get("min_spend") is not None:
+                e.add_field(name="Minimum spend", value=f"${item['min_spend']}", inline=True)
+            if item.get("offer_label"):
+                e.add_field(name="Offer", value=str(item["offer_label"])[:100], inline=True)
+            elif item.get("deal") is not None:
                 e.add_field(name="Deal", value=f"${item['deal']} off", inline=True)
-            extra = {k: v for k, v in item.items() if k not in ("barcode_url", "expiration", "extraCareNumber", "deal") and v}
+            extra = {k: v for k, v in item.items() if k not in ("barcode_url", "expiration", "extraCareNumber", "deal", "min_spend", "offer_label", "line", "text") and v}
             for k, v in list(extra.items())[:5]:
                 e.add_field(name=str(k)[:256], value=f"`{str(v)[:1000]}`", inline=False)
             if barcode:
@@ -1644,6 +1685,7 @@ class Shop:
         if not svc or not svc.get("enabled"):
             return await self.open_shop(interaction, edit=True)
         stock = await self.get_stock(service_key, max_age=30)
+        svc = self.dated_catalog(svc, stock)
         balance = self.db.get_balance(interaction.user.id)
         embed = discord.Embed(
             title=f"{svc.get('emoji', '')} {svc['name']}".strip(),
@@ -2316,6 +2358,8 @@ def setup(bot: commands.Bot) -> Shop:
 
     from commands import service_channels, shop_admin, shop_logs, woolix_shop
     shop_admin.setup(bot, _shop)
+    from commands import card_admin
+    card_admin.setup(bot, _shop)
     shop_logs.setup(bot, _shop)
     service_channels.setup(bot, _shop)
     woolix_shop.setup(bot, _shop)

@@ -157,7 +157,10 @@ class BalanceBoard:
             prev = self.readings.get(key, {})
             if isinstance(res, BaseException):
                 logger.warning("Balance check failed for %s: %s", key, _err_text(res))
-                self.readings[key] = {**prev, "error": _err_text(res), "error_at": now}
+                failures = prev.get("failures", 0) + 1
+                self.readings[key] = {**prev, "error": _err_text(res), "error_at": now, "failures": failures}
+                if failures == 2:
+                    await self.shop.alert_owner(f"provider-down-{key}", f"Two balance checks failed for {key}. Ordering paused until recovery.")
             else:
                 self.readings[key] = {**res, "read_at": now, "error": None}
 

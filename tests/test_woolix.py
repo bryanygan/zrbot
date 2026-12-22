@@ -427,8 +427,8 @@ class TestCardServices(unittest.TestCase):
         try:
             services = st.get_settings()["services"]
             burger, soft = services["bk"]["offers"]["burger"], services["bk"]["offers"]["ss"]
-            self.assertEqual((burger["price_cents"], burger["cost_cents"]), (275, 139))
-            self.assertEqual((soft["price_cents"], soft["cost_cents"]), (185, 93))
+            self.assertEqual((burger["price_cents"], burger["cost_cents"]), (275, 143))
+            self.assertEqual((soft["price_cents"], soft["cost_cents"]), (185, 95))
             self.assertEqual(services["panda"]["offers"]["1"]["cost_cents"], 340)
             self.assertFalse(services["panda"]["enabled"] or services["bk"]["enabled"])
         finally:
@@ -468,7 +468,7 @@ class TestCardFlows(WoolixFlowCase):
         burger = Session("bk", user_id=42, zip="07601", store="524", store_label="Hackensack", item_id="wj", item_name="Whopper Jr.")
         out = await self.shop.woolix.place(self.user, burger)
         self.assertTrue(out.ok, out.message)
-        self.assertEqual((out.order["offer"], out.order["total_cents"], out.order["cost_cents"]), ("burger", 275, 139))
+        self.assertEqual((out.order["offer"], out.order["total_cents"], out.order["cost_cents"]), ("burger", 275, 143))
         soft = Session("bk", user_id=42, zip="07601", store="524", store_label="Hackensack", item_id="ss", item_name="Soft Serve")
         out = await self.shop.woolix.place(self.user, soft)
         self.assertEqual((out.order["offer"], out.order["total_cents"]), ("ss", 185))
@@ -614,6 +614,16 @@ class TestCardPool(unittest.TestCase):
         with self.assertRaises(cp.CardPoolError):
             CardPool(self.db, "").add_many([{"number": "1"}])
 
+    def test_clear_respects_reservations_and_retired_numbers(self):
+        card = self.pool.reserve(10)
+        with self.assertRaises(cp.CardPoolError):
+            self.pool.clear_all()
+        self.pool.mark(card["id"], cp.USED)
+        self.assertEqual(self.pool.clear_all(), 3)
+        self.assertFalse(self.pool.listing())
+        self.assertFalse(self.pool._pending)
+        self.assertEqual(self.pool.add_many(parse_cards(POOL_FILE)[0]), (2, 1))
+
     def test_listing_is_masked(self):
         text = repr(self.pool.listing()) + repr(self.pool)
         self.assertNotIn("5187123456789324", text)
@@ -666,7 +676,7 @@ class TestPooledOrders(TestCardFlows):
         await self.shop.woolix.place(self.user, self.bk_sess())
         self.assertEqual(self.pool.counts()[cp.USED], 1)
 
-    async def test_empty_pool_refunds_alerts_and_falls_back_to_the_env_card(self):
+    async def test_empty_pool_never_reuses_a_fallback_card(self):
         self.db.adjust_balance(42, 1000, "topup")
         self.pool.clear_available()
         out = await self.shop.woolix.place(self.user, self.bk_sess())
@@ -674,8 +684,31 @@ class TestPooledOrders(TestCardFlows):
         self.assertEqual(self.db.get_balance(42), 1000)
         self.fake.has_card = True                       # a WOOLIX_CARD_* card is configured
         out = await self.shop.woolix.place(self.user, self.bk_sess())
-        self.assertTrue(out.ok, out.message)
-        self.assertIsNone(self.fake.cards_sent[-1])     # the client supplies its own card
+        self.assertFalse(out.ok)
+        self.assertEqual(self.fake.cards_sent, [])
+        self.assertEqual(self.db.get_balance(42), 1000)
+
+    async def test_pool_thresholds_and_automatic_holds(self):
+        flow = self.shop.woolix
+        flow.enable_card_services()
+        self.pool.add_many(parse_cards("\n".join(f"411111111111100{i},12/39,123,12345" for i in range(3)))[0])
+        await flow.check_pool()
+        self.shop.alert_owner.reset_mock()
+        for n in range(6):
+            card = self.pool.reserve(100 + n)
+            self.pool.mark(card["id"], cp.USED)
+            await flow.check_pool()
+            await flow.check_pool()
+        self.assertEqual([call.args[0] for call in self.shop.alert_owner.await_args_list],
+                         ["woolix-pool-low", "woolix-pool-empty"])
+        self.assertIn("5 ", self.shop.alert_owner.await_args_list[0].args[1])
+        self.assertTrue(flow.service_ready("taco"))
+        for key in ("habit", "cheesecake", "panda", "bk"):
+            self.assertTrue(self.shop.settings()["services"][key]["enabled"])
+            self.assertFalse(flow.service_ready(key))
+        self.pool.add_many(parse_cards("4111111111111234,12/39,123,12345")[0])
+        await flow.check_pool()
+        self.assertTrue(flow.service_ready("habit"))
 
     async def test_low_pool_warns_the_owner(self):
         self.db.adjust_balance(42, 1000, "topup")
@@ -1007,7 +1040,7 @@ class TestRegistration(unittest.TestCase):
             cmd.to_dict(bot.bot.tree)
             names.add(cmd.name)
         self.assertIn("woolixcheck", names)
-        self.assertNotIn("cardpool", names)
+        self.assertIn("cards", names)
 
 
 class TestViews(WoolixFlowCase):

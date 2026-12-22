@@ -94,6 +94,11 @@ class ServiceChannels:
             e.add_field(name="\U0001f4b2 Price", value=price_text(svc)[:1024], inline=False)
             e.add_field(name="How it works", value=self.shop.nova.how_to_text(key), inline=False)
             e.add_field(name="\U0001f6d2 Cart site", value=f"[Build your cart here]({_nova_cart_site()})", inline=False)
+        elif key == "habit":
+            from commands.nova_shop import price_text
+            e.description = desc
+            e.add_field(name="Price", value=price_text(svc))
+            e.add_field(name="How it works", value="Press Order, enter a ZIP, choose your store and item, then confirm the price.")
         elif provider == "woolix" and any(o.get("percent") is not None for o in svc["offers"].values()):
             from commands.nova_shop import price_text   # Woolix Food Pickup: a cart code, priced as a share
             e.description = desc
@@ -234,6 +239,13 @@ class ServiceChannels:
             except discord.HTTPException as exc:
                 logger.warning("Service channel %s unavailable: %s", key, exc)
                 continue
+            if key in sdb.ALT_OF and getattr(channel, "guild", None):
+                target = channel.guild.get_channel(1584785078347767849)
+                if isinstance(target, discord.CategoryChannel) and channel.category_id != target.id:
+                    try:
+                        await channel.edit(category=target, sync_permissions=False, reason="Separate alternate suppliers")
+                    except discord.HTTPException as exc:
+                        logger.warning("Cannot move alternate %s: %s", key, exc)
             embed = await self.embed_for(key)
             view = self.view_for(key)
             fp = _fingerprint(embed, view)

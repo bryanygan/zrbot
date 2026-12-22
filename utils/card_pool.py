@@ -1,7 +1,6 @@
-"""Internal single-use card adapter. The live bot supplies no key or cards.
+"""Owner-managed single-use card pool.
 
-Only masked metadata and a fingerprint go to SQLite. Encrypted input lives
-in memory until reservation and is discarded before any supplier call.
+Only masked metadata and a fingerprint go to SQLite. Opt-in encrypted files live beside the database until reservation.
 """
 
 from __future__ import annotations
@@ -10,6 +9,8 @@ import hashlib
 import hmac
 import json
 import re
+import os
+import secrets
 import time
 from datetime import datetime
 
@@ -79,13 +80,14 @@ def make_key() -> str:
 
 
 class CardPool:
-    """Ephemeral single-use credentials with masked records in the shop database."""
+    """Single-use credentials with masked records in the shop database."""
 
     def __init__(self, db, key: str = ""):
         self.db = db
         self._pending: dict[int, bytes] = {}
         self._fernet = None
         self._key = key.encode() if key else b""
+        self._checked_month = None
         if key:
             try:
                 from cryptography.fernet import Fernet
@@ -93,9 +95,59 @@ class CardPool:
             except Exception:   # bad key, or the cryptography package is missing
                 self._fernet = None
 
+        self._dir = db.path.with_name(db.path.name + ".unused")
+        self.locked = False
+        if self._fernet:
+            self._restore()
+
+    def _sync(self):
+        if os.name == "posix":
+            fd = os.open(self._dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def _file(self, ref):
+        if not re.fullmatch(r"sealed-v1:[0-9a-f]{32}", ref):
+            raise CardPoolError("Invalid saved card reference.")
+        return self._dir / ref.split(":")[1]
+
+    def _restore(self):
+        # A changed key or damaged file pauses the pool without losing the batch.
+        rows = self.db._query("SELECT id, data, fingerprint FROM card_pool WHERE status=? AND data!=''", (AVAILABLE,))
+        keep = set()
+        try:
+            for row in rows:
+                path = self._file(row["data"])
+                keep.add(path)
+                blob = path.read_bytes()
+                card = json.loads(self._fernet.decrypt(blob))
+                if not hmac.compare_digest(self._fingerprint(card["number"]), row["fingerprint"]):
+                    raise CardPoolError("Saved card identity mismatch.")
+                self._pending[row["id"]] = blob
+            if self._dir.exists():
+                for path in self._dir.iterdir():
+                    if path not in keep and re.fullmatch(r"[0-9a-f]{32}", path.name):
+                        path.unlink()
+        except Exception:
+            self._pending.clear()
+            self.locked = True
+
+    def _discard(self, row):
+        if row["data"]:
+            path = self._file(row["data"])
+            path.unlink(missing_ok=True)
+            if self._dir.exists():
+                self._sync()
+        self._pending.pop(row["id"], None)
+
+    def persisted_count(self):
+        return self.db._query_one("SELECT COUNT(*) n FROM card_pool WHERE status=? AND data!=''", (AVAILABLE,))["n"]
+
     @property
     def enabled(self) -> bool:
-        return self._fernet is not None
+        return self._fernet is not None and not self.locked
 
     def __repr__(self) -> str:
         return f"<CardPool enabled={self.enabled}>"
@@ -105,32 +157,87 @@ class CardPool:
 
     # ── adding / listing ────────────────────────────────────────────────
 
-    def add_many(self, cards: list[dict]) -> tuple[int, int]:
+    def add_many(self, cards: list[dict], *, persist=False) -> tuple[int, int]:
         """Store cards. Returns (added, already_in_pool). Cards already known (even used or burned) are skipped."""
         if not self.enabled:
-            raise CardPoolError("CARD_POOL_KEY is not set")
+            raise CardPoolError("Card pool locked. Check CARD_POOL_KEY and the volume.")
+        if persist:
+            self._dir.mkdir(mode=0o700, exist_ok=True)
         added = dupes = 0
         now = time.time()
-        with self.db._tx() as c:
-            for card in cards:
-                fp = self._fingerprint(card["number"])
-                if c.execute("SELECT 1 FROM card_pool WHERE fingerprint = ?", (fp,)).fetchone():
-                    dupes += 1
-                    continue
-                blob = self._fernet.encrypt(json.dumps(card).encode())
-                cur = c.execute("INSERT INTO card_pool(fingerprint, data, last4, expiry, status, created_at) VALUES(?,?,?,?,?,?)",
-                          (fp, "", card["number"][-4:], f"{card['month']}/{card['year']}", AVAILABLE, now))
-                self._pending[cur.lastrowid] = blob
-                added += 1
+        created = []
+        pending = {}
+        try:
+            with self.db._tx() as c:
+                for card in cards:
+                    fp = self._fingerprint(card["number"])
+                    if c.execute("SELECT 1 FROM card_pool WHERE fingerprint = ? UNION ALL "
+                                 "SELECT 1 FROM retired_cards WHERE fingerprint = ?", (fp, fp)).fetchone():
+                        dupes += 1
+                        continue
+                    blob = self._fernet.encrypt(json.dumps(card).encode())
+                    ref = ""
+                    if persist:
+                        ref = "sealed-v1:" + secrets.token_hex(16)
+                        path = self._file(ref)
+                        with path.open("xb") as saved:
+                            created.append(path)
+                            saved.write(blob)
+                            saved.flush()
+                            os.fsync(saved.fileno())
+                    cur = c.execute("INSERT INTO card_pool(fingerprint, data, last4, expiry, status, created_at) VALUES(?,?,?,?,?,?)",
+                              (fp, ref, card["number"][-4:], f"{card['month']}/{card['year']}", AVAILABLE, now))
+                    pending[cur.lastrowid] = blob
+                    added += 1
+                if persist:
+                    self._sync()
+        except BaseException:
+            for path in created:
+                path.unlink(missing_ok=True)
+            raise
+        self._pending.update(pending)
         return added, dupes
 
+    def clear_all(self) -> int:
+        """Clear inventory and masked history. Block reuse of previously submitted cards."""
+        with self.db._tx() as c:
+            if c.execute("SELECT 1 FROM card_pool WHERE status = ?", (RESERVED,)).fetchone():
+                raise CardPoolError("An order is using a card. Wait for submission to finish and retry.")
+            c.execute("INSERT OR IGNORE INTO retired_cards SELECT fingerprint FROM card_pool "
+                      "WHERE status IN (?, ?) AND fingerprint NOT LIKE 'expired-session:%'", (USED, BURNED))
+            for row in c.execute("SELECT id,data FROM card_pool WHERE status=?", (AVAILABLE,)).fetchall():
+                self._discard(row)
+            deleted = c.execute("DELETE FROM card_pool").rowcount
+        self._pending.clear()
+        self.locked = False
+        return deleted
+
+    def expire(self):
+        if not self.enabled:
+            return
+        now = datetime.now()
+        month = now.strftime("%y%m")
+        if month == self._checked_month:
+            return
+        with self.db._tx() as c:
+            expired = c.execute("SELECT id,data FROM card_pool WHERE status = ? "
+                                "AND substr(expiry,4,2)||substr(expiry,1,2) < ?", (AVAILABLE, month)).fetchall()
+            for row in expired:
+                self._discard(row)
+                c.execute("UPDATE card_pool SET data='', status = ? WHERE id = ?", (BURNED, row["id"]))
+        self._checked_month = month
+
     def counts(self) -> dict[str, int]:
+        self.expire()
         out = {AVAILABLE: 0, RESERVED: 0, USED: 0, BURNED: 0}
         for row in self.db._query("SELECT status, COUNT(*) n FROM card_pool GROUP BY status"):
             out[row["status"]] = row["n"]
         return out
 
     def available_count(self) -> int:
+        if not self.enabled:
+            return 0
+        self.expire()
         row = self.db._query_one("SELECT COUNT(*) n FROM card_pool WHERE status = ?", (AVAILABLE,))
         return row["n"] if row else 0
 
@@ -146,17 +253,20 @@ class CardPool:
         """Atomically take the oldest available card for an order. Returns the decrypted card, or None if the pool is empty."""
         if not self.enabled:
             return None
+        self.expire()
         with self.db._tx() as c:
             while True:
-                row = c.execute("SELECT id FROM card_pool WHERE status = ? ORDER BY id LIMIT 1", (AVAILABLE,)).fetchone()
+                row = c.execute("SELECT id,data FROM card_pool WHERE status = ? ORDER BY id LIMIT 1", (AVAILABLE,)).fetchone()
                 if row is None:
                     return None
                 try:
-                    card = json.loads(self._fernet.decrypt(self._pending.pop(row["id"])))
+                    card = json.loads(self._fernet.decrypt(self._pending[row["id"]]))
                 except Exception:   # unreadable (wrong key): park it rather than loop forever
-                    c.execute("UPDATE card_pool SET status = ? WHERE id = ?", (BURNED, row["id"]))
+                    self._discard(row)
+                    c.execute("UPDATE card_pool SET data='', status = ? WHERE id = ?", (BURNED, row["id"]))
                     continue
-                c.execute("UPDATE card_pool SET status = ?, order_id = ?, used_at = ? WHERE id = ?",
+                self._discard(row)
+                c.execute("UPDATE card_pool SET data='', status = ?, order_id = ?, used_at = ? WHERE id = ?",
                           (RESERVED, order_id, time.time(), row["id"]))
                 card["id"] = row["id"]
                 return card
@@ -182,5 +292,7 @@ class CardPool:
 
     def clear_available(self) -> int:
         with self.db._tx() as c:
-            self._pending.clear()
+            for row in c.execute("SELECT id,data FROM card_pool WHERE status=?", (AVAILABLE,)).fetchall():
+                self._discard(row)
+            self.locked = False
             return c.execute("DELETE FROM card_pool WHERE status = ?", (AVAILABLE,)).rowcount

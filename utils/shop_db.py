@@ -371,8 +371,10 @@ class ShopDB:
                     used_at REAL
                 );
                 -- Legacy encrypted records included CVVs. Keep masked audit metadata only.
-                UPDATE card_pool SET data = '' WHERE data != '';
-                UPDATE card_pool SET status = 'burned' WHERE status = 'available';
+                UPDATE card_pool SET data = '' WHERE data != '' AND data NOT LIKE 'sealed-v1:%';
+                UPDATE card_pool SET status = 'burned', fingerprint = 'expired-session:' || id
+                    WHERE status = 'available' AND data = '';
+                CREATE TABLE IF NOT EXISTS retired_cards (fingerprint TEXT PRIMARY KEY);
                 CREATE INDEX IF NOT EXISTS card_pool_status ON card_pool(status, id);
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -490,6 +492,16 @@ class ShopDB:
             spec = provider_spec(alt, provider)
             svc.update(name=f"{spec['name']} 2", emoji=spec["emoji"], description=spec["description"],
                        provider=provider)
+        # Replace the old standard credit estimates, preserving custom costs.
+        for key, spec in WOOLIX_SERVICES.items():
+            for tier, offer in services[key]["offers"].items():
+                old = offer.get("cost_cents")
+                updated = {46: 48, 93: 95, 139: 143, 185: 190, 278: 285}.get(old)
+                if updated and _default_offers(key, "woolix").get(tier, {}).get("cost_cents") == updated:
+                    offer["cost_cents"] = updated
+        for key in ("coldstone", *[k for k, base in ALT_OF.items() if base == "coldstone"]):
+            if key in services:
+                services[key]["enabled"] = False
         return settings
 
     def service_provider(self, key: str) -> str | None:

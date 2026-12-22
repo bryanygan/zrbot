@@ -105,6 +105,9 @@ def parse_stock(data: dict, service: str) -> dict[str, int]:
         stock = data[service]  # {"cvs": {...}} with no "stock" wrapper
     if isinstance(stock, dict) and isinstance(stock.get(service), (dict, list)):
         stock = stock[service]  # response nested under the service name
+        if service == "chevron" and isinstance(stock, dict):
+            return {day: parse_count(count) for day, count in sorted(stock.items())
+                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day)}
     elif isinstance(stock, dict) and service in stock and service not in OFFER_SERVICES:
         return {SINGLE_OFFER_KEY: parse_count(stock[service])}   # {"chevron": 25939}: one product
     elif isinstance(stock, (int, float, str)) and not isinstance(stock, bool):
@@ -209,6 +212,8 @@ class OTPClient:
     async def purchase(self, service: str, offer: str | int, qty: int, idempotency_key: str) -> dict:
         """Buy ``qty`` items. Retries network failures safely thanks to the idempotency key."""
         body = {"service": service, "qty": int(qty)}
+        if service == "chevron" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(offer)):
+            body["date"] = offer
         if service in OFFER_SERVICES:
             body["offer"] = int(offer)
         return await self._post("/purchase", body, {"Idempotency-Key": idempotency_key}, retries=2)

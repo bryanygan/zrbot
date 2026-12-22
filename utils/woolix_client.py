@@ -48,6 +48,12 @@ FINAL_STATUSES = ("confirmed", "dry_run", "failed")
 #   cfa    : zip -> store -> daily catalog item (priced in 2 credit tiers), carry-out
 #   food   : cart code from a storefront link -> preview -> order (priced as a share of the total)
 SERVICES: dict[str, dict] = {
+    "habit": {"prefix": "/hab/api/v1", "kind": "habit", "name": "Habit Burger", "emoji": "\U0001f354",
+              "card": True, "description": "Choose an item for in-store pickup.",
+              "offers": {"1": {"label": "Item", "price_cents": 200, "cost_cents": 0, "percent": 40}}},
+    "cheesecake": {"prefix": "/ccf/api/v1", "kind": "cheesecake", "name": "Cheesecake Factory", "emoji": "\U0001f370",
+                   "card": True, "description": "Birthday slice with a qualifying extra for pickup.",
+                   "offers": {"1": {"label": "Slice and extra", "price_cents": 500, "cost_cents": 48}}},
     "taco": {"prefix": "/taco/api/v1", "kind": "taco", "name": "Taco Bell", "emoji": "\U0001f32e",
              "description": "A free welcome-reward taco, ready for pickup."},
     "dbros": {"prefix": "/dbros/api/v1", "kind": "dbros", "name": "Dutch Bros", "emoji": "☕",
@@ -61,7 +67,7 @@ SERVICES: dict[str, dict] = {
                  "description": "A free welcome drink (up to $8), ready for pickup."},
     # Birthday gifts: the supplier needs a real card on every order, so these stay unavailable
     # until a tokenized supplier flow is available.
-    # Offers carry their own price tiers (cost = credits x $0.23125, plus Panda's paid extra).
+    # Offers carry their own price tiers (cost = credits x $0.23750, plus Panda's paid extra).
     "panda": {"prefix": "/panda/api/v1", "kind": "simple", "name": "Panda Express", "emoji": "\U0001f961",
               "description": "A free entree, appetizer or base plus a small extra, ready for pickup.",
               "store_slots": True, "extras": True, "card": True,
@@ -70,10 +76,10 @@ SERVICES: dict[str, dict] = {
     # Offer keys are the credit cost, so they sort cheapest first. Starts disabled like the rest.
     "kfc": {"prefix": "/kfc/api/v1", "kind": "kfc", "name": "KFC", "emoji": "\U0001f414",
             "description": "A free KFC rewards item, from a side or drink up to a Big Box meal, for carry-out.",
-            "offers": {"2": {"label": "Small item", "price_cents": 100, "cost_cents": 46},
-                       "4": {"label": "Regular item", "price_cents": 185, "cost_cents": 93},
-                       "8": {"label": "Combo", "price_cents": 350, "cost_cents": 185},
-                       "12": {"label": "Big combo", "price_cents": 525, "cost_cents": 278}}},
+            "offers": {"2": {"label": "Small item", "price_cents": 100, "cost_cents": 48},
+                       "4": {"label": "Regular item", "price_cents": 185, "cost_cents": 95},
+                       "8": {"label": "Combo", "price_cents": 350, "cost_cents": 190},
+                       "12": {"label": "Big combo", "price_cents": 525, "cost_cents": 285}}},
     # Free items added Dec 2026: no card, flat credits (Whataburger / 7 Brew 2, Pizza Hut / Bundtlet 4).
     "wb": {"prefix": "/wb/api/v1", "kind": "wb", "name": "Whataburger", "emoji": "\U0001f354",
            "description": "A free Whataburger\u00ae or Whatachick'n\u00ae sandwich, ready for pickup."},
@@ -81,25 +87,25 @@ SERVICES: dict[str, dict] = {
                   "description": "A free Large 7 Brew drink, any flavor, for drive-thru or walk-up pickup."},
     "phut": {"prefix": "/phut/api/v1", "kind": "phut", "name": "Pizza Hut", "emoji": "\U0001f355",
              "description": "A free 1-topping Personal Pan Pizza, ready for carry-out.",
-             "offers": {"1": {"label": "Personal Pan Pizza", "price_cents": 185, "cost_cents": 93}}},
+             "offers": {"1": {"label": "Personal Pan Pizza", "price_cents": 185, "cost_cents": 95}}},
     "nbc": {"prefix": "/nbc/api/v1", "kind": "nbc", "name": "Nothing Bundt Cakes", "emoji": "\U0001f9c1",
             "description": "A free Bundtlet in a classic flavor, ready for pickup.",
-            "offers": {"1": {"label": "Bundtlet", "price_cents": 185, "cost_cents": 93}}},
+            "offers": {"1": {"label": "Bundtlet", "price_cents": 185, "cost_cents": 95}}},
     # Chick-fil-A's daily catalog costs round(retail x 0.80) credits per item: up to 4 credits is an "Item",
     # 5-8 a "Meal". Anything pricier is hidden. Offer keys are the tier's credit cap.
     "cfa": {"prefix": "/cfa/api/v1", "kind": "cfa", "name": "Chick-fil-A", "emoji": "\U0001f95a",
             "description": "A free Chick-fil-A item from today's catalog, for carry-out.",
-            "offers": {"4": {"label": "Item", "price_cents": 185, "cost_cents": 93},
-                       "8": {"label": "Meal", "price_cents": 350, "cost_cents": 185}}},
+            "offers": {"4": {"label": "Item", "price_cents": 185, "cost_cents": 95},
+                       "8": {"label": "Meal", "price_cents": 350, "cost_cents": 190}}},
     "bk": {"prefix": "/bk/api/v1", "kind": "simple", "name": "Burger King", "emoji": "\U0001f354",
            "description": "A free sandwich, burger or soft serve, ready for pickup.",
            "store_slots": True, "card": True,
-           "offers": {"burger": {"label": "Burger / sandwich", "price_cents": 275, "cost_cents": 139},
-                      "ss": {"label": "Soft serve", "price_cents": 185, "cost_cents": 93}}},
+           "offers": {"burger": {"label": "Burger / sandwich", "price_cents": 275, "cost_cents": 143},
+                      "ss": {"label": "Soft serve", "price_cents": 185, "cost_cents": 95}}},
 }
 
 # Food Pickup (cart code). The customer pays a share of the store's total (incl. tax) with a minimum; Woolix bills
-# max(2, round(subtotal x 0.80)) credits (about 18.5% of the subtotal at $0.23125 a credit). Max $60 total.
+# max(2, round(subtotal x 0.80)) credits (19% of the subtotal at $0.2375 a credit). Cap applies before tax.
 # "delivery": the chain can also be delivered (Woolix: send delivery_address + phone with a pickup cart code; the
 # quote then includes the store's delivery fee and the tip). Cold Stone is pickup-only.
 FOOD_BRANDS: dict[str, dict] = {
@@ -110,7 +116,7 @@ FOOD_BRANDS: dict[str, dict] = {
     "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
                 "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True},
     "wingstop": {"brand": "ws", "name": "Wingstop", "emoji": "\U0001f357",
-                 "description": "Wings, tenders and sides for pickup."},
+                 "description": "Wings, tenders and sides for pickup or delivery.", "delivery": True},
     "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
                      "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
@@ -119,7 +125,7 @@ FOOD_BRANDS: dict[str, dict] = {
                   "description": "Ice cream creations, shakes and cakes for pickup."},
 }
 FOOD_PERCENT = 40
-FOOD_MAX_TOTAL_CENTS = 6000
+FOOD_MAX_TOTAL_CENTS = 10000  # default subtotal cap
 for _key, _b in FOOD_BRANDS.items():
     SERVICES[_key] = {"prefix": "/food/api/v1", "kind": "food", "brand": _b["brand"], "name": _b["name"],
                       "emoji": _b["emoji"], "description": _b["description"], "delivery": bool(_b.get("delivery")),
@@ -182,6 +188,8 @@ def food_delivery_fields(delivery: dict | None) -> dict:
     addr = {k: str(delivery[k]) for k in ("street", "city", "state", "zip")}
     if delivery.get("building"):
         addr["building"] = str(delivery["building"])
+    if delivery.get("dropoff_option") in ("leave_at_door", "hand_to_customer"):
+        addr["dropoff_option"] = delivery["dropoff_option"]
     if delivery.get("instructions"):
         addr["instructions"] = str(delivery["instructions"])
     out = {"delivery_address": addr, "phone": str(delivery["phone"])}
@@ -216,9 +224,9 @@ def offer_key(service: str, item_id: str, tier: str = "") -> str:
         return tier if tier in CFA_TIERS else "8"
     return "1"
 
-# $185 / 800 credits = $0.23125 per credit, so a 2-credit order costs 46 cents.
-CREDIT_COST_CENTS_PER_ORDER = 46
-CREDIT_COST_MILLICENTS = 23125
+# $190 / 800 credits = $0.23750 per credit, so a 2-credit order costs 48 cents.
+CREDIT_COST_CENTS_PER_ORDER = 48
+CREDIT_COST_MILLICENTS = 23750
 CFA_TIERS = ("4", "8")
 
 
@@ -308,7 +316,13 @@ def normalize_stores(service: str, data: dict) -> list[dict]:
     for row in _as_list(data, "stores"):
         if not isinstance(row, dict):
             continue
-        if kind == "taco":
+        if kind in ("habit", "cheesecake"):
+            if row.get("pickup_available") is False:
+                continue
+            sid = row.get("id")
+            label = row.get("name") or str(sid)
+            detail = str(row.get("addr") or row.get("address") or "")
+        elif kind == "taco":
             sid = row.get("store_number")
             label = row.get("address") or f"Store {sid}"
             detail = _miles(row)
@@ -506,6 +520,10 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
         body = {"vendor_id": str(sel["store"]), "product_id": int(sel["product_id"]), "name": sel["item_name"]}
         if sel.get("option_id"):
             body["option_id"] = sel["option_id"]
+    elif kind == "habit":
+        body = {"zip": sel["zip"], "store_id": sel["store"], "item_id": sel["item_id"], "order_type": "in_store"}
+    elif kind == "cheesecake":
+        body = {"zip": sel["zip"], "store_id": sel["store"], "slice_id": sel["item_id"], "extra_id": sel["extra_id"]}
     elif kind == "wb":
         body = {"store_id": str(sel["store"]), "product_id": str(sel["item_id"]), "zip": sel["zip"]}
         if sel.get("pickup_method"):
@@ -545,7 +563,10 @@ def build_order_body(service: str, sel: dict, *, submit: bool, owner_id: str = "
     if owner_id:
         body["owner_id"] = str(owner_id)
     if card and submit and SERVICES[service].get("card"):
-        body["card"] = dict(card)
+        if kind == "habit":
+            body["vcc"] = f"{card['number']},{card['month']}/{str(card['year'])[-2:]},{card['cvv']},{card['zip']}"
+        else:
+            body["card"] = {k: card[k] for k in ("number", "month", "year", "cvv", "zip")}
     return body
 
 
@@ -593,6 +614,7 @@ class WoolixClient:
             raise WoolixError(0, "Woolix is not configured (WOOLIX_API_KEY missing, or the base URL is not https)")
         headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
         url = f"{self.base_url}{path}"
+        sensitive = bool(body and ("card" in body or "vcc" in body))
         attempt = 0
         while True:
             started = time.monotonic()
@@ -609,15 +631,17 @@ class WoolixClient:
                     except Exception:
                         payload = {"error": (await resp.text())[:300]}
                     log_http(logger, "woolix", method, path, resp.status, started, params=params,
-                             body=body, payload=payload, attempt=attempt)
+                             body=None if sensitive else body, payload=None if sensitive else payload, attempt=attempt)
                     if resp.status >= 400:
+                        if sensitive:
+                            raise WoolixError(resp.status, "Woolix rejected the card-backed order")
                         err = payload if isinstance(payload, dict) else {}
                         raise WoolixError(resp.status, str(err.get("error") or err.get("message") or payload)[:300],
                                           err.get("code"), err)
                     return payload if isinstance(payload, dict) else {"data": payload}
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 log_http(logger, "woolix", method, path, f"NETWORK {exc.__class__.__name__}", started, params=params,
-                         body=body, attempt=attempt)
+                         body=None if sensitive else body, attempt=attempt)
                 if attempt >= retries:
                     raise WoolixError(0, f"network error: {exc.__class__.__name__}") from exc
                 attempt += 1
@@ -629,6 +653,29 @@ class WoolixClient:
         spec = service_spec(service)
         data = await self._request("GET", f"{spec['prefix']}/stores", params={"zip": zip_code}, retries=1)
         return normalize_stores(service, data)
+
+    async def pickup_items(self, service, store, zipcode):
+        params = {"store_id": store}
+        if service == "habit":
+            params["zip"] = zipcode
+        data = await self._request("GET", SERVICES[service]["prefix"] + "/menu", params=params, retries=1)
+        items = []
+        if service == "habit":
+            for row in _as_list(data, "items"):
+                retail = row.get("retail_cents") or row.get("price_cents")
+                credits = row.get("credits")
+                if row.get("item_id") and isinstance(retail, int) and retail > 0 and isinstance(credits, int) and credits > 0:
+                    items.append({"id": str(row["item_id"]), "name": row["name"], "retail": retail,
+                                  "cost": credits_cost_cents(credits), "desc": f"Menu price ${retail/100:.2f}"})
+        else:
+            extras = [r for r in _as_list(data, "extras") if r.get("product_id") and isinstance(r.get("cost"), (int, float)) and r["cost"] >= 0]
+            if extras:
+                extra = min(extras, key=lambda r: r["cost"])
+                for row in _as_list(data, "slices"):
+                    if row.get("product_id"):
+                        items.append({"id": str(row["product_id"]), "name": row["name"] + " + " + extra["name"],
+                                      "extra_id": str(extra["product_id"]), "cost": 48 + round(extra["cost"] * 100)})
+        return items
 
     async def categories(self, vendor_id: str) -> list[dict]:
         """Dutch Bros only: reward-eligible drink categories for a store."""
@@ -711,6 +758,7 @@ class WoolixClient:
                 qty = it.get("quantity") if isinstance(it.get("quantity"), int) else 1
                 items.append({"name": scrub(it.get("name") or "Item", 100), "quantity": qty})
         return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40),
+                "address": data.get("delivery_address") if isinstance(data.get("delivery_address"), dict) else {},
                 "fulfillment": "delivery" if str(data.get("fulfillment_type") or "").lower() == "delivery" else "pickup"}
 
     async def credit_balance(self) -> int:

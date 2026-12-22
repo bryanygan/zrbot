@@ -1,0 +1,3 @@
+﻿# Production deployments
+
+Before deploying the bot, use the idle check in [deploy.py](deploy.py) via the Railway CLI. Run `py deploy.py --message "description"` from the linked checkout with authorized Railway SSH access. If the guard reports activity, wait for idle and retry. If the guard cannot be reached, resolve access before deploying. Do not bypass it through a raw upload, a push to an auto-deploy branch or a restart. Verify the deployment status, login and command sync. The guard pauses new interactions on the old worker for up to 10 minutes. If a build fails, check the old worker has resumed.

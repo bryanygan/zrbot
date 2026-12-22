@@ -22,13 +22,20 @@ MOVED = ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin", "coldston
 
 
 class TestParsing(unittest.TestCase):
+    def test_new_pickup_bodies(self):
+        sel = {"zip": "91210", "store": "123", "item_id": "slice", "extra_id": "side"}
+        body = build_order_body("cheesecake", sel, submit=False)
+        self.assertEqual((body["slice_id"], body["extra_id"]), ("slice", "side"))
+        body = build_order_body("habit", sel, submit=False)
+        self.assertEqual((body["item_id"], body["order_type"]), ("slice", "in_store"))
+
     def test_food_codes_and_credits(self):
         self.assertEqual(normalize_food_code(" 3F9A2C "), "3f9a2c")
         self.assertIsNone(normalize_food_code("TG443E"))          # a Nova code (not hex) is rejected
         self.assertIsNone(normalize_food_code("abc12"))
         self.assertEqual(food_credits(1000), 8)
         self.assertEqual(food_credits(150), 2)                   # minimum 2 credits
-        self.assertEqual(food_cost_cents(2000), 370)             # 16 credits x $0.23125
+        self.assertEqual(food_cost_cents(2000), 380)             # 16 credits x $0.2375
         q = normalize_food_preview({"store_name": "Five Guys X", "ready_time": "8:30 PM", "subtotal": 13.99,
                                     "tax": 1.08, "total": 15.07, "pickup_open_now": True})
         self.assertEqual((q["subtotal_cents"], q["total_cents"], q["open"]), (1399, 1507, True))
@@ -122,7 +129,7 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(s["wingstop"]["provider"], "woolix")
             self.assertTrue(s["wingstop"]["enabled"])
             self.assertEqual(s["fiveguys"]["provider"], "nova")
-            self.assertEqual(s["fiveguys"]["description"], "Burgers, fries and shakes for pickup.")
+            self.assertEqual(s["fiveguys"]["description"], "Burgers, fries and shakes for pickup or delivery.")
             self.assertEqual(s["canes"]["provider"], "nova")
             self.assertEqual(s["redrobin"]["provider"], "woolix")
             db._conn.close()
@@ -165,7 +172,7 @@ class TestSettings(unittest.TestCase):
             self.assertEqual((s["fiveguys"]["provider"], s["fiveguys_2"]["provider"]), ("woolix", "nova"))
             self.assertEqual((s["wingstop"]["provider"], s["wingstop_2"]["provider"]), ("nova", "woolix"))
             self.assertEqual(s["fiveguys_2"]["name"], "Five Guys 2")
-            self.assertEqual(s["fiveguys_2"]["description"], "Burgers, fries and shakes for pickup.")   # Nova's
+            self.assertEqual(s["fiveguys_2"]["description"], "Burgers, fries and shakes for pickup or delivery.")   # Nova's
             # Moving the main one swaps its 2; the 2 keeps its own switch and price.
             db.update_settings(lambda st: st["services"]["fiveguys_2"].update(enabled=True))
             db.update_settings(lambda st: st["services"]["fiveguys_2"]["offers"]["1"].update(price_cents=300))
@@ -268,7 +275,7 @@ class TestFoodFlow(FoodCase):
         service, sel, submit = self.fake.placed[0]
         self.assertEqual((service, sel["cart_code"]), ("fiveguys", "3f9a2c"))
         self.assertEqual(out.order["total_cents"], 603)
-        self.assertEqual(out.order["cost_cents"], 255)            # 11 credits actually billed
+        self.assertEqual(out.order["cost_cents"], 262)            # 11 credits actually billed
         self.assertEqual(self.db.get_balance(42), 1000 - 603)
         receipt = self.shop.coupon_embeds(out.order)[0].to_dict()
         self.assertIn("FG-1", str(receipt))
@@ -318,9 +325,9 @@ class TestFoodFlow(FoodCase):
 
     async def test_over_limit_wrong_restaurant_and_expired(self):
         it = self.interaction()
-        self.food.quote["total_cents"] = 6200
+        self.food.quote.update(subtotal_cents=10100, total_cents=10500)
         await self.shop.woolix.food_review(it, self.sess)
-        self.assertIn("over the $60.00 limit", str(it.edits[-1]["embed"].to_dict()))
+        self.assertIn("over the $100.00 limit", str(it.edits[-1]["embed"].to_dict()))
         self.food.cart_error = WoolixError(400, "cart code belongs to brand wingstop")
         await self.shop.woolix.food_review(it, self.sess)
         self.assertIn("different restaurant", str(it.edits[-1]["embed"].to_dict()))
@@ -372,7 +379,7 @@ class TestFreeItems(WoolixFlowCase):
         out = await self.shop.woolix.place(self.user, sess, expected_price=185)
         self.assertTrue(out.ok, out.message)
         self.assertEqual(out.order["offer"], "4")
-        self.assertEqual(out.order["cost_cents"], 70)             # 3 credits
+        self.assertEqual(out.order["cost_cents"], 72)             # 3 credits
         self.fake.qr_png = AsyncMock(return_value=b"\x89PNGfake")
         self.fake.cfa_checkin = AsyncMock(return_value={"status": "ok"})
         qr, view = await self.shop.woolix.receipt_attachments(out.order)
@@ -549,7 +556,7 @@ class TestDeliveryFlow(FoodCase):
         self.assertEqual((self.sess.total_cents, self.sess.delivery_fee_cents), (1507 + 850, 850))
         off = self.shop.settings()["services"]["fiveguys"]["offers"]["1"]
         price = self.shop.woolix.price_for(self.sess, off)
-        self.assertEqual(price, 943)                                # 40% of $23.57, rounded up
+        self.assertEqual(price, 1453)                                # 40% of $15.07 plus $8.50
         text = str(it.edits[-1]["embed"].to_dict())
         self.assertIn("Mountain View", text)
         self.assertIn("···0123", text)
@@ -560,7 +567,7 @@ class TestDeliveryFlow(FoodCase):
         await self.shop.woolix.food_review(it, self.sess, delivery={**ADDR, "tip_cents": 300})
         self.assertEqual(self.sess.tip_cents, 300)
         price = self.shop.woolix.price_for(self.sess, off)
-        self.assertEqual(price, 1063)
+        self.assertEqual(price, 1753)
         self.db.adjust_balance(42, 2000, "topup")
         out = await self.shop.woolix.place(self.user, self.sess, expected_price=price)
         self.assertTrue(out.ok, out.message)
@@ -601,6 +608,15 @@ class TestDeliveryFlow(FoodCase):
         self.assertFalse(self.sess.is_delivery)
         self.assertIn("$15.00", str(it.edits[-1]["embed"].to_dict()))
 
+    async def test_saved_address_is_prefilled(self):
+        from unittest.mock import AsyncMock
+        self.fake.food_cart = AsyncMock(return_value={"fulfillment": "delivery", "address": ADDR})
+        it = self.interaction()
+        await self.shop.woolix.food_review(it, self.sess)
+        self.assertEqual(self.sess.delivery["street"], ADDR["street"])
+        self.assertFalse(self.sess.quoted_code)
+        self.assertNotIn("phone", self.sess.delivery)
+
     async def test_cart_built_for_delivery_asks_for_the_address(self):
         it = self.interaction()
         self.food.fulfillment = "delivery"
@@ -614,7 +630,7 @@ class TestDeliveryFlow(FoodCase):
         await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
         self.db.adjust_balance(42, 2000, "topup")
         self.food.delivery_error = WoolixError(400, "No drivers available right now.")
-        out = await self.shop.woolix.place(self.user, self.sess, expected_price=943)
+        out = await self.shop.woolix.place(self.user, self.sess, expected_price=1453)
         self.assertFalse(out.ok)
         self.assertIn("drivers", out.message)
         self.assertEqual(self.db.get_balance(42), 2000)

@@ -29,6 +29,7 @@ Safety rules
 from __future__ import annotations
 
 import logging
+import os
 import math
 import re
 import time
@@ -60,7 +61,7 @@ LIVE_WAIT_SECONDS = 240         # how long the customer's screen waits before "w
 RESUME_WAIT_SECONDS = 1200      # how long the background resume keeps polling
 STUCK_AFTER_SECONDS = 300       # a processing order with no job id this old is considered lost
 HOLD_AFTER_SECONDS = 3600        # a job still unfinished after this long is handed to staff
-LOW_POOL = 3                    # warn the owner when this few cards remain
+LOW_POOL = 5                    # warn the owner when this few cards remain
 
 PROVIDER = "woolix"
 QR_SERVICES = ("cfa", "sevenbrew")   # receipts that come with a scannable pickup QR code
@@ -186,7 +187,8 @@ class WoolixShop:
         self.shop = shop
         self._links: dict[str, dict] = {}          # Food Pickup storefront links, one per restaurant, reused
         self._checkins: dict[int, float] = {}
-        self.cards = cards or CardPool(shop.db)
+        self.cards = cards or CardPool(shop.db, os.getenv("CARD_POOL_KEY", "").strip())
+        self._pool_level = None
         self._active: set[int] = set()   # order ids being handled right now (so reconcile never doubles up)
         self.client = client or WoolixClient(WOOLIX_API_KEY, WOOLIX_API_BASE, WOOLIX_OWNER_ID)
 
@@ -199,11 +201,11 @@ class WoolixShop:
         return list(SERVICES)
 
     def service_ready(self, service_key: str) -> bool:
-        """Key set, and a payment card too (pool or fallback card) for the services that need one."""
+        """Key set, and a payment card too (single-use pool) for the services that need one."""
         spec = SERVICES.get(service_key)
         if not spec or not self.configured:
             return False
-        return not spec.get("card") or self.cards.available_count() > 0 or getattr(self.client, "has_card", False)
+        return not spec.get("card") or self.cards.available_count() > 0
 
     # ═══════════════════════════════════════════════════════════════════
     # Customer screens
@@ -286,15 +288,15 @@ class WoolixShop:
                 "We can't open the order page right now. Please try again in a few minutes." + NOT_CHARGED, None))
         from commands.nova_shop import price_text
         e = self._header(sess)
-        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, choose **Pickup**, pick your store "
+        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, choose pickup or delivery, pick your store "
                          "and items, then press **Get Cart Code** and copy it\n"
                          "**2.** Press **Enter cart code** below and paste it with the name for the order\n"
                          "**3.** Check the price and confirm. Your order number arrives in your DMs")
         if sess.can_deliver:
-            e.description += ("\n\n\U0001f697 **Want it delivered?** Still build the cart as Pickup, then press "
-                              "**Deliver it instead** on the price screen to add your address.")
+            e.description += ("\n\n\U0001f697 **Want it delivered?** Enter the address on the cart site or press "
+                              "**Deliver it instead** on a pickup quote. Confirm the address and add your phone here.")
         e.add_field(name="Price", value=price_text(svc), inline=True)
-        e.add_field(name="Limit", value=f"{fmt(FOOD_MAX_TOTAL_CENTS)} order total (incl. tax)", inline=True)
+        e.add_field(name="Limit", value=f"{fmt(self.food_cap())} subtotal before tax", inline=True)
         e.set_footer(text="The order page link works for about an hour. Nothing is charged until you confirm.")
         view = _shop_mod().ShopView()
         view.add_item(discord.ui.Button(label="Open order page", url=url, emoji="\U0001f517"))
@@ -320,10 +322,17 @@ class WoolixShop:
         if not ok:
             return await self._edit(interaction, *self._error_screen(why, None))
         svc, off = self._service(sess.service_key)
-        wants_delivery = bool(delivery.get("street"))
+        wants_delivery = bool(delivery.get("street") and delivery.get("phone"))
+        if not wants_delivery:
+            delivery = {}
         try:
             cart = await self.client.food_cart(sess.service_key, code)
             if cart.get("fulfillment") == "delivery" and not wants_delivery and sess.can_deliver:
+                address = cart.get("address") or {}
+                if all(address.get(k) for k in ("street", "city", "state", "zip")):
+                    sess.delivery = {k: str(address[k]) for k in ("street", "city", "state", "zip", "building", "instructions", "dropoff_option") if address.get(k)}
+                    return await self._edit(interaction, *self._delivery_error_screen(
+                        "We found your delivery address. Confirm it and add a driver phone number below.", sess, pending, offer_pickup=False))
                 # Built in the storefront's Delivery mode: we still need the address and phone from the customer.
                 return await self._edit(interaction, *self._delivery_error_screen(
                     "That cart was built for **delivery**. Press **Enter delivery address** to add your address "
@@ -348,7 +357,7 @@ class WoolixShop:
             return await self._edit(interaction, *self._error_screen(text + NOT_CHARGED, None))
         if quote["total_cents"] is None or quote["subtotal_cents"] is None:
             return await self._edit(interaction, *self._error_screen("Couldn't price that cart." + NOT_CHARGED, None))
-        if wants_delivery and not quote.get("delivery"):
+        if bool(quote.get("delivery")) != wants_delivery:
             return await self._edit(interaction, *self._delivery_error_screen(
                 "The store didn't accept delivery for this cart. Try another address or pick it up instead."
                 + NOT_CHARGED, sess, pending))
@@ -357,10 +366,10 @@ class WoolixShop:
                 f"This store delivers orders of **{fmt(quote['minimum_cents'])}** or more (before tax); your cart is "
                 f"{fmt(quote['subtotal_cents'])}. Add something and copy the new code, or pick it up instead."
                 + NOT_CHARGED, sess, pending))
-        if quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
-            extra = " (including the delivery fee and tip)" if wants_delivery else ""
+        if (quote.get("subtotal_cents") or 0) > self.food_cap():
+            extra = " before tax"
             return await self._edit(interaction, *self._error_screen(
-                f"That cart comes to **{fmt(quote['total_cents'])}**{extra}, over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit. "
+                f"That subtotal is **{fmt(quote['subtotal_cents'])}**{extra}, over the {fmt(self.food_cap())} limit. "
                 "Remove something and copy the new code." + NOT_CHARGED, None))
         if not quote["open"] and not slot:
             what = "delivery" if wants_delivery else "pickup"
@@ -380,7 +389,7 @@ class WoolixShop:
         sess.ready = quote["ready"]
         sess.item_name = ", ".join(f"{i['quantity']}× {i['name']}" for i in sess.items)[:300] or "Your cart"
         sess.quoted_code = code
-        self.shop.trace("food_quoted", user_id=sess.user_id, source="woolix", cart=cart, quote=quote,
+        self.shop.trace("food_quoted", user_id=sess.user_id, source="woolix", cart={k: v for k, v in cart.items() if k != "address"}, quote=quote,
                         price_cents=self.price_for(sess, off), **sess.summary())
         await self.show_confirm(interaction, sess)
 
@@ -399,9 +408,13 @@ class WoolixShop:
                     " Enter the code again to re-check, or pick it up instead."
             return ("That cart code has expired. Build the cart again and enter the new code." if exc.status == 404
                     else "Couldn't re-check that cart right now. Please try again in a minute.")
-        if quote["total_cents"] is None or quote["total_cents"] > FOOD_MAX_TOTAL_CENTS:
-            return f"That cart is now over the {fmt(FOOD_MAX_TOTAL_CENTS)} limit."
-        if sess.is_delivery and not quote.get("delivery"):
+        if quote["total_cents"] is None or (quote.get("subtotal_cents") or 0) > self.food_cap():
+            return f"That cart is now over the {fmt(self.food_cap())} limit."
+        if sess.is_delivery and (sess.delivery_fee_cents != (quote.get("delivery_fee_cents") or 0) + (quote.get("service_fee_cents") or 0)
+                                 or sess.tip_cents != (quote.get("tip_cents") or 0)):
+            sess.quoted_code = ""
+            return "Delivery charges changed. Please review the cart again."
+        if sess.is_delivery != bool(quote.get("delivery")):
             sess.quoted_code = ""
             return "The store is no longer accepting delivery for this cart. Enter the code again to re-check."
         self.shop.trace("food_requote", user_id=sess.user_id, source="woolix", cart_code=sess.cart_code, quote=quote,
@@ -426,12 +439,16 @@ class WoolixShop:
         e.set_footer(text=f"Price {price} · Wallet {fmt(bal)}")
         return e
 
+    def food_cap(self):
+        return min(20000, int(self.shop.settings().get("food_cap", FOOD_MAX_TOTAL_CENTS)))
+
     def price_for(self, sess: Session, off: dict) -> int:
         """What the customer pays: the offer's price, or for Food Pickup a share of the total (never below cost)."""
         if off.get("percent") is not None:
-            price = max(int(off.get("price_cents") or 0), math.ceil(sess.total_cents * float(off["percent"]) / 100))
-            return max(price, sess.fee_cents, 1)
-        return off["price_cents"]
+            fees = sess.delivery_fee_cents + sess.tip_cents
+            price = max(int(off.get("price_cents") or 0), math.ceil((sess.total_cents - fees) * float(off["percent"]) / 100))
+            return max(price + fees, sess.fee_cents + off.get("margin_cents", 0), 1)
+        return max(off["price_cents"], max(sess.fee_cents, off.get("cost_cents", 0)) + off.get("margin_cents", 0))
 
     def _error_screen(self, text: str, sess: Session | None, *, retry_zip: bool = False) -> tuple[discord.Embed, discord.ui.View]:
         e = discord.Embed(title="❌ Couldn't continue", description=text, color=_shop_mod().COLOR_ERR)
@@ -446,7 +463,12 @@ class WoolixShop:
         """A delivery quote failed: try another address, or fall back to pickup with the same cart."""
         e = discord.Embed(title="\U0001f697 Couldn't set up delivery", description=text, color=_shop_mod().COLOR_ERR)
         view = _shop_mod().ShopView()
-        view.add_item(DeliveryButton(sess, pending, label="Enter delivery address"))
+        saved = sess.delivery.get("street") and not sess.delivery.get("phone")
+        if saved:
+            e.title = "Confirm your delivery address"
+            e.color = _shop_mod().COLOR_INFO
+            e.add_field(name="From your cart", value=sess.delivery_address[:1024])
+        view.add_item(DeliveryButton(sess, pending, label="Confirm address and add phone" if saved else "Enter delivery address"))
         if offer_pickup:
             view.add_item(PickupInsteadButton(sess, pending))
         view.add_item(_shop_mod().NavButton("Shop", "shop", emoji="\U0001f6d2"))
@@ -484,6 +506,11 @@ class WoolixShop:
     async def after_store(self, interaction: discord.Interaction, sess: Session) -> None:
         kind = SERVICES[sess.service_key]["kind"]
         try:
+            if kind in ("habit", "cheesecake"):
+                items = await self.client.pickup_items(sess.service_key, sess.store, sess.zip)
+                if not items:
+                    return await self._edit(interaction, *self._error_screen("No eligible items here.", sess, retry_zip=True))
+                return await self._show_items(interaction, sess, items, "Choose an item for in-store pickup.")
             if kind == "taco":
                 items = [dict(i) for i in TACO_ITEMS]
                 return await self._show_items(interaction, sess, items, "Pick your free item. Not every store carries every item.")
@@ -704,6 +731,7 @@ class WoolixShop:
             view.add_item(DeliveryButton(sess, label="Change address"))
             view.add_item(PickupInsteadButton(sess))
             view.add_item(TipPicker(sess))
+            view.add_item(DropoffPicker(sess))
         elif sess.can_deliver:
             view.add_item(DeliveryButton(sess))
         view.add_item(BackToStoresButton(sess))
@@ -756,6 +784,14 @@ class WoolixShop:
         if self.shop.draining:
             return Outcome(False, "Updating", shop_mod.UPDATING_MESSAGE)
         svc, off = self._service(sess.service_key, offer)
+        if sess.service_key in ("habit", "cheesecake"):
+            try:
+                menu = await self.client.pickup_items(sess.service_key, sess.store, sess.zip)
+            except WoolixError:
+                return Outcome(False, "Menu unavailable", "Please check your item again." + NOT_CHARGED)
+            if not any(row["id"] == sess.item_id and row.get("extra_id", "") == sess.extra_id
+                       and row["cost"] == sess.fee_cents and row.get("retail", 0) == sess.total_cents for row in menu):
+                return Outcome(False, "Menu changed", "Please choose your item again." + NOT_CHARGED)
         if sess.is_food:
             problem = await self.requote_food(sess)
             if problem:
@@ -796,20 +832,22 @@ class WoolixShop:
         Outcome = WoolixOutcome
         card = None
         if SERVICES[sess.service_key].get("card"):
-            card = self.cards.reserve(order["id"])   # one single-use card per order
-            if card is None and not getattr(self.client, "has_card", False):
-                await self.shop.alert_owner("woolix-pool-empty", "\U0001f6a8 **Shop:** the card pool is empty, so "
-                                            f"{svc['name']} orders are being refunded.",
-                                            cooldown=900)
+            try:
+                card = self.cards.reserve(order["id"])
+            except OSError:
+                # No supplier call has happened. Pause instead of risking a second submission.
+                self.cards.locked = True
+                card = None
+            try:
+                await self.check_pool()
+            except Exception:
+                logger.exception("Card inventory notification failed")
+            if card is None:
                 return await self._fail_order(order, user, svc, WoolixError(403, "no payment card available"))
-            left = self.cards.available_count()
-            if card is not None and left <= LOW_POOL:
-                await self.shop.alert_owner("woolix-pool-low", f"⚠️ **Shop:** only **{left}** card(s) left in the pool. "
-                                            "Card-dependent services will be hidden when empty.", cooldown=6 * 3600)
         self.shop.trace("supplier_submit", order_id=order["id"], user_id=user.id, source="woolix",
                         service=sess.service_key, selection=sess.selection(), pickup_name=sess.pickup_name,
                         card=(f"pool card #{card['id']} ending {str(card.get('number', ''))[-4:]}" if card and card.get("id")
-                              else ("fallback card" if SERVICES[sess.service_key].get("card") else None)))
+                              else None))
         try:
             job_id = await self.client.place_order(sess.service_key, sess.selection(), submit=True,
                                                    first_name=sess.first_name, last_name=sess.last_name, card=card)
@@ -822,6 +860,10 @@ class WoolixShop:
                 self.cards.mark(card["id"], cp.BURNED)
             await self._api_problem(exc)
             return await self._fail_order(order, user, svc, exc)
+        except BaseException:
+            if card is not None:
+                self.cards.mark(card["id"], cp.BURNED)
+            raise
         finally:
             card = card and {"id": card["id"]}   # drop the card number from memory as soon as it's been sent
         if card is not None:
@@ -831,6 +873,10 @@ class WoolixShop:
         meta = {"store": sess.store_label, "item": sess.item_name + (f" ({sess.variant_label})" if sess.variant_label else ""),
                 "slot": sess.slot_label or sess.ready, "extra": sess.extra_name, "zip": sess.zip, "job_id": job_id,
                 "pickup_name": sess.pickup_name}
+        if sess.service_key in ("habit", "cheesecake"):
+            meta.update(fee_cents=sess.fee_cents)
+            if sess.service_key == "cheesecake":
+                meta["extra_cost"] = max(0, sess.fee_cents - 48)
         if sess.is_food:
             meta.update(cart_code=sess.cart_code, fee_cents=sess.fee_cents, items=sess.items)
             if sess.is_delivery:
@@ -938,7 +984,7 @@ class WoolixShop:
             item = {"receipt": snap.get("receipt") or {}, **meta}
             # The real cost: what Woolix says it billed, else the Food Pickup estimate, else the offer's cost.
             if isinstance(snap.get("credit_used"), int):
-                cost = credits_cost_cents(snap["credit_used"])
+                cost = credits_cost_cents(snap["credit_used"]) + meta.get("extra_cost", 0)
                 if meta.get("fee_cents") and cost > int(meta["fee_cents"]) + 50:
                     await self.shop.alert_owner(
                         f"woolix-overrun-{order['id']}",
@@ -1087,6 +1133,38 @@ class WoolixShop:
     # ═══════════════════════════════════════════════════════════════════
     # Recovery
     # ═══════════════════════════════════════════════════════════════════
+
+    def enable_card_services(self):
+        if not self.cards.enabled or self.shop.db.kv_get("card_services_initialized"):
+            return
+        def enable(settings):
+            for key, spec in SERVICES.items():
+                if spec.get("card"):
+                    settings["services"][key]["enabled"] = True
+        self.shop.db.update_settings(enable)
+        self.shop.db.kv_set("card_services_initialized", True)
+
+    async def check_pool(self):
+        if self.cards.locked or (not self.cards.enabled and self.cards.persisted_count()):
+            await self.shop.alert_owner("woolix-pool-locked",
+                "Saved cards could not be restored. Check CARD_POOL_KEY and the volume. Card services paused.")
+            return
+        if not self.cards.enabled:
+            return
+        left = self.cards.available_count()
+        previous = self._pool_level
+        self._pool_level = left
+        if previous == left:
+            return
+        if bool(previous) != bool(left):
+            self.shop.spawn(self.shop.refresh_dashboard_soon())
+        if not left:
+            await self.shop.alert_owner("woolix-pool-empty",
+                "No cards left. Habit Burger, Cheesecake Factory, Panda Express and Burger King are on hold. "
+                "Use /cards prepare to restock. Memory-only cards clear on worker restart.", cooldown=0)
+        elif left <= LOW_POOL and (previous is None or previous > LOW_POOL or not previous):
+            await self.shop.alert_owner("woolix-pool-low",
+                f"Only {left} single-use card(s) left. Use /cards prepare to restock.", cooldown=0)
 
     async def resume_pending(self) -> None:
         """On startup: settle card reservations left by a crash, then reconcile every open order once."""
@@ -1387,6 +1465,10 @@ class ItemPicker(discord.ui.Select):
         if item is None:
             return await interaction.response.send_message("That item is no longer listed. Please try again.", ephemeral=True)
         self.sess.item_id, self.sess.item_name = item["id"], item["name"]
+        if self.sess.service_key in ("habit", "cheesecake"):
+            self.sess.extra_id = item.get("extra_id", "")
+            self.sess.total_cents = item.get("retail", 0)
+            self.sess.fee_cents = item["cost"]
         self.sess.option_id = item.get("option_id", "")
         self.sess.tier = item.get("tier", "")
         self.sess.variant_label = ""
@@ -1551,7 +1633,7 @@ class DeliveryModal(discord.ui.Modal):
         if not phone:
             return await interaction.response.send_message("Enter a 10-digit US phone number, like `4155550123`. "
                                                            "The driver uses it if they can't find you.", ephemeral=True)
-        delivery = {"street": street, "building": _clean(self.building.value, 40), "city": city,
+        delivery = {**{k: self.sess.delivery[k] for k in ("instructions", "dropoff_option") if k in self.sess.delivery}, "street": street, "building": _clean(self.building.value, 40), "city": city,
                     "state": sz[0], "zip": sz[1], "phone": phone,
                     "tip_cents": int(self.sess.delivery.get("tip_cents") or 0)}
         await _shop_mod().defer_flow(interaction)
@@ -1583,6 +1665,20 @@ class PickupInsteadButton(discord.ui.Button):
         p = self.pending
         await _run(interaction, _flow().food_review(interaction, self.sess, code=p.get("code"), first=p.get("first", ""),
                                                     last=p.get("last", ""), slot=p.get("slot"), delivery={}))
+
+
+class DropoffPicker(discord.ui.Select):
+    def __init__(self, sess: Session):
+        self.sess = sess
+        current = sess.delivery.get("dropoff_option", "leave_at_door")
+        super().__init__(placeholder="Drop-off preference", options=[
+            discord.SelectOption(label=label, value=key, default=current == key)
+            for key, label in (("leave_at_door", "Leave at door"), ("hand_to_customer", "Hand to me"))])
+
+    async def callback(self, interaction):
+        await interaction.response.defer()
+        await _run(interaction, _flow().food_review(interaction, self.sess,
+                   delivery={**self.sess.delivery, "dropoff_option": self.values[0]}))
 
 
 class TipPicker(discord.ui.Select):

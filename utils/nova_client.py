@@ -38,15 +38,15 @@ UNCLEAR_CODES = {"placement_unknown", "placement_unconfirmed"}
 # utils.shop_db.SWITCHABLE) can be moved between the two suppliers in /shopadmin -> Services -> Suppliers.
 SERVICES: dict[str, dict] = {
     "fiveguys": {"prefix": "/fg", "name": "Five Guys", "emoji": "\U0001f354", "kind": "pickup",
-                 "description": "Burgers, fries and shakes for pickup."},
+                 "description": "Burgers, fries and shakes for pickup or delivery."},
     "carlsjr": {"prefix": "/cj", "name": "Carl's Jr.", "emoji": "\u2b50", "kind": "pickup",
-                "description": "Burgers, combos and sides for pickup."},
+                "description": "Burgers, combos and sides for pickup or delivery."},
     "hardees": {"prefix": "/hd", "name": "Hardee's", "emoji": "\U0001f953", "kind": "pickup",
-                "description": "Burgers, chicken and breakfast for pickup."},
+                "description": "Burgers, chicken and breakfast for pickup or delivery."},
     "smoothieking": {"prefix": "/sk", "name": "Smoothie King", "emoji": "\U0001f964", "kind": "pickup",
-                     "description": "Smoothies and bowls for pickup."},
+                     "description": "Smoothies and bowls for pickup or delivery."},
     "redrobin": {"prefix": "/rr", "name": "Red Robin", "emoji": "\U0001f35f", "kind": "pickup",
-                 "description": "Burgers and sides for pickup."},
+                 "description": "Burgers and sides for pickup or delivery."},
     "coldstone": {"prefix": "/cs", "name": "Cold Stone", "emoji": "\U0001f366", "kind": "pickup",
                   "description": "Ice cream creations, shakes and cakes for pickup."},
     "wingstop": {"prefix": "/ws", "name": "Wingstop", "emoji": "\U0001f357", "kind": "pickup",
@@ -140,14 +140,23 @@ def _loggable(payload):
 def sanitize_order(o: dict) -> dict:
     """Only the fields the bot uses, scrubbed. Customer email, cards and accounts never come through."""
     if not isinstance(o, dict):
-        return {"status": "failed", "error": {"code": "bad_response", "message": "Unexpected response from Nova Labs."}}
-    status = o.get("status") if o.get("status") in STATUSES else "failed"
+        return {"status": "unknown", "error": {"code": "bad_response", "message": "Unexpected response from Nova Labs."}}
+    status = o.get("status") if o.get("status") in STATUSES else "unknown"
     clean: dict = {"id": scrub(o.get("id", ""), 80), "status": status, "step": scrub(o.get("step") or "", 40)}
     rv = o.get("review")
     if isinstance(rv, dict):
         cust = rv.get("customer") if isinstance(rv.get("customer"), dict) else {}
         store = rv.get("store")
+        addr = rv.get("delivery_address") or {}
+        if isinstance(addr, dict):
+            addr = ", ".join(str(addr[k]) for k in ("street", "unit", "city", "state", "zip", "postal_code") if addr.get(k))
         clean["review"] = {
+            "delivery": str(rv.get("fulfillment", "")).lower() == "delivery" or bool(addr),
+            "address": scrub(str(addr), 300),
+            "delivery_fee": to_cents(rv.get("delivery_fee", 0)),
+            "tip": to_cents(rv.get("tip", 0)),
+            "subtotal": to_cents(rv.get("subtotal")),
+            "expires_at": o.get("expires_at"),
             "store": scrub(store.get("name") if isinstance(store, dict) else store or "", 120),
             "items": _items(rv.get("items")),
             "total_cents": to_cents(rv.get("total")),
@@ -157,6 +166,7 @@ def sanitize_order(o: dict) -> dict:
     od = o.get("order")
     if isinstance(od, dict):
         clean["order"] = {
+            "delivery": str(od.get("fulfillment", "")).lower() == "delivery",
             "store": scrub(od.get("store") or "", 120),
             "items": _items(od.get("items")),
             "reference": scrub(od.get("reference") or "", 60),
@@ -170,7 +180,7 @@ def sanitize_order(o: dict) -> dict:
     err = o.get("error")
     if isinstance(err, dict):
         clean["error"] = {"code": scrub(err.get("code") or "error", 60), "message": scrub(err.get("message") or "", 300)}
-    elif status == "failed":
+    elif status in ("failed", "unknown"):
         clean["error"] = {"code": "failed", "message": "Nova Labs couldn't place this order."}
     return clean
 
@@ -245,9 +255,9 @@ class NovaClient:
 
     # ── orders (start and confirm are idempotent, so they're retried on network errors) ──
 
-    async def start_order(self, service: str, cart_code: str, idempotency_key: str, wait: int = 60) -> dict:
+    async def start_order(self, service: str, cart_code: str, idempotency_key: str, wait: int = 60, tip: int = 0) -> dict:
         spec = service_spec(service)
-        data = await self._request("POST", f"{spec['prefix']}/orders", body={"cart_code": cart_code},
+        data = await self._request("POST", f"{spec['prefix']}/orders", body={"cart_code": cart_code, **({"tip": tip / 100} if tip else {})},
                                    idempotency_key=idempotency_key, retries=2, wait=wait)
         return sanitize_order(data)
 
@@ -282,6 +292,7 @@ class NovaClient:
 
     async def balance_cents(self) -> int:
         data = await self._request("GET", "/balance", params={"limit": "0"}, retries=1)
+        self.max_subtotal = to_cents((data.get("food") or {}).get("max_subtotal"))
         cents = to_cents(data.get("available", data.get("balance")))
         if cents is None:
             raise NovaError(0, "bad_response", "unexpected /balance response")

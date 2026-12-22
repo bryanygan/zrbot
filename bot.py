@@ -35,6 +35,11 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
+    if message.content.startswith("!"):
+        import time
+        if guard.paused():
+            return
+        guard.last = time.monotonic()
     await bot.process_commands(message)
 
 
@@ -102,11 +107,15 @@ async def on_interaction(interaction: discord.Interaction):
 # Register command modules
 # ---------------------------------------------------------------------------
 
+from utils.deploy_guard import Guard
 from commands import address as address_commands
 from commands import yupoo as yupoo_commands
 from commands import shop as shop_commands
 from commands import prinpayments as prinpayments_commands
 
+guard = Guard(bot)
+if os.getenv("RAILWAY_DEPLOYMENT_ID") and os.name == "posix":
+    guard.install()
 address_commands.setup(bot)
 yupoo_commands.setup(bot)
 prinpayments_commands.setup(bot)

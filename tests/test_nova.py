@@ -70,7 +70,7 @@ class TestClientHelpers(unittest.TestCase):
         self.assertEqual(o["order"]["fee_cents"], 369)
         self.assertTrue(o["order"]["track_url"].startswith("https://"))
         bad = sanitize_order({"id": "x", "status": "weird"})
-        self.assertEqual(bad["status"], "failed")
+        self.assertEqual(bad["status"], "unknown")
         self.assertIn("error", bad)
         self.assertEqual(sanitize_order({**placed_json(), "order": {**placed_json()["order"],
                                                                      "track_url": "javascript:alert(1)"}})
@@ -345,6 +345,30 @@ class TestCustomerFlow(NovaCase):
         self.assertIn("$7.39", str(last["embed"].to_dict()))
         labels = [getattr(getattr(c, "item", c), "label", "") for c in last["view"].children]
         self.assertTrue(any("Confirm" in (lbl or "") for lbl in labels))
+
+    async def test_delivery_review_and_fee_passthrough(self):
+        self.fund()
+        self.db.update_settings(lambda st: st["services"]["fiveguys_2"].update(enabled=True))
+        raw = review_json(total=23.47, fee=5.29)
+        raw["review"].update(fulfillment="delivery", delivery_address={"street":"12 Test Way", "unit":"B"},
+                             delivery_fee=5, tip=3)
+        self.client.start_order = AsyncMock(return_value=sanitize_order(raw))
+        it = FakeInteraction()
+        await self.shop.nova.begin(it, "fiveguys_2", "tg443e", 300)
+        text = str(it.edits[-1]["embed"].to_dict())
+        self.assertIn("12 Test Way", text)
+        self.assertIn("$15.39", text)
+        self.assertNotIn("Name for pickup", text)
+
+    async def test_route_recovery_and_manual_override(self):
+        self.shop.woolix.client = MagicMock(configured=True)
+        self.shop.woolix.client.close = AsyncMock()
+        self.shop.balances.readings["nova"] = {"failures": 2}
+        self.assertEqual(self.shop.settings()["services"]["wingstop"]["provider"], "woolix")
+        self.db.update_settings(lambda st: st["services"]["wingstop"].update(provider_choice="nova"))
+        self.assertFalse(self.shop.settings()["services"]["wingstop"]["enabled"])
+        self.shop.balances.readings.clear()
+        self.assertTrue(self.shop.settings()["services"]["wingstop"]["enabled"])
 
     async def test_begin_bad_code_and_errors(self):
         it = FakeInteraction()

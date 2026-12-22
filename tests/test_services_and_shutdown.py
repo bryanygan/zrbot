@@ -233,7 +233,7 @@ class TestKfcShop(WoolixCase):
         self.assertFalse(svc["enabled"])
         self.assertEqual(svc["name"], "KFC")
         self.assertEqual(svc["provider"], "woolix")
-        self.assertEqual({k: o["cost_cents"] for k, o in svc["offers"].items()}, {"2": 46, "4": 93, "8": 185, "12": 278})
+        self.assertEqual({k: o["cost_cents"] for k, o in svc["offers"].items()}, {"2": 48, "4": 95, "8": 190, "12": 285})
 
     async def test_order_charges_the_items_tier(self):
         self.enable("kfc")
@@ -367,6 +367,7 @@ class FakeBot:
         self.closed = True
 
 
+@unittest.skipUnless(hasattr(signal, "SIGUSR1"), "requires POSIX signals")
 class TestServe(unittest.IsolatedAsyncioTestCase):
     async def test_sigterm_drains_then_closes(self):
         from utils.lifecycle import serve

@@ -1,0 +1,65 @@
+﻿<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prepare cards · ZR</title>
+<style>
+body{margin:8vh auto;padding:0 24px;max-width:600px;background:#121820;color:#f5f7fb;font:16px/1.6 system-ui}
+code,small{color:#9fe5cc}textarea,input{display:block;margin:12px 0;width:100%;box-sizing:border-box}
+textarea{background:#202b39;color:white;border:1px solid #576578;border-radius:8px;padding:12px}
+button{background:#9fe5cc;color:#11251f;font:inherit;font-weight:600;padding:10px 16px;border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.5}p{color:#ccd4df}h1{margin:4px 0}
+</style>
+<small>ZR SHOP / OWNER ONLY</small>
+<h1>Prepare single-use cards</h1>
+<p>This page works offline. Choose a text file or paste one card per line in the format <code>number,MM/YY,CVV,ZIP</code>. Up to 500 lines.</p>
+<input type="file" id="file" accept=".txt" aria-label="Text file">
+<textarea id="raw" autocomplete="off" spellcheck="false" rows="7" placeholder="Paste here or choose a file above" aria-label="Cards"></textarea>
+<button id="seal">Encrypt batch</button>
+<p id="notice" role="status"></p>
+<section id="result" hidden>
+<p>Attach the downloaded file to <code>/cards add</code>. For small batches you can also run the command without a file and paste the encrypted text below.</p>
+<button id="download">Download .zr1 file</button>
+<textarea id="packet" readonly rows="4" aria-label="Encrypted batch"></textarea>
+<p>Close this page after importing. Remove the original text file and clear any clipboard history containing card details.</p>
+</section>
+<script>
+const get = id => document.getElementById(id);
+const publicKey = "PUBLIC_KEY_HERE";
+async function encryptBatch(text) {
+  const key = await crypto.subtle.importKey("spki",Uint8Array.from(atob(publicKey), c => c.charCodeAt(0)),
+      {name:"RSA-OAEP",hash:"SHA-256"},false,["wrapKey"]);
+  const session = await crypto.subtle.generateKey({name:"AES-GCM",length:256},true,["encrypt"]);
+  const wrapped = await crypto.subtle.wrapKey("raw",session,key,"RSA-OAEP");
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({name:"AES-GCM",iv},session,new TextEncoder().encode(text));
+  const bytes = new Uint8Array(268+data.byteLength);
+  bytes.set(new Uint8Array(wrapped)); bytes.set(iv,256); bytes.set(new Uint8Array(data),268);
+  return "ZR1."+btoa(Array.from(bytes, n => String.fromCharCode(n)).join(""));
+}
+get("file").onchange = async () => {
+  const file = get("file").files[0];
+  if (!file) return;
+  if (file.size>100000) {get("notice").textContent="Choose a file under 100 KB."; return;}
+  get("raw").value = await file.text();
+};
+get("seal").onclick = async () => {
+  get("result").hidden=true;
+  const text = get("raw").value.trim();
+  if(!text || new TextEncoder().encode(text).length>100000 || text.split("\n").length>500){
+    get("notice").textContent="Enter 1–500 lines, up to 100 KB."; return;
+  }
+  try{
+    const packet = await encryptBatch(text);
+    get("raw").value=""; get("file").value="";
+    get("packet").value=packet; get("packet").hidden=packet.length>4000;
+    get("result").hidden=false; get("notice").textContent="Encrypted. Only send the .zr1 file or ZR1 text to Discord.";
+    get("download").onclick=()=>{
+      const a=document.createElement("a");
+      a.href="data:application/octet-stream;base64,"+btoa(packet);
+      a.download="cards.zr1"; a.click();
+    };
+    get("download").click();
+  }catch{get("notice").textContent="Encryption failed. Open the saved file in a current browser on your computer."}
+};
+</script>

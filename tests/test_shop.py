@@ -162,6 +162,11 @@ class TestCvsDenominations(unittest.TestCase):
             self.assertGreater(off["price_cents"], off["cost_cents"], key)
         self.assertEqual((offers["11"]["cost_cents"], offers["12"]["cost_cents"]), (75, 85))
 
+    def test_dated_stock(self):
+        from utils.otp_client import parse_stock
+        dates = {"2026-12-24": 5, "2026-12-28": 9}
+        self.assertEqual(parse_stock({"stock": {"chevron": dates}}, "chevron"), dates)
+
     def test_amount_missing_from_stock_is_treated_as_sold_out(self):
         from commands.shop import Shop
         from unittest.mock import MagicMock
@@ -178,6 +183,7 @@ class TestShopDB(unittest.TestCase):
         self.db = ShopDB(os.path.join(self.tmp.name, "shop.db"))
 
     def tearDown(self):
+        self.db._conn.close()
         self.tmp.cleanup()
 
     def test_settings_defaults_and_update(self):
@@ -455,6 +461,7 @@ class TestShopFlows(unittest.IsolatedAsyncioTestCase):
         self.user = FakeUser(42)
 
     async def asyncTearDown(self):
+        self.db._conn.close()
         self.tmp.cleanup()
 
     async def test_purchase_success_charges_and_delivers(self):
@@ -961,6 +968,7 @@ class TestMigration(unittest.TestCase):
             db = ShopDB(path)
             self.assertEqual(db.get_payment_by_code("ZR-AAAAAA")["kind"], sdb.KIND_WALLET)
             self.assertIsNotNone(db.active_payment_for_user(1))
+            db._conn.close()
 
 
 class TestCapitalOneZelle(TestPrinPaymentRequests):

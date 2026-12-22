@@ -364,7 +364,7 @@ class PriceModal(discord.ui.Modal):
                 percent = float(self.percent.value.strip().rstrip("%"))
             except ValueError:
                 percent = -1
-            # The supplier takes about 20% of the total (Nova 20% incl. tax, Woolix ~18.5% of the subtotal); the bot
+            # The supplier takes about 20% of the total (Nova 20% incl. tax, Woolix 19% of the subtotal); the bot
             # never charges below the real fee of an order anyway.
             if price is None or price <= 0 or not 20 <= percent <= 100:
                 return await interaction.response.send_message(
@@ -513,7 +513,7 @@ async def suppliers_screen(shop: "Shop", interaction: discord.Interaction, note:
     add_chunked_field(embed, "Now", "\n".join(lines) or "None")
     if note:
         embed.add_field(name="\u200b", value=note[:1024], inline=False)
-    embed.set_footer(text="Woolix: $60 limit, delivery on most chains. Nova: $40 limit, pickup only.")
+    embed.set_footer(text="Use /providers for limits, margins and automatic routing. Wingstop delivery requires Woolix.")
     view = AdminView(shop)
     view.add_item(SupplierSwitchSelect(shop, s))
     view.add_item(ServicesBackButton(shop))
@@ -548,6 +548,7 @@ class SupplierSwitchSelect(discord.ui.Select):
 
         def mutate(st):
             st["services"][key]["provider_choice"] = new
+            st["services"][key]["auto_route"] = False
         self.shop.db.update_settings(mutate)
         logger.info("Supplier for %s: %s -> %s (by %s)", key, old, new, interaction.user.id)
         await suppliers_screen(self.shop, interaction,
@@ -862,6 +863,49 @@ def setup(bot: commands.Bot, shop: "Shop") -> None:
             func = app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)(func)
             return bot.tree.command(name=name, description=description)(func)
         return wrap
+
+    @admin_command("providers", "Check balances and routing or set subtotal cap and minimum profit")
+    async def providers_cmd(interaction: discord.Interaction, subtotal_dollars: app_commands.Range[int, 1, 200] = None,
+                            service: str = None, margin_cents: app_commands.Range[int, 0, 10000] = None,
+                            automatic: bool = None):
+        if await _deny(interaction):
+            return
+        services = shop.settings()["services"]
+        if (service and service not in services) or (margin_cents is not None and not service) or (
+                automatic is not None and service not in sdb.SWITCHABLE):
+            return await interaction.response.send_message("Use a service key for a margin or a primary restaurant key for routing.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        def change(st):
+            if subtotal_dollars is not None:
+                st["food_cap"] = subtotal_dollars * 100
+            if margin_cents is not None:
+                for offer in st["services"][service]["offers"].values():
+                    offer["margin_cents"] = margin_cents
+            if automatic is not None:
+                st["services"][service]["auto_route"] = automatic
+        if any(v is not None for v in (subtotal_dollars, margin_cents, automatic)):
+            shop.db.update_settings(change)
+        await shop.balances.read_all()
+        settings = shop.settings()
+        e = shop.balances.embed()
+        e.title = "Provider dashboard"
+        e.add_field(name="Food subtotal cap", value=fmt(settings.get("food_cap", 10000)))
+        e.add_field(name="Woolix credit", value="$0.2375")
+        if shop.nova.configured:
+            e.add_field(name="Nova slots in use (local)", value=f"{shop.nova.open_count()}/3")
+            if getattr(shop.nova.client, "max_subtotal", None):
+                e.add_field(name="Nova account cap", value=fmt(shop.nova.provider_limit()))
+        for provider in ("nova", "woolix", "otp"):
+            rows = []
+            for key, svc in settings["services"].items():
+                if (svc.get("provider") or "otp") != provider or (service and key != service):
+                    continue
+                routing = "auto" if key in sdb.SWITCHABLE and svc.get("auto_route", not svc.get("provider_choice")) else "fixed"
+                margin = max((o.get("margin_cents", 0) for o in svc["offers"].values()), default=0)
+                rows.append(f"{key} / {routing} / {fmt(margin)}" + ("" if svc["enabled"] else " / off"))
+            if rows:
+                e.add_field(name=f"{provider} / routing / minimum profit", value="\n".join(rows)[:1024], inline=False)
+        await interaction.followup.send(embed=e, ephemeral=True)
 
     @admin_command("shopadmin", "Shop admin dashboard: pricing, services, payment methods, pending payments, stats")
     async def shopadmin_cmd(interaction: discord.Interaction):

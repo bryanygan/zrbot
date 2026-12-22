@@ -19,8 +19,10 @@ from __future__ import annotations
 import logging
 import math
 import secrets
+import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import discord
@@ -89,6 +91,11 @@ class Review:
     fee_cents: int
     pickup_name: str
     price_cents: int
+    address: str = ""
+    delivery_fee: int = 0
+    tip: int = 0
+    expires: float = 0
+    subtotal: int = 0
     created: float = field(default_factory=time.time)
     done: bool = False          # confirmed or cancelled: the timeout must not cancel it at Nova
 
@@ -108,6 +115,12 @@ class NovaShop:
         self.shop = shop
         self.client = client or NovaClient(NOVA_API_KEY, NOVA_API_BASE)
         self._active: set[int] = set()
+        self._reviews: dict[str, float] = {}
+        self._starting = 0
+
+    def open_count(self):
+        self._reviews = {key: expiry for key, expiry in self._reviews.items() if expiry > time.time()}
+        return self._starting + len(self._reviews) + len(self._active)
 
     @property
     def configured(self) -> bool:
@@ -123,6 +136,10 @@ class NovaShop:
     def _service(self, key: str) -> tuple[dict | None, dict | None]:
         svc = self.shop.settings()["services"].get(key)
         return svc, (svc or {}).get("offers", {}).get(OFFER_KEY)
+
+    def provider_limit(self):
+        value = getattr(self.client, "max_subtotal", None)
+        return value if isinstance(value, int) and value > 0 else 20000
 
     def _available(self, key: str) -> str | None:
         s = self.shop.settings()
@@ -154,11 +171,13 @@ class NovaShop:
     def how_to_text(self, key: str) -> str:
         spec = SERVICES[key]
         what = "your drink (one drink per order)" if spec["kind"] == "drink" else "your order"
+        if sdb.ALT_OF.get(key, key) in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+            what = "your pickup or delivery cart (include the delivery address on the site)"
         return (f"**1.** Build {what} at **{spec['name']}** on the [cart site]({NOVA_CART_SITE}) and copy the cart code\n"
                 "**2.** Press **Order** here and paste the code\n"
                 "**3.** Check the price and press **Confirm**. Your order number arrives in your DMs")
 
-    async def begin(self, interaction: discord.Interaction, key: str, raw_code: str) -> None:
+    async def begin(self, interaction: discord.Interaction, key: str, raw_code: str, tip: int = 0) -> None:
         shop_mod = _shop_mod()
         code = normalize_cart_code(raw_code)
         if not code:
@@ -175,16 +194,21 @@ class NovaShop:
         idem = f"zr-{self.shop.install_id}-{interaction.user.id}-{secrets.token_hex(6)}"
         self.shop.trace("cart_submitted", user_id=interaction.user.id, source="nova", service=key, cart_code=code,
                         idempotency_key=idem)
+        if self.open_count() >= 3:
+            return await self._edit(interaction, self._error("All three Nova slots are busy. Try again shortly." + NOT_CHARGED))
+        self._starting += 1
         try:
-            o = await self.client.start_order(key, code, idem, wait=60)
+            o = await self.client.start_order(key, code, idem, wait=60, **({"tip": tip} if tip else {}))
             o = await self.client.settle(key, o, START_WAIT_SECONDS - 60)
             self.shop.trace("cart_result", user_id=interaction.user.id, source="nova", service=key, cart_code=code,
-                            nova_order=o)
+                            nova_status=o.get("status"))
         except NovaError as exc:
             self.shop.trace("cart_failed", user_id=interaction.user.id, source="nova", level=logging.WARNING,
                             service=key, cart_code=code, status=exc.status, code=exc.code, message=exc.message)
             await self._api_problem(exc)
             return await self._edit(interaction, self._error(self._customer_message(exc.code, exc.message)))
+        finally:
+            self._starting -= 1
         if o["status"] != "review" or not o.get("review"):
             if o["status"] in WORKING:      # still preparing: let it go rather than hold a review nobody sees
                 self.shop.spawn(self._cancel_quietly(key, o["id"]))
@@ -193,11 +217,27 @@ class NovaShop:
             return await self._edit(interaction, self._error(self._customer_message(err.get("code"), err.get("message"))))
         rv = o["review"]
         total, fee = rv.get("total_cents"), rv.get("fee_cents")
-        if total is None or fee is None:
-            self.shop.spawn(self._cancel_quietly(key, o["id"]))
+        if total is None or fee is None or total < 0 or fee < 0 or not o.get("id"):
+            if o.get("id"):
+                self.shop.spawn(self._cancel_quietly(key, o["id"]))
             return await self._edit(interaction, self._error("Couldn't price that cart. Please try again." + NOT_CHARGED))
+        delivery_fee, tip = rv.get("delivery_fee", 0), rv.get("tip", 0)
+        subtotal = rv.get("subtotal") or total
+        cap = min(self.shop.settings().get("food_cap", 10000), self.provider_limit())
+        if (subtotal > cap or delivery_fee is None or tip is None or not 0 <= delivery_fee <= total or tip < 0
+                or ((tip or delivery_fee) and not rv.get("delivery"))
+                or (rv.get("delivery") and (not rv.get("address") or sdb.ALT_OF.get(key, key) not in
+                    ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin")))):
+            self.shop.spawn(self._cancel_quietly(key, o["id"]))
+            return await self._edit(interaction, self._error(f"Check your delivery details and the {fmt(cap)} subtotal limit." + NOT_CHARGED))
+        try:
+            expires = datetime.fromisoformat(rv["expires_at"]).timestamp()
+        except (ValueError, KeyError, TypeError):
+            expires = time.time() + REVIEW_SECONDS
         review = Review(key, interaction.user.id, code, o["id"], rv["store"], rv["items"], total, fee,
-                        rv["pickup_name"], price_for(off, total, fee))
+                        rv["pickup_name"], max(price_for(off, total - delivery_fee, 0) + delivery_fee + tip,
+                        fee + off.get("margin_cents", 0)), rv.get("address", ""), delivery_fee, tip, expires, subtotal)
+        self._reviews[review.nova_id] = expires
         await self._show_review(interaction, review)
 
     def review_screen(self, review: Review, note: str | None = None) -> tuple[discord.Embed, discord.ui.View]:
@@ -208,7 +248,11 @@ class NovaShop:
         e.description = note or ""
         e.add_field(name="Store", value=review.store or "—", inline=False)
         e.add_field(name="Items", value=items_text(review.items)[:1024] or "—", inline=False)
-        e.add_field(name="Name for pickup", value=review.pickup_name or "—", inline=True)
+        if review.address:
+            e.add_field(name="Deliver to", value=review.address, inline=False)
+            e.add_field(name="Delivery fee", value=fmt(review.delivery_fee))
+            e.add_field(name="Tip", value=fmt(review.tip))
+        e.add_field(name="Recipient" if review.address else "Name for pickup", value=review.pickup_name or "—", inline=True)
         if svc.get("offers", {}).get(OFFER_KEY, {}).get("percent") is not None:
             e.add_field(name="Menu price", value=f"~~{fmt(review.total_cents)}~~", inline=True)
         e.add_field(name="You pay", value=f"**{fmt(review.price_cents)}**", inline=True)
@@ -222,9 +266,11 @@ class NovaShop:
             e.add_field(name="You need", value=f"**{fmt(review.price_cents - balance)}** more", inline=True)
             view.add_item(shop_mod.NavButton("Top up", "topup", emoji="➕", style=discord.ButtonStyle.primary))
             e.set_footer(text="After topping up, paste the same cart code again.")
+        if review.expires:
+            e.add_field(name="Review expires", value=f"<t:{int(review.expires)}:R>")
         view.add_item(CancelButton(review))
         if not e.footer.text:
-            e.set_footer(text="Nothing is charged until you press Confirm. This review expires in about 4 minutes.")
+            e.set_footer(text="Nothing is charged until you press Confirm. Confirm before the review expires.")
         return e, view
 
     async def _show_review(self, interaction: discord.Interaction, review: Review, note: str | None = None) -> None:
@@ -258,6 +304,7 @@ class NovaShop:
     async def _cancel_quietly(self, key: str, nova_id: str) -> None:
         try:
             await self.client.cancel(key, nova_id)
+            self._reviews.pop(nova_id, None)
         except NovaError as exc:
             logger.info("Nova cancel %s failed: %s", nova_id, exc)
 
@@ -304,10 +351,11 @@ class NovaShop:
         why = self._available(review.service_key)
         if why:
             return NovaOutcome(False, "Unavailable", why if "charged" in why else why + NOT_CHARGED)
-        if time.time() - review.created > REVIEW_SECONDS + 20:
+        if (review.expires and time.time() >= review.expires) or time.time() - review.created > REVIEW_SECONDS + 20:
             return NovaOutcome(False, "Review expired", "This review expired. Paste the cart code again." + NOT_CHARGED)
         svc, off = self._service(review.service_key)
-        price = price_for(off, review.total_cents, review.fee_cents)
+        price = max(price_for(off, review.total_cents - review.delivery_fee, 0) + review.delivery_fee + review.tip,
+                    review.fee_cents + off.get("margin_cents", 0))
         if price != review.price_cents:
             review.price_cents = price
             return NovaOutcome(False, "Price changed", f"The price just changed to **{fmt(price)}**. Please check it again.",
@@ -326,6 +374,8 @@ class NovaShop:
                 return NovaOutcome(False, "Temporarily unavailable", "Please try again in a minute." + NOT_CHARGED)
             self.shop.trace("nova_balance", user_id=user.id, source="nova", balance_cents=nova_balance,
                             needed_cents=review.fee_cents)
+            if review.subtotal > min(self.shop.settings().get("food_cap", 10000), self.provider_limit()):
+                return NovaOutcome(False, "Over subtotal limit", "Please reduce the cart." + NOT_CHARGED)
             if nova_balance < review.fee_cents:
                 await self.shop.alert_owner("nova-low-blocked", f"\U0001f6a8 **Shop:** Nova Labs balance is "
                                             f"**{fmt(nova_balance)}** but an order needs **{fmt(review.fee_cents)}** "
@@ -343,8 +393,9 @@ class NovaShop:
                 self.shop.db.set_order_tracking(order["id"], [review.nova_id])
                 self._remember_meta(order["id"], {"cart_code": review.cart_code, "nova_id": review.nova_id,
                                                   "store": review.store, "items": review.items,
-                                                  "pickup_name": review.pickup_name, "fee_cents": review.fee_cents})
+                                                  "delivery": bool(review.address), "pickup_name": review.pickup_name, "fee_cents": review.fee_cents})
                 review.done = True
+                self._reviews.pop(review.nova_id, None)
                 self._active.add(order["id"])
                 try:
                     self.shop.trace("supplier_submit", order_id=order["id"], user_id=user.id, source="nova",
@@ -406,6 +457,8 @@ class NovaShop:
         self.shop.trace("settling", order_id=order_id, user_id=uid, source="nova", nova_order=o, meta=meta)
         if o["status"] == "placed":
             placed = dict(o.get("order") or {})
+            if meta.get("delivery"):
+                placed["delivery"] = True
             if not placed.get("pickup_name"):      # restaurant orders don't echo it back; it came with the review
                 placed["pickup_name"] = meta.get("pickup_name", "")
             if not placed.get("store"):
@@ -542,7 +595,7 @@ class NovaShop:
         for item in order["items"]:
             r = item.get("receipt") or {}
             e = discord.Embed(title=f"{(svc or {}).get('emoji', '')} {name} receipt".strip(), color=_shop_mod().COLOR_OK)
-            for label, value, inline in (("Store", r.get("store"), False), ("Name for pickup", r.get("pickup_name"), True),
+            for label, value, inline in (("Store", r.get("store"), False), ("Recipient" if r.get("delivery") else "Name for pickup", r.get("pickup_name"), True),
                                          ("Ready", r.get("ready"), True), ("Order number", r.get("reference"), True),
                                          ("Items", items_text(r.get("items") or []), False)):
                 if value:
@@ -572,14 +625,21 @@ class CartCodeModal(discord.ui.Modal):
         self.key = key
         self.code = discord.ui.TextInput(label="Cart code", placeholder="e.g. TG443E", min_length=4, max_length=80)
         self.add_item(self.code)
+        self.tip = None
+        if sdb.ALT_OF.get(key, key) in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+            self.tip = discord.ui.TextInput(label="Delivery tip in dollars (0-5, pickup blank)", required=False, max_length=4)
+            self.add_item(self.tip)
 
     async def on_submit(self, interaction: discord.Interaction):
-        await _shop_mod().run_safely(interaction, _flow().begin(interaction, self.key, self.code.value))
+        raw = self.tip.value.strip() if self.tip else ""
+        if raw and not re.fullmatch(r"(?:[0-4](?:[.][0-9]{1,2})?|5(?:[.]00?)?)", raw):
+            return await interaction.response.send_message("Enter a tip between $0 and $5.", ephemeral=True)
+        await _shop_mod().run_safely(interaction, _flow().begin(interaction, self.key, self.code.value, round(float(raw or 0)*100)))
 
 
 class NovaReviewView(discord.ui.View):
     def __init__(self, review: Review):
-        super().__init__(timeout=REVIEW_SECONDS)
+        super().__init__(timeout=max(1, min(REVIEW_SECONDS, review.expires - time.time())) if review.expires else REVIEW_SECONDS)
         self.review = review
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
