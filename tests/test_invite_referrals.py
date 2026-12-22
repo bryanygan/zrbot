@@ -137,6 +137,17 @@ class TestInviteReferrals(unittest.IsolatedAsyncioTestCase):
         bot_src = Path("bot.py").read_text(encoding="utf-8")
         self.assertIn("intents.members = True", bot_src)
 
+    def test_target_guild_resolves_via_landing_channel(self):
+        munchies = SimpleNamespace(id=1350935336435449967)
+        other = SimpleNamespace(id=376095652020617226)
+        self.shop.bot = SimpleNamespace(
+            guilds=[other, munchies],
+            get_guild=lambda gid: None,
+            get_channel=lambda cid: SimpleNamespace(id=cid, guild=munchies) if cid == 1583711023334952961 else None,
+        )
+        tracker = referrals.InviteReferralTracker(self.shop)
+        self.assertIs(tracker._target_guild(), munchies)
+
 
 if __name__ == "__main__":
     unittest.main()

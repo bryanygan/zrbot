@@ -36,7 +36,15 @@ class InviteReferralTracker:
         if guild is not None:
             return guild
         if GUILD_ID:
-            return self.shop.bot.get_guild(int(GUILD_ID))
+            g = self.shop.bot.get_guild(int(GUILD_ID))
+            if g is not None:
+                return g
+        cid = str(REFERRAL_INVITE_CHANNEL_ID or "").strip()
+        if cid.isdigit():
+            ch = self.shop.bot.get_channel(int(cid))
+            ch_guild = getattr(ch, "guild", None)
+            if ch_guild is not None:
+                return ch_guild
         guilds = getattr(self.shop.bot, "guilds", None) or []
         return guilds[0] if guilds else None
 
