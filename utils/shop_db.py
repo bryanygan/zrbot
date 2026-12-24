@@ -86,7 +86,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "18": {"label": "$18 off", "price_cents": 320, "cost_cents": 160, "enabled": True},
                 "19": {"label": "$19 off", "price_cents": 340, "cost_cents": 170, "enabled": True},
                 "20": {"label": "$20 off", "price_cents": 360, "cost_cents": 180, "enabled": True},
-                "50%": {"label": "50% off", "price_cents": 10, "cost_cents": 1, "enabled": True},
+                "50%": {"label": "50% off 1 full-price item", "price_cents": 10, "cost_cents": 1, "enabled": True},
             },
         },
         # oh-my-otp sells Chevron as one product (offer "1"). Starts disabled: check the price, then turn it on.
@@ -632,6 +632,9 @@ class ShopDB:
                 updated = {46: 48, 93: 95, 139: 143, 185: 190, 278: 285}.get(old)
                 if updated and _default_offers(key, "woolix").get(tier, {}).get("cost_cents") == updated:
                     offer["cost_cents"] = updated
+        cvs_50 = services.get("cvs", {}).get("offers", {}).get("50%")
+        if cvs_50 and cvs_50.get("label") == "50% off":
+            cvs_50["label"] = "50% off 1 full-price item"
         for key in ("coldstone", *[k for k, base in ALT_OF.items() if base == "coldstone"]):
             if key in services:
                 services[key]["enabled"] = False
