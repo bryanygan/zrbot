@@ -157,10 +157,11 @@ class TestCvsDenominations(unittest.TestCase):
     def test_every_oh_my_otp_denomination_is_listed_and_priced_above_cost(self):
         from utils.shop_db import DEFAULT_SETTINGS
         offers = DEFAULT_SETTINGS["services"]["cvs"]["offers"]
-        self.assertEqual(sorted(offers, key=int), [str(d) for d in range(1, 21)])
+        self.assertEqual(sorted((k for k in offers if k != "50%"), key=int), [str(d) for d in range(1, 21)])
+        self.assertIn("50%", offers)
         for key, off in offers.items():
             self.assertGreater(off["price_cents"], off["cost_cents"], key)
-        self.assertEqual((offers["11"]["cost_cents"], offers["12"]["cost_cents"]), (75, 85))
+        self.assertEqual((offers["11"]["cost_cents"], offers["12"]["cost_cents"], offers["50%"]["cost_cents"]), (75, 85, 1))
 
     def test_dated_stock(self):
         from utils.otp_client import parse_stock

@@ -55,6 +55,14 @@ SERVICES: dict[str, dict] = {
               "description": "Chicken fingers, Box Combos and sides for pickup."},
     "blackrock": {"prefix": "/br", "name": "Black Rock Coffee", "emoji": "\u2615", "kind": "drink",
                   "description": "One Black Rock Coffee Bar drink, any size and options, for pickup."},
+    "tropicalsmoothie": {"prefix": "/ts", "name": "Tropical Smoothie Cafe", "emoji": "\U0001f964", "kind": "pickup",
+                         "description": "Smoothies, wraps and bowls for pickup."},
+    "dbros_nova": {"prefix": "/db", "name": "Dutch Bros 2", "emoji": "\u2615", "kind": "drink",
+                   "description": "One Dutch Bros drink, any size and options, for pickup.",
+                   "price_cents": 110, "cost_cents": 50},
+    "nbc_nova": {"prefix": "/nbc", "name": "Nothing Bundt Cakes 2", "emoji": "\U0001f9c1", "kind": "item",
+                 "description": "One Individual Bundtlet for pickup.",
+                 "label": "Bundtlet", "price_cents": 185, "cost_cents": 100},
 }
 
 CART_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")

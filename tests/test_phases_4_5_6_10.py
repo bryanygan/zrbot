@@ -46,13 +46,19 @@ class TestOrderHelpers(unittest.TestCase):
     def test_categories_and_fulfillment(self):
         self.assertEqual(service_category("cvs", {"provider": None}), "coupons")
         self.assertEqual(service_category("blackrock", {"provider": "nova"}), "drinks")
+        self.assertEqual(service_category("tropicalsmoothie", {"provider": "nova"}), "drinks")
+        self.assertEqual(service_category("dbros_nova", {"provider": "nova"}), "drinks")
+        self.assertEqual(service_category("nbc_nova", {"provider": "nova"}), "restaurants")
         self.assertEqual(service_category("fiveguys", {"provider": "woolix"}), "restaurants")
         self.assertEqual(service_category("fiveguys_2", {"provider": "nova"}), "restaurants")
         self.assertEqual(service_category("custom", {"provider": "other"}), "other")
-        self.assertEqual(service_fulfillment("fiveguys", {"provider": "woolix"}), {"pickup", "delivery"})
-        self.assertEqual(service_fulfillment("wingstop", {"provider": "woolix"}), {"pickup", "delivery"})
+        self.assertEqual(service_fulfillment("fiveguys", {"provider": "woolix"}), {"pickup"})
+        self.assertEqual(service_fulfillment("smoothieking", {"provider": "woolix"}), {"pickup", "delivery"})
+        self.assertEqual(service_fulfillment("redrobin", {"provider": "woolix"}), {"pickup", "delivery"})
+        self.assertEqual(service_fulfillment("wingstop", {"provider": "woolix"}), {"pickup"})
         self.assertEqual(service_fulfillment("wingstop", {"provider": "nova"}), {"pickup", "delivery"})
         self.assertEqual(fulfillment_badge("fiveguys", {"provider": "nova"}), "Pickup & Delivery")
+        self.assertEqual(fulfillment_badge("fiveguys", {"provider": "woolix"}), "Pickup")
         self.assertEqual(fulfillment_badge("cvs", {"provider": None}), "Instant DM")
 
     def test_price_summary_and_maps(self):
@@ -77,7 +83,7 @@ class TestOrderHelpers(unittest.TestCase):
 
     def test_search_services(self):
         svcs = [
-            ("fiveguys", {"name": "Five Guys", "description": "Burgers and fries", "provider": "woolix"}),
+            ("fiveguys", {"name": "Five Guys", "description": "Burgers and fries", "provider": "nova"}),
             ("blackrock", {"name": "Black Rock Coffee", "description": "Espresso drinks", "provider": "nova"}),
             ("cvs", {"name": "CVS", "description": "ExtraCare coupons", "provider": None}),
         ]

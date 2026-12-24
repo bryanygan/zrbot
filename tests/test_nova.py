@@ -484,18 +484,21 @@ class TestServiceChannels(NovaCase):
         self.assertIn("canes", everything)
 
     async def test_second_channels_pair_up(self):
-        # wingstop is on Nova here, so wingstop_2 is the Woolix one; each gets its own channel, side by side.
+        # redrobin is on Nova in this test setup, so redrobin_2 is the Woolix one; each gets its own channel, side by side.
         self.shop.woolix.service_ready = lambda k: True
-        self.db.update_settings(lambda st: st["services"]["wingstop_2"].update(enabled=True))
+        self.db.update_settings(lambda st: (
+            st["services"]["redrobin"].update(enabled=True),
+            st["services"]["redrobin_2"].update(enabled=True),
+        ))
         svc = self.shop.settings()["services"]
-        self.assertEqual((svc["wingstop"]["provider"], svc["wingstop_2"]["provider"]), ("nova", "woolix"))
+        self.assertEqual((svc["redrobin"]["provider"], svc["redrobin_2"]["provider"]), ("nova", "woolix"))
         keys = self.shop.channels.candidates(include_food=False, include_disabled=False)
-        self.assertEqual(keys[keys.index("wingstop") + 1], "wingstop_2")
+        self.assertEqual(keys[keys.index("redrobin") + 1], "redrobin_2")
         cat = FakeCategory(self.guild)
-        await self.shop.channels.setup(cat, ["wingstop", "wingstop_2"])
-        main = self.guild.channels[self.shop.channels.channel_for("wingstop")]
-        alt = self.guild.channels[self.shop.channels.channel_for("wingstop_2")]
-        self.assertTrue(alt.name.endswith("wingstop-2"), alt.name)
+        await self.shop.channels.setup(cat, ["redrobin", "redrobin_2"])
+        main = self.guild.channels[self.shop.channels.channel_for("redrobin")]
+        alt = self.guild.channels[self.shop.channels.channel_for("redrobin_2")]
+        self.assertTrue(alt.name.endswith("red-robin-2"), alt.name)
         self.assertNotIn("2", main.name)
         self.assertEqual(alt.moved, ("after", main.id))
         await self.shop.channels.refresh(force=True)
@@ -503,7 +506,7 @@ class TestServiceChannels(NovaCase):
         alt_text = str(next(iter(alt.messages.values())).embed.to_dict())
         self.assertIn(alt.mention, main_text)                   # each points at the other
         self.assertIn(main.mention, alt_text)
-        self.assertIn("Wingstop 2", alt_text)
+        self.assertIn("Red Robin 2", alt_text)
         self.assertIn("cart code", alt_text)                    # the Woolix steps
 
     async def test_setup_creates_read_only_channels_and_is_idempotent(self):

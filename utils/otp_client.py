@@ -92,8 +92,11 @@ def parse_count(value) -> int:
 
 
 def _offer_key(key) -> str:
-    """'4', 4, 'cvs4', '$4', '$4 off' -> '4'."""
-    m = re.search(r"\d+", str(key))
+    """'4', 4, 'cvs4', '$4', '$4 off' -> '4'; '50%', '50pct', 'cvs50pct' -> '50%'."""
+    raw = str(key).strip().lower()
+    if raw in ("50%", "50pct", "cvs50pct", "50%off", "50_percent", "50 percent"):
+        return "50%"
+    m = re.search(r"\d+", raw)
     if not m:
         raise ValueError(f"unrecognised offer key: {key!r}")
     return m.group(0)
@@ -215,5 +218,5 @@ class OTPClient:
         if service == "chevron" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(offer)):
             body["date"] = offer
         if service in OFFER_SERVICES:
-            body["offer"] = int(offer)
+            body["offer"] = "50%" if str(offer) == "50%" else int(offer)
         return await self._post("/purchase", body, {"Idempotency-Key": idempotency_key}, retries=2)

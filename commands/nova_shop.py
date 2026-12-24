@@ -77,7 +77,8 @@ def price_text(svc: dict) -> str:
     if off.get("percent") is not None:
         pct = f"{float(off['percent']):g}"
         return f"pay **{pct}%** of the menu price (min {fmt(off.get('price_cents') or 0)})"
-    return f"**{fmt(off.get('price_cents') or 0)}** per drink"
+    unit = "per Bundtlet" if off.get("label") == "Bundtlet" else "per drink" if off.get("label") == "Drink" else "each"
+    return f"**{fmt(off.get('price_cents') or 0)}** {unit}"
 
 
 @dataclass
@@ -174,7 +175,9 @@ class NovaShop:
 
     def how_to_text(self, key: str) -> str:
         spec = SERVICES[key]
-        what = "your drink (one drink per order)" if spec["kind"] == "drink" else "your order"
+        what = ("your drink (one drink per order)" if spec["kind"] == "drink"
+                else "your Bundtlet (one per order)" if spec["kind"] == "item"
+                else "your order")
         if sdb.ALT_OF.get(key, key) in ("fiveguys", "wingstop", "carlsjr", "hardees", "smoothieking", "redrobin"):
             what = "your pickup or delivery cart (include the delivery address on the site)"
         return (f"**1.** Build {what} at **{spec['name']}** on the [cart site]({NOVA_CART_SITE}) and copy the cart code\n"

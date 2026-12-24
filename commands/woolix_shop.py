@@ -379,6 +379,8 @@ class WoolixShop:
             return False, "The shop is temporarily closed. Please try again later."
         if svc and svc.get("enabled") and svc.get("provider") == "nova":   # moved in /shopadmin -> Suppliers
             return False, ("This restaurant just switched ordering systems. Press **Order** in its channel again to start over.")
+        if SERVICES.get(service_key, {}).get("offline"):
+            return False, "This restaurant is temporarily unavailable on Woolix. Please try again later."
         if not is_woolix(svc) or not svc.get("enabled") or not off or not off.get("enabled"):
             return False, "That item isn't available right now."
         if not self.service_ready(service_key):
@@ -443,7 +445,8 @@ class WoolixShop:
                 "We can't open the order page right now. Please try again in a few minutes." + NOT_CHARGED, None))
         from commands.nova_shop import price_text
         e = self._header(sess)
-        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, choose pickup or delivery, pick your store "
+        how_mode = "choose pickup or delivery," if sess.can_deliver else "choose pickup,"
+        e.description = (f"**1.** Open the **[{svc['name']} order page]({url})**, {how_mode} pick your store "
                          "and items, then press **Get Cart Code** and copy it\n"
                          "**2.** Press **Enter cart code** below and paste it with the name for the order\n"
                          "**3.** Check the price and confirm. Your order number arrives in your DMs")
@@ -451,7 +454,7 @@ class WoolixShop:
             e.description += ("\n\n\U0001f697 **Want it delivered?** Enter the address on the cart site or press "
                               "**Deliver it instead** on a pickup quote. Confirm the address and add your phone here.")
         e.add_field(name="Price", value=price_text(svc), inline=True)
-        e.add_field(name="Limit", value=f"{fmt(self.food_cap())} subtotal before tax", inline=True)
+        e.add_field(name="Limit", value=f"{fmt(self.food_cap(sess.service_key))} subtotal before tax", inline=True)
         e.set_footer(text="The order page link works for about an hour. Nothing is charged until you confirm.")
         view = _shop_mod().ShopView()
         view.add_item(discord.ui.Button(label="Open order page", url=url, emoji="\U0001f517"))
@@ -521,10 +524,11 @@ class WoolixShop:
                 f"This store delivers orders of **{fmt(quote['minimum_cents'])}** or more (before tax); your cart is "
                 f"{fmt(quote['subtotal_cents'])}. Add something and copy the new code, or pick it up instead."
                 + NOT_CHARGED, sess, pending))
-        if (quote.get("subtotal_cents") or 0) > self.food_cap():
+        cap = self.food_cap(sess.service_key)
+        if (quote.get("subtotal_cents") or 0) > cap:
             extra = " before tax"
             return await self._edit(interaction, *self._error_screen(
-                f"That subtotal is **{fmt(quote['subtotal_cents'])}**{extra}, over the {fmt(self.food_cap())} limit. "
+                f"That subtotal is **{fmt(quote['subtotal_cents'])}**{extra}, over the {fmt(cap)} limit. "
                 "Remove something and copy the new code." + NOT_CHARGED, None))
         if not quote["open"] and not slot:
             what = "delivery" if wants_delivery else "pickup"
@@ -563,8 +567,9 @@ class WoolixShop:
                     " Enter the code again to re-check, or pick it up instead."
             return ("That cart code has expired. Build the cart again and enter the new code." if exc.status == 404
                     else "Couldn't re-check that cart right now. Please try again in a minute.")
-        if quote["total_cents"] is None or (quote.get("subtotal_cents") or 0) > self.food_cap():
-            return f"That cart is now over the {fmt(self.food_cap())} limit."
+        cap = self.food_cap(sess.service_key)
+        if quote["total_cents"] is None or (quote.get("subtotal_cents") or 0) > cap:
+            return f"That cart is now over the {fmt(cap)} limit."
         if sess.is_delivery and (sess.delivery_fee_cents != (quote.get("delivery_fee_cents") or 0) + (quote.get("service_fee_cents") or 0)
                                  or sess.tip_cents != (quote.get("tip_cents") or 0)):
             sess.quoted_code = ""
@@ -594,8 +599,10 @@ class WoolixShop:
         e.set_footer(text=f"Price {price} · Wallet {fmt(bal)}")
         return e
 
-    def food_cap(self):
-        return min(20000, int(self.shop.settings().get("food_cap", FOOD_MAX_TOTAL_CENTS)))
+    def food_cap(self, service_key: str | None = None):
+        cap = min(20000, int(self.shop.settings().get("food_cap", FOOD_MAX_TOTAL_CENTS)))
+        brand_cap = SERVICES.get(service_key, {}).get("max_subtotal_cents") if service_key else None
+        return min(cap, int(brand_cap)) if isinstance(brand_cap, int) and brand_cap > 0 else cap
 
     def price_for(self, sess: Session, off: dict) -> int:
         """What the customer pays: the offer's price, or for Food Pickup a share of the total (never below cost)."""

@@ -127,7 +127,7 @@ class TestSettings(unittest.TestCase):
             db.update_settings(lambda st: st["services"]["redrobin"].update(provider_choice="bogus"))
             s = db.get_settings()["services"]
             self.assertEqual(s["wingstop"]["provider"], "woolix")
-            self.assertTrue(s["wingstop"]["enabled"])
+            self.assertFalse(s["wingstop"]["enabled"])   # offline on Woolix per Dec 2026 spec
             self.assertEqual(s["fiveguys"]["provider"], "nova")
             self.assertEqual(s["fiveguys"]["description"], "Burgers, fries and shakes for pickup or delivery.")
             self.assertEqual(s["canes"]["provider"], "nova")
@@ -327,7 +327,7 @@ class TestFoodFlow(FoodCase):
         it = self.interaction()
         self.food.quote.update(subtotal_cents=10100, total_cents=10500)
         await self.shop.woolix.food_review(it, self.sess)
-        self.assertIn("over the $100.00 limit", str(it.edits[-1]["embed"].to_dict()))
+        self.assertIn("over the $90.00 limit", str(it.edits[-1]["embed"].to_dict()))
         self.food.cart_error = WoolixError(400, "cart code belongs to brand wingstop")
         await self.shop.woolix.food_review(it, self.sess)
         self.assertIn("different restaurant", str(it.edits[-1]["embed"].to_dict()))
@@ -465,9 +465,10 @@ class TestDeliveryParsing(unittest.TestCase):
         self.assertFalse(normalize_food_preview({"total": 5})["delivery"])
 
     def test_only_delivery_chains_offer_it(self):
-        for key in ("fiveguys", "carlsjr", "hardees", "smoothieking", "redrobin"):
+        for key in ("smoothieking", "redrobin"):
             self.assertTrue(SERVICES[key]["delivery"], key)
-        self.assertFalse(SERVICES["coldstone"]["delivery"])
+        for key in ("fiveguys", "coldstone"):
+            self.assertFalse(SERVICES[key]["delivery"], key)
         self.assertFalse(SERVICES["taco"].get("delivery"))
 
 
@@ -544,6 +545,11 @@ class TestSecondChannelOrder(FoodCase):
 
 
 class TestDeliveryFlow(FoodCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.db.update_settings(lambda st: st["services"]["redrobin"].update(enabled=True))
+        self.sess.service_key = "redrobin"
+
     def buttons(self, it):
         return [type(c) for c in it.edits[-1]["view"].children]
 
@@ -554,7 +560,7 @@ class TestDeliveryFlow(FoodCase):
         await self.shop.woolix.food_review(it, self.sess, delivery=ADDR)
         self.assertTrue(self.sess.is_delivery)
         self.assertEqual((self.sess.total_cents, self.sess.delivery_fee_cents), (1507 + 850, 850))
-        off = self.shop.settings()["services"]["fiveguys"]["offers"]["1"]
+        off = self.shop.settings()["services"]["redrobin"]["offers"]["1"]
         price = self.shop.woolix.price_for(self.sess, off)
         self.assertEqual(price, 1453)                                # 40% of $15.07 plus $8.50
         text = str(it.edits[-1]["embed"].to_dict())

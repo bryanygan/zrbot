@@ -86,6 +86,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "18": {"label": "$18 off", "price_cents": 320, "cost_cents": 160, "enabled": True},
                 "19": {"label": "$19 off", "price_cents": 340, "cost_cents": 170, "enabled": True},
                 "20": {"label": "$20 off", "price_cents": 360, "cost_cents": 180, "enabled": True},
+                "50%": {"label": "50% off", "price_cents": 10, "cost_cents": 1, "enabled": True},
             },
         },
         # oh-my-otp sells Chevron as one product (offer "1"). Starts disabled: check the price, then turn it on.
@@ -200,7 +201,10 @@ def _default_offers(key: str, provider: str) -> dict:
             "cost_cents": CREDIT_COST_CENTS_PER_ORDER}}).items()}
     return {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": NOVA_PICKUP_PERCENT, "enabled": True}
             if spec["kind"] == "pickup" else
-            {"label": "Drink", "price_cents": 300, "cost_cents": 150, "enabled": True}}
+            {"label": spec.get("label") or ("Drink" if spec["kind"] == "drink" else "Item"),
+             "price_cents": spec.get("price_cents", 300),
+             "cost_cents": spec.get("cost_cents", 150),
+             "enabled": True}}
 
 
 def _service_entry(key: str, provider: str) -> dict:
@@ -605,6 +609,8 @@ class ShopDB:
                 provider = svc["provider_choice"]
             spec = provider_spec(key, provider)
             svc.update(name=spec["name"], emoji=spec["emoji"], description=spec["description"], provider=provider)
+            if provider == "woolix" and spec.get("offline"):
+                svc["enabled"] = False
         for alt, key in ALT_OF.items():
             svc, main = services.get(alt), services.get(key)
             if svc is None or main is None:
@@ -613,6 +619,8 @@ class ShopDB:
             spec = provider_spec(alt, provider)
             svc.update(name=f"{spec['name']} 2", emoji=spec["emoji"], description=spec["description"],
                        provider=provider)
+            if provider == "woolix" and spec.get("offline"):
+                svc["enabled"] = False
         # Replace the old standard credit estimates, preserving custom costs, and remove misleading "Free order" labels.
         for key, spec in WOOLIX_SERVICES.items():
             for tier, offer in services[key]["offers"].items():

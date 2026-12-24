@@ -110,13 +110,17 @@ SERVICES: dict[str, dict] = {
 # quote then includes the store's delivery fee and the tip). Cold Stone is pickup-only.
 FOOD_BRANDS: dict[str, dict] = {
     "fiveguys": {"brand": "fg", "name": "Five Guys", "emoji": "\U0001f354",
-                 "description": "Burgers, fries and shakes for pickup or delivery.", "delivery": True},
+                 "description": "Burgers, fries and shakes for pickup.", "delivery": False,
+                 "max_subtotal_cents": 9000},
     "carlsjr": {"brand": "cj", "name": "Carl's Jr.", "emoji": "\u2b50",
-                "description": "Burgers, combos and sides for pickup or delivery.", "delivery": True},
+                "description": "Burgers, combos and sides for pickup or delivery.", "delivery": True,
+                "offline": True},
     "hardees": {"brand": "hardees", "name": "Hardee's", "emoji": "\U0001f953",
-                "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True},
+                "description": "Burgers, chicken and breakfast for pickup or delivery.", "delivery": True,
+                "offline": True},
     "wingstop": {"brand": "ws", "name": "Wingstop", "emoji": "\U0001f357",
-                 "description": "Wings, tenders and sides for pickup or delivery.", "delivery": True},
+                 "description": "Wings, tenders and sides for pickup or delivery.", "delivery": True,
+                 "offline": True},
     "smoothieking": {"brand": "sk", "name": "Smoothie King", "emoji": "\U0001f964",
                      "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
@@ -129,6 +133,7 @@ FOOD_MAX_TOTAL_CENTS = 10000  # default subtotal cap
 for _key, _b in FOOD_BRANDS.items():
     SERVICES[_key] = {"prefix": "/food/api/v1", "kind": "food", "brand": _b["brand"], "name": _b["name"],
                       "emoji": _b["emoji"], "description": _b["description"], "delivery": bool(_b.get("delivery")),
+                      "max_subtotal_cents": _b.get("max_subtotal_cents"), "offline": bool(_b.get("offline")),
                       "offers": {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": FOOD_PERCENT}}}
 
 CART_CODE_RE = re.compile(r"^[0-9a-f]{6}$")
