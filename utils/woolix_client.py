@@ -125,6 +125,8 @@ FOOD_BRANDS: dict[str, dict] = {
                      "description": "Smoothies and bowls for pickup or delivery.", "delivery": True},
     "redrobin": {"brand": "rr", "name": "Red Robin", "emoji": "\U0001f35f",
                  "description": "Burgers and sides for pickup or delivery.", "delivery": True},
+    "tropicalsmoothie": {"brand": "tsc", "name": "Tropical Smoothie Cafe", "emoji": "\U0001f964",
+                         "description": "Smoothies, wraps and bowls for pickup or delivery.", "delivery": True},
     "coldstone": {"brand": "cs", "name": "Cold Stone", "emoji": "\U0001f366",
                   "description": "Ice cream creations, shakes and cakes for pickup."},
 }
@@ -616,10 +618,12 @@ class WoolixClient:
             await self._session.close()
 
     async def _request(self, method: str, path: str, *, params: dict | None = None,
-                       body: dict | None = None, retries: int = 0) -> dict:
+                       body: dict | None = None, retries: int = 0, idempotency_key: str | None = None) -> dict:
         if not self.configured:
             raise WoolixError(0, "Woolix is not configured (WOOLIX_API_KEY missing, or the base URL is not https)")
         headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         url = f"{self.base_url}{path}"
         sensitive = bool(body and ("card" in body or "vcc" in body))
         attempt = 0
@@ -806,6 +810,26 @@ class WoolixClient:
         return {"items": items[:25], "store_id": scrub(data.get("store_id") or "", 40),
                 "address": data.get("delivery_address") if isinstance(data.get("delivery_address"), dict) else {},
                 "fulfillment": "delivery" if str(data.get("fulfillment_type") or "").lower() == "delivery" else "pickup"}
+
+    async def ikea_offers(self) -> dict[str, int]:
+        """GET /ikea/api/v1/offers -> {offer_code: available_count}."""
+        data = await self._request("GET", "/ikea/api/v1/offers", retries=1)
+        out: dict[str, int] = {}
+        for row in _as_list(data, "offers"):
+            if isinstance(row, dict) and row.get("offer"):
+                out[str(row["offer"])] = max(0, int(row.get("available") or 0))
+        return out
+
+    async def ikea_quote(self, offer: str, qty: int) -> dict:
+        """POST /ikea/api/v1/orders with submit=false (quote only, no credits charged)."""
+        return await self._request("POST", "/ikea/api/v1/orders",
+                                   body={"offer": str(offer), "qty": int(qty), "submit": False}, retries=1)
+
+    async def ikea_order(self, offer: str, qty: int, idempotency_key: str) -> dict:
+        """POST /ikea/api/v1/orders (synchronous; returns coupons[], credits_charged, credit_balance)."""
+        return await self._request("POST", "/ikea/api/v1/orders",
+                                   body={"offer": str(offer), "qty": int(qty), "submit": True},
+                                   retries=2, idempotency_key=idempotency_key)
 
     async def credit_balance(self) -> int:
         """The account's Woolix credits. There's no balance endpoint; a CVS quote (``submit: false``) is free,

@@ -123,6 +123,15 @@ def is_otp(svc: dict | None) -> bool:
     return bool(svc) and svc.get("provider") in (None, "otp")
 
 
+def is_woolix_coupon(svc: dict | None) -> bool:
+    """Synchronous Woolix coupon services (IKEA Family rewards): counted stock, instant DM delivery."""
+    return bool(svc) and svc.get("provider") == "woolix_coupon"
+
+
+def is_stock_coupon(svc: dict | None) -> bool:
+    return is_otp(svc) or is_woolix_coupon(svc)
+
+
 def pickup_text(services: list[dict]) -> str:
     """One compact block for every pickup service: name, price(s), then what you get."""
     lines = []
@@ -505,6 +514,8 @@ class Shop:
     def service_ready(self, key: str, svc: dict) -> bool:
         if svc.get("provider") == "woolix":
             return self.woolix.service_ready(key)
+        if svc.get("provider") == "woolix_coupon":
+            return self.woolix.configured
         if svc.get("provider") == "nova":
             return self.nova.service_ready(key)
         return True
@@ -626,11 +637,21 @@ class Shop:
     async def get_stock(self, service_key: str, *, max_age: float = 60) -> dict[str, int] | None:
         s = self.settings()
         svc = s["services"].get(service_key)
-        if not is_otp(svc):  # Woolix / Nova items have no stock count
+        if not is_stock_coupon(svc):  # Woolix / Nova food items have no stock count
             return None
         cached = self._stock.get(service_key)
         if cached and time.time() - cached[0] < max_age:
             return cached[1]
+        if is_woolix_coupon(svc):
+            if not self.woolix.configured:
+                return cached[1] if cached else None
+            try:
+                stock = await self.woolix.client.ikea_offers()
+            except Exception as exc:
+                logger.warning("Woolix coupon stock check failed for %s: %s", service_key, exc)
+                return cached[1] if cached else None
+            self._stock[service_key] = (time.time(), stock)
+            return stock
         if not self.otp.configured:
             return cached[1] if cached else None
         try:
@@ -1387,7 +1408,7 @@ class Shop:
             return PurchaseOutcome(False, "Shop closed", "The shop is temporarily closed. Please try again later.")
         if self.draining:
             return PurchaseOutcome(False, "Updating", UPDATING_MESSAGE)
-        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or not is_otp(svc):
+        if not svc or not off or not svc.get("enabled") or not off.get("enabled") or not is_stock_coupon(svc):
             return PurchaseOutcome(False, "Unavailable", "That item isn't available right now.")
         if qty < 1:
             return PurchaseOutcome(False, "Invalid quantity", "Quantity must be at least 1.")
@@ -1413,7 +1434,10 @@ class Shop:
             return PurchaseOutcome(False, "Price changed",
                                    f"The price just changed to **{fmt(effective_unit)}** each. "
                                    "Please review your order again. You have **not** been charged.")
-        if not self.otp.configured:
+        wc = is_woolix_coupon(svc)
+        if wc and not self.woolix.configured:
+            return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
+        if not wc and not self.otp.configured:
             await self.alert_owner("otp-missing", "⚠️ **Shop:** a customer tried to buy but `OTP_API_KEY` is not set.")
             return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
 
@@ -1428,34 +1452,56 @@ class Shop:
                                        f"This costs **{fmt(total)}** but your wallet has **{fmt(balance)}**.",
                                        shortfall_cents=total - balance, balance_cents=balance)
 
-            try:
-                stock = await self.otp.stock(svc["api_service"])
-                self._stock[service_key] = (time.time(), stock)
-            except OTPError as exc:
-                logger.warning("Stock check failed: %s", exc)
-                return PurchaseOutcome(False, "Supplier unavailable",
-                                       "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
-            available = stock.get(str(offer), 0)
-            if available < qty:
-                msg = "That item is sold out." if available <= 0 else f"Only **{available}** left in stock."
-                return PurchaseOutcome(False, "Not enough stock", msg + " You have **not** been charged.")
+            if wc:
+                try:
+                    q = await self.woolix.client.ikea_quote(str(offer), qty)
+                except Exception as exc:
+                    logger.warning("Woolix IKEA quote failed: %s", exc)
+                    return PurchaseOutcome(False, "Supplier unavailable",
+                                           "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
+                available = int(q.get("available") or 0)
+                if available < qty:
+                    msg = "That item is sold out." if available <= 0 else f"Only **{available}** left in stock."
+                    return PurchaseOutcome(False, "Not enough stock", msg + " You have **not** been charged.")
+                needed_cr = int(q.get("credits") or 0)
+                bal_cr = int(q.get("credit_balance") or 0)
+                if bal_cr < needed_cr:
+                    await self.alert_owner(
+                        "woolix-low-blocked",
+                        f"\U0001f6a8 **Shop:** Woolix balance is **{bal_cr} cr**, but an order needs "
+                        f"**{needed_cr} cr** ({qty}× {svc['name']} {off['label']} for {user} `{user.id}`).",
+                        cooldown=900,
+                    )
+                    return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
+            else:
+                try:
+                    stock = await self.otp.stock(svc["api_service"])
+                    self._stock[service_key] = (time.time(), stock)
+                except OTPError as exc:
+                    logger.warning("Stock check failed: %s", exc)
+                    return PurchaseOutcome(False, "Supplier unavailable",
+                                           "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
+                available = stock.get(str(offer), 0)
+                if available < qty:
+                    msg = "That item is sold out." if available <= 0 else f"Only **{available}** left in stock."
+                    return PurchaseOutcome(False, "Not enough stock", msg + " You have **not** been charged.")
 
-            estimated_cost = off.get("cost_cents", 0) * qty
-            try:
-                provider_balance = round(await self.otp.balance() * 100)
-            except OTPError as exc:
-                logger.warning("Provider balance check failed: %s", exc)
-                return PurchaseOutcome(False, "Supplier unavailable",
-                                       "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
-            if provider_balance < estimated_cost:
-                await self.alert_owner(
-                    "provider-low-blocked",
-                    f"\U0001f6a8 **Shop:** oh-my-otp balance is **{fmt(provider_balance)}**, but an order needs about "
-                    f"**{fmt(estimated_cost)}** ({qty}× {svc['name']} {off['label']} for {user} `{user.id}`). "
-                    "Top up your oh-my-otp account.",
-                    cooldown=900,
-                )
-                return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
+                estimated_cost = off.get("cost_cents", 0) * qty
+                try:
+                    provider_balance = round(await self.otp.balance() * 100)
+                except OTPError as exc:
+                    logger.warning("Provider balance check failed: %s", exc)
+                    return PurchaseOutcome(False, "Supplier unavailable",
+                                           "Couldn't reach the supplier. Please try again in a minute. You have **not** been charged.")
+                if provider_balance < estimated_cost:
+                    await self.alert_owner(
+                        "provider-low-blocked",
+                        f"\U0001f6a8 **Shop:** oh-my-otp balance is **{fmt(provider_balance)}**, but an order needs about "
+                        f"**{fmt(estimated_cost)}** ({qty}× {svc['name']} {off['label']} for {user} `{user.id}`). "
+                        "Top up your oh-my-otp account.",
+                        cooldown=900,
+                    )
+                    return PurchaseOutcome(False, "Temporarily unavailable", GENERIC_UNAVAILABLE)
 
             async with self.critical():
                 if self.draining:   # checked inside the critical section, so shutdown either waits or we stop
@@ -1463,6 +1509,7 @@ class Shop:
                 list_price = base_total
                 order = self.db.create_order_and_charge(
                     user.id, service_key, str(offer), qty, unit,
+                    provider="woolix_coupon" if wc else None,
                     list_price_cents=list_price,
                     discount_cents=discount_applied,
                     promo_code=bd.promo_code if discount_applied > 0 else None,
@@ -1503,9 +1550,29 @@ class Shop:
         error: str | None = None
         last_provider_balance: float | None = None
         remaining, chunk = qty, 0
+        wc = is_woolix_coupon(svc)
         while remaining > 0:
             n = min(MAX_QTY_PER_REQUEST, remaining)
             key = f"zr-{self.install_id}-o{order['id']}-{chunk}"
+            if wc:
+                from utils.woolix_client import CREDIT_COST_MILLICENTS
+                self.trace("supplier_submit", order_id=order["id"], source="woolix_coupon", service=svc["api_service"],
+                           offer=order["offer"], qty=n, chunk=chunk, idempotency_key=key)
+                try:
+                    resp = await self.woolix.client.ikea_order(order["offer"], n, key)
+                except Exception as exc:
+                    error = getattr(exc, "message", str(exc))
+                    break
+                coupons = resp.get("coupons") or []
+                items.extend(coupons)
+                if resp.get("order_id"):
+                    track_ids.append(str(resp["order_id"]))
+                charged_cr = int(resp.get("credits_charged") or 0)
+                if charged_cr > 0:
+                    cost_cents += -(-charged_cr * CREDIT_COST_MILLICENTS // 1000)
+                remaining -= n
+                chunk += 1
+                continue
             self.trace("supplier_submit", order_id=order["id"], source="otp", service=svc["api_service"],
                        offer=order["offer"], qty=n, chunk=chunk, idempotency_key=key)
             try:
@@ -1580,8 +1647,15 @@ class Shop:
         for i, item in enumerate(items, 1):
             e = discord.Embed(title=f"{name} {label} coupon ({i}/{len(items)})", color=COLOR_SHOP)
             barcode = item.get("barcode_url")
-            if item.get("expiration"):
-                e.add_field(name="Expires", value=str(item["expiration"]), inline=True)
+            card_url = item.get("card_url")
+            if item.get("expiration") or item.get("expiration_date"):
+                e.add_field(name="Expires", value=str(item.get("expiration") or item.get("expiration_date")), inline=True)
+            if item.get("voucher_code"):
+                e.add_field(name="Voucher", value=f"`{item['voucher_code']}`", inline=True)
+            if item.get("card_number"):
+                e.add_field(name="IKEA Card #", value=f"`{item['card_number']}`", inline=True)
+            if item.get("member_name"):
+                e.add_field(name="Member", value=str(item["member_name"])[:100], inline=True)
             if item.get("extraCareNumber"):
                 e.add_field(name="ExtraCare #", value=f"`{item['extraCareNumber']}`", inline=True)
             if item.get("min_spend") is not None:
@@ -1590,12 +1664,16 @@ class Shop:
                 e.add_field(name="Offer", value=str(item["offer_label"])[:100], inline=True)
             elif item.get("deal") is not None:
                 e.add_field(name="Deal", value=f"${item['deal']} off", inline=True)
-            extra = {k: v for k, v in item.items() if k not in ("barcode_url", "expiration", "extraCareNumber", "deal", "min_spend", "offer_label", "line", "text") and v}
+            shown = ("barcode_url", "card_url", "expiration", "expiration_date", "voucher_code", "card_number",
+                     "member_name", "extraCareNumber", "deal", "min_spend", "offer_label", "offer", "label", "line", "text")
+            extra = {k: v for k, v in item.items() if k not in shown and v}
             for k, v in list(extra.items())[:5]:
                 e.add_field(name=str(k)[:256], value=f"`{str(v)[:1000]}`", inline=False)
-            if barcode:
-                e.description = f"[Open barcode]({barcode})"
-                e.set_image(url=barcode)
+            img = card_url or barcode
+            if img and str(img).startswith("https://"):
+                lbl = "Open IKEA Family card" if card_url else "Open barcode"
+                e.description = f"[{lbl}]({img})"
+                e.set_image(url=img)
             e.set_footer(text=f"Order #{order['id']}")
             embeds.append(e)
         return embeds
@@ -1611,7 +1689,9 @@ class Shop:
         name = svc["name"] if svc else order["service"].upper()
         label = off["label"] if off else f"${order['offer']} off"
         how = ACCOUNT_SERVICES.get(order["service"], {}).get(
-            "how", "Show the barcode at checkout (or enter the ExtraCare number).")
+            "how",
+            "Show the IKEA Family QR card image at checkout." if order["service"] in ("ikea", "ikea_woolix")
+            else "Show the barcode at checkout (or enter the ExtraCare number).")
         e = discord.Embed(
             title=f"\U0001f389 Your {name} order #{order['id']}",
             description=f"**{order['delivered_qty']}× {label}**\n{how} Save these somewhere safe.",
@@ -1697,7 +1777,7 @@ class Shop:
         """
         if not self.otp.configured:
             return
-        keys = [k for k, v in self.settings()["services"].items() if is_otp(v)]
+        keys = [k for k, v in self.settings()["services"].items() if is_stock_coupon(v)]
         now = time.time()
         for order in self.db.orders_with_status(sdb.ORDER_PROCESSING, keys):
             if now - order["created_at"] > CVS_REPLAY_WINDOW_SECONDS:

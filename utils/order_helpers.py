@@ -31,7 +31,7 @@ CATEGORY_META: dict[str, dict[str, str]] = {
 }
 
 DRINK_KEYS = {"blackrock", "dbros", "dbros_nova", "ellianos", "sevenbrew", "tropicalsmoothie"}
-DELIVERY_WOOLIX_KEYS = {"smoothieking", "redrobin"}
+DELIVERY_WOOLIX_KEYS = {"smoothieking", "redrobin", "tropicalsmoothie"}
 DELIVERY_NOVA_KEYS = {"fiveguys", "carlsjr", "hardees", "wingstop", "smoothieking", "redrobin"}
 
 
@@ -41,7 +41,7 @@ def _base_key(key: str) -> str:
 
 def service_category(key: str, svc: dict) -> str:
     provider = svc.get("provider") or "otp"
-    if provider == "otp":
+    if provider in ("otp", "woolix_coupon"):
         return "coupons"
     if _base_key(key) in DRINK_KEYS:
         return "drinks"
@@ -52,7 +52,7 @@ def service_category(key: str, svc: dict) -> str:
 
 def service_fulfillment(key: str, svc: dict) -> set[str]:
     provider = svc.get("provider") or "otp"
-    if provider == "otp":
+    if provider in ("otp", "woolix_coupon"):
         return {"instant"}
     base = _base_key(key)
     out = {"pickup"}

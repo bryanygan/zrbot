@@ -26,7 +26,7 @@ DEFAULT_BASE_URL = "https://dev.oh-my-otp.com"
 MAX_QTY_PER_REQUEST = 20
 # Services sold per offer (CVS: $4 off, $5 off, ...). Everything else (e.g. Chevron) is one product, which the
 # shop lists as offer "1" and buys without an ``offer`` field.
-OFFER_SERVICES = {"cvs"}
+OFFER_SERVICES = {"cvs", "ikea"}
 SINGLE_OFFER_KEY = "1"
 
 
@@ -92,10 +92,14 @@ def parse_count(value) -> int:
 
 
 def _offer_key(key) -> str:
-    """'4', 4, 'cvs4', '$4', '$4 off' -> '4'; '50%', '50pct', 'cvs50pct' -> '50%'."""
+    """'4', 4, 'cvs4', '$4', '$4 off' -> '4'; '50%', '50pct', 'cvs50pct' -> '50%'; IKEA string offers preserved."""
     raw = str(key).strip().lower()
     if raw in ("50%", "50pct", "cvs50pct", "50%off", "50_percent", "50 percent"):
         return "50%"
+    if raw in ("20off", "ikea_20off"):
+        return "20off"
+    if raw in ("entree", "ikea_entree"):
+        return "entree"
     m = re.search(r"\d+", raw)
     if not m:
         raise ValueError(f"unrecognised offer key: {key!r}")
@@ -218,5 +222,5 @@ class OTPClient:
         if service == "chevron" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(offer)):
             body["date"] = offer
         if service in OFFER_SERVICES:
-            body["offer"] = "50%" if str(offer) == "50%" else int(offer)
+            body["offer"] = str(offer) if str(offer) in ("50%", "20off", "entree") else int(offer)
         return await self._post("/purchase", body, {"Idempotency-Key": idempotency_key}, retries=2)

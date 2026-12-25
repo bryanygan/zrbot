@@ -105,7 +105,7 @@ class TestParsing(unittest.TestCase):
 class TestSettings(unittest.TestCase):
     def test_moved_restaurants_are_woolix_and_nova_keeps_three(self):
         from utils.shop_db import DEFAULT_SETTINGS, SWITCHABLE
-        self.assertEqual(set(SWITCHABLE), set(MOVED) | {"wingstop"})
+        self.assertEqual(set(SWITCHABLE), set(MOVED) | {"wingstop", "tropicalsmoothie"})
         for key in MOVED:
             svc = DEFAULT_SETTINGS["services"][key]
             self.assertEqual((svc["provider"], svc["enabled"], svc["offers"]["1"]["percent"]), ("woolix", False, 40))
@@ -161,7 +161,7 @@ class TestSettings(unittest.TestCase):
         import os
         import tempfile
         from utils.shop_db import ALT_OF, DEFAULT_SETTINGS, ShopDB, partner_key
-        self.assertEqual(set(ALT_OF), {f"{k}_2" for k in set(MOVED) | {"wingstop"}})
+        self.assertEqual(set(ALT_OF), {f"{k}_2" for k in set(MOVED) | {"wingstop", "tropicalsmoothie"}})
         self.assertEqual((partner_key("wingstop"), partner_key("wingstop_2"), partner_key("canes")),
                          ("wingstop_2", "wingstop", None))
         self.assertFalse(any(DEFAULT_SETTINGS["services"][k]["enabled"] for k in ALT_OF))

@@ -89,6 +89,29 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "50%": {"label": "50% off 1 full-price item", "price_cents": 10, "cost_cents": 1, "enabled": True},
             },
         },
+        "ikea": {
+            "name": "IKEA",
+            "emoji": "\U0001f6cb\ufe0f",
+            "api_service": "ikea",
+            "enabled": False,
+            "description": "IKEA Family rewards delivered as a scannable QR card image. Valid ~1 month.",
+            "offers": {
+                "20off": {"label": "$20 off", "price_cents": 750, "cost_cents": 400, "enabled": True},
+                "entree": {"label": "Entree", "price_cents": 500, "cost_cents": 275, "enabled": True},
+            },
+        },
+        "ikea_woolix": {
+            "name": "IKEA 2",
+            "emoji": "\U0001f6cb\ufe0f",
+            "api_service": "ikea_woolix",
+            "provider": "woolix_coupon",
+            "enabled": False,
+            "description": "IKEA Family rewards delivered as a scannable QR card image (alternate supplier). Valid ~1 month.",
+            "offers": {
+                "20off": {"label": "$20 off", "price_cents": 750, "cost_cents": 380, "enabled": True},
+                "entree": {"label": "Entree", "price_cents": 500, "cost_cents": 261, "enabled": True},
+            },
+        },
         # oh-my-otp sells Chevron as one product (offer "1"). Starts disabled: check the price, then turn it on.
         # Cost is the single-account price; bigger orders are cheaper (5+ $1.25, 20+ $1.00) and the real cost
         # of each order is recorded from the supplier's response.
@@ -168,7 +191,7 @@ SWITCHABLE: tuple[str, ...] = tuple(k for k in WOOLIX_SERVICES if k in NOVA_SERV
 PROVIDERS = ("woolix", "nova")
 ALT_SUFFIX = "_2"
 ALT_OF: dict[str, str] = {f"{k}{ALT_SUFFIX}": k for k in SWITCHABLE}
-_DEFAULT_PROVIDER = {"wingstop": "nova"}   # the rest of SWITCHABLE start on Woolix
+_DEFAULT_PROVIDER = {"wingstop": "nova", "tropicalsmoothie": "nova"}   # the rest of SWITCHABLE start on Woolix
 
 
 def default_provider(key: str) -> str | None:
