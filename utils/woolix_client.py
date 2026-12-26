@@ -127,6 +127,9 @@ FOOD_BRANDS: dict[str, dict] = {
                  "description": "Burgers and sides for pickup or delivery.", "delivery": True},
     "tropicalsmoothie": {"brand": "tsc", "name": "Tropical Smoothie Cafe", "emoji": "\U0001f964",
                          "description": "Smoothies, wraps and bowls for pickup or delivery.", "delivery": True},
+    "sevennow": {"brand": "7now", "name": "7NOW (7-Eleven)", "emoji": "\U0001f3ea",
+                 "description": "Snacks, drinks and essentials from 7-Eleven for pickup or delivery.",
+                 "delivery": True, "min_subtotal_cents": 500, "max_subtotal_cents": 2500, "max_total_cents": 2500},
     "coldstone": {"brand": "cs", "name": "Cold Stone", "emoji": "\U0001f366",
                   "description": "Ice cream creations, shakes and cakes for pickup."},
 }
@@ -135,7 +138,10 @@ FOOD_MAX_TOTAL_CENTS = 10000  # default subtotal cap
 for _key, _b in FOOD_BRANDS.items():
     SERVICES[_key] = {"prefix": "/food/api/v1", "kind": "food", "brand": _b["brand"], "name": _b["name"],
                       "emoji": _b["emoji"], "description": _b["description"], "delivery": bool(_b.get("delivery")),
-                      "max_subtotal_cents": _b.get("max_subtotal_cents"), "offline": bool(_b.get("offline")),
+                      "min_subtotal_cents": _b.get("min_subtotal_cents"),
+                      "max_subtotal_cents": _b.get("max_subtotal_cents"),
+                      "max_total_cents": _b.get("max_total_cents"),
+                      "offline": bool(_b.get("offline")),
                       "offers": {"1": {"label": "Order", "price_cents": 200, "cost_cents": 0, "percent": FOOD_PERCENT}}}
 
 CART_CODE_RE = re.compile(r"^[0-9a-f]{6}$")

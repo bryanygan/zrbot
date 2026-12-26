@@ -454,7 +454,12 @@ class WoolixShop:
             e.description += ("\n\n\U0001f697 **Want it delivered?** Enter the address on the cart site or press "
                               "**Deliver it instead** on a pickup quote. Confirm the address and add your phone here.")
         e.add_field(name="Price", value=price_text(svc), inline=True)
-        e.add_field(name="Limit", value=f"{fmt(self.food_cap(sess.service_key))} subtotal before tax", inline=True)
+        min_sub = self.food_min_subtotal(sess.service_key)
+        max_tot = self.food_max_total(sess.service_key)
+        limit_text = (f"{fmt(min_sub)} min – {fmt(max_tot)} max total" if min_sub and max_tot
+                      else f"{fmt(max_tot)} max total" if max_tot
+                      else f"{fmt(self.food_cap(sess.service_key))} subtotal before tax")
+        e.add_field(name="Limit", value=limit_text, inline=True)
         e.set_footer(text="The order page link works for about an hour. Nothing is charged until you confirm.")
         view = _shop_mod().ShopView()
         view.add_item(discord.ui.Button(label="Open order page", url=url, emoji="\U0001f517"))
@@ -524,6 +529,16 @@ class WoolixShop:
                 f"This store delivers orders of **{fmt(quote['minimum_cents'])}** or more (before tax); your cart is "
                 f"{fmt(quote['subtotal_cents'])}. Add something and copy the new code, or pick it up instead."
                 + NOT_CHARGED, sess, pending))
+        min_sub = self.food_min_subtotal(sess.service_key)
+        if min_sub and (quote.get("subtotal_cents") or 0) < min_sub:
+            return await self._edit(interaction, *self._error_screen(
+                f"That subtotal is **{fmt(quote['subtotal_cents'])}**, below the {fmt(min_sub)} minimum. "
+                "Add something and copy the new code." + NOT_CHARGED, None))
+        max_tot = self.food_max_total(sess.service_key)
+        if max_tot and (quote.get("total_cents") or 0) > max_tot:
+            return await self._edit(interaction, *self._error_screen(
+                f"That order total is **{fmt(quote['total_cents'])}** (incl. tax/fees), over the {fmt(max_tot)} limit. "
+                "Remove something and copy the new code." + NOT_CHARGED, None))
         cap = self.food_cap(sess.service_key)
         if (quote.get("subtotal_cents") or 0) > cap:
             extra = " before tax"
@@ -567,9 +582,15 @@ class WoolixShop:
                     " Enter the code again to re-check, or pick it up instead."
             return ("That cart code has expired. Build the cart again and enter the new code." if exc.status == 404
                     else "Couldn't re-check that cart right now. Please try again in a minute.")
+        min_sub = self.food_min_subtotal(sess.service_key)
+        max_tot = self.food_max_total(sess.service_key)
         cap = self.food_cap(sess.service_key)
         if quote["total_cents"] is None or (quote.get("subtotal_cents") or 0) > cap:
             return f"That cart is now over the {fmt(cap)} limit."
+        if min_sub and (quote.get("subtotal_cents") or 0) < min_sub:
+            return f"That cart is now below the {fmt(min_sub)} minimum."
+        if max_tot and (quote.get("total_cents") or 0) > max_tot:
+            return f"That order total is now over the {fmt(max_tot)} limit."
         if sess.is_delivery and (sess.delivery_fee_cents != (quote.get("delivery_fee_cents") or 0) + (quote.get("service_fee_cents") or 0)
                                  or sess.tip_cents != (quote.get("tip_cents") or 0)):
             sess.quoted_code = ""
@@ -603,6 +624,14 @@ class WoolixShop:
         cap = min(20000, int(self.shop.settings().get("food_cap", FOOD_MAX_TOTAL_CENTS)))
         brand_cap = SERVICES.get(service_key, {}).get("max_subtotal_cents") if service_key else None
         return min(cap, int(brand_cap)) if isinstance(brand_cap, int) and brand_cap > 0 else cap
+
+    def food_min_subtotal(self, service_key: str | None = None) -> int | None:
+        val = SERVICES.get(service_key, {}).get("min_subtotal_cents") if service_key else None
+        return int(val) if isinstance(val, int) and val > 0 else None
+
+    def food_max_total(self, service_key: str | None = None) -> int | None:
+        val = SERVICES.get(service_key, {}).get("max_total_cents") if service_key else None
+        return int(val) if isinstance(val, int) and val > 0 else None
 
     def price_for(self, sess: Session, off: dict) -> int:
         """What the customer pays: the offer's price, or for Food Pickup a share of the total (never below cost)."""
