@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import unittest
 
-from commands.shipping import parse_shipping_address
+from commands.shipping import customer_price_cents, parse_shipping_address
 from utils.shipaway_client import (
     ShipAwayError,
     _summarize_payload,
@@ -75,6 +75,14 @@ class TestShipAway(unittest.TestCase):
         ca = parse_shipping_address("Jane Doe\n123 King St W\nToronto, ON M5V 2T6\n416-555-0199", country="CA")
         self.assertEqual((ca["name"], ca["city"], ca["state"], ca["postal_code"], ca["phone"]),
                          ("Jane Doe", "Toronto", "ON", "M5V 2T6", "4165550199"))
+
+    def test_customer_markup_pricing(self):
+        # Priority gets $4 markup; everything else gets $3 markup.
+        self.assertEqual(customer_price_cents("USPS Priority Manifested", 300), 700)
+        self.assertEqual(customer_price_cents("USPS Priority Express", 900), 1300)
+        self.assertEqual(customer_price_cents("Canada Post Canada XpressPost", 1200), 1500)
+        self.assertEqual(customer_price_cents("UPS Ground", 800), 1100)
+        self.assertEqual(customer_price_cents("FedEx Ground", 950), 1250)
 
 
 if __name__ == "__main__":

@@ -131,6 +131,10 @@ def build_success_embed(order: dict, svc: dict | None, num: int, *, include_date
     paid = int(order.get("unit_price_cents") or 0) * qty
     off = (svc.get("offers") or {}).get(offer) or {}
     service_key = str(order.get("service") or "")
+    if service_key == "shipping":
+        raw_name = "Shipping Label"
+        emoji = "\U0001f4e6"
+        head = f"{emoji} **{raw_name}**"
 
     if service_key == "cvs" and offer.isdigit():
         saved = max(0, int(offer) * 100 * qty - paid)
