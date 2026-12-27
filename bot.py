@@ -114,7 +114,6 @@ from commands import yupoo as yupoo_commands
 from commands import shop as shop_commands
 from commands import prinpayments as prinpayments_commands
 from commands import webhook_edit as webhook_edit_commands
-from commands import shipping as shipping_commands
 
 guard = Guard(bot)
 if os.getenv("RAILWAY_DEPLOYMENT_ID") and os.name == "posix":
@@ -123,7 +122,6 @@ address_commands.setup(bot)
 yupoo_commands.setup(bot)
 prinpayments_commands.setup(bot)
 webhook_edit_commands.setup(bot)
-shipping_commands.setup(bot)
 shop_commands.setup(bot)  # wallet top-ups + oh-my-otp CVS shop (see commands/shop.py)
 
 
