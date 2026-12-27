@@ -67,6 +67,11 @@ SHOP_LOG_CHANNEL_ID = os.getenv('SHOP_LOG_CHANNEL_ID', '')
 # Public vague order-success channel (service name + savings only, zero customer/supplier details).
 SUCCESS_CHANNEL_ID = os.getenv('SUCCESS_CHANNEL_ID', '1561869240343068763')
 SUCCESS_WEBHOOK_URL = os.getenv('SUCCESS_WEBHOOK_URL', '').strip()
+
+# Shipping Labels API (private owner-only channel until confirmed working).
+SHIPAWAY_API_KEY = os.getenv('SHIPAWAY_API_KEY', '').strip()
+SHIPAWAY_API_BASE = os.getenv('SHIPAWAY_API_BASE', 'https://shipaway.io').rstrip('/')
+SHIPAWAY_CHANNEL_ID = os.getenv('SHIPAWAY_CHANNEL_ID', '').strip()
 # Channel with the always-on supplier balance message (oh-my-otp, Nova, Woolix). It refreshes after every
 # order, and on a timer for orders placed outside the bot: every SHOP_BALANCE_DAY_MINUTES from noon to 2 AM
 # Eastern, every SHOP_BALANCE_NIGHT_MINUTES overnight. An empty channel turns it off.
