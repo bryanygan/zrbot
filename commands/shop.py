@@ -930,6 +930,10 @@ class Shop:
         view.add_item(PaidButton(p["id"], again=status == sdb.CHECKING))
         if not card:
             view.add_item(CopyCodeButton(p["id"]))
+            handle = p.get("handle") or s["payment_methods"].get(p["method"], {}).get("handle", "")
+            if handle:
+                is_email = p["method"] in ("paypal", "zelle") and "@" in handle
+                view.add_item(CopyHandleButton(p["id"], label="Copy email" if is_email else "Copy username"))
         view.add_item(CancelPaymentButton(p["id"]))
         return view
 
@@ -2784,6 +2788,27 @@ class CancelPaymentButton(discord.ui.DynamicItem[discord.ui.Button], template=r"
         await run_safely(interaction, get_shop().on_cancel(interaction, self.pid))
 
 
+class CopyHandleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:copyhandle:(?P<pid>\d+)"):
+    def __init__(self, pid: int, label: str = "Copy recipient"):
+        super().__init__(discord.ui.Button(label=label, emoji="\U0001f4cb", style=discord.ButtonStyle.secondary,
+                                           custom_id=f"shop:copyhandle:{pid}"))
+        self.pid = pid
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["pid"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        shop = get_shop()
+        p = shop.db.get_payment(self.pid)
+        if not p or p["user_id"] != interaction.user.id:
+            return await _safe_respond(interaction, "This isn't your payment.")
+        handle = p.get("handle") or shop.settings()["payment_methods"].get(p["method"], {}).get("handle", "")
+        if not handle:
+            return await _safe_respond(interaction, "No payment email or username is set for this method.")
+        await interaction.response.send_message(handle, ephemeral=True)
+
+
 class CopyCodeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:copy:(?P<pid>\d+)"):
     def __init__(self, pid: int):
         super().__init__(discord.ui.Button(label="Copy code", emoji="\U0001f4cb", style=discord.ButtonStyle.secondary,
@@ -2912,7 +2937,7 @@ def setup(bot: commands.Bot) -> Shop:
     bot.shop = _shop
     bot.add_view(DashboardView())
     from commands.balance_board import BalanceRefreshButton
-    bot.add_dynamic_items(PaidButton, CancelPaymentButton, CopyCodeButton, ResumeOrderButton, ReviewButton,
+    bot.add_dynamic_items(PaidButton, CancelPaymentButton, CopyCodeButton, CopyHandleButton, ResumeOrderButton, ReviewButton,
                           BalanceRefreshButton)
     bot.add_listener(_shop.on_ready, "on_ready")
 
