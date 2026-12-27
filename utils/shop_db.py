@@ -571,6 +571,25 @@ class ShopDB:
         except Exception:     # the timeline must never break a payment or an order
             logging.getLogger("zrbot.shop.db").exception("Couldn't record event %s", event)
 
+    def claim_success_number(self, order_id: int, *, start_at: int = 35) -> int | None:
+        """Atomically assign the next persistent success counter number to an order.
+
+        Returns ``None`` if this order was already assigned a success number (prevents double-posting).
+        """
+        posted_key = f"success_posted:{int(order_id)}"
+        with self._lock:
+            existing = self.kv_get(posted_key)
+            if existing is not None:
+                return None
+            current = self.kv_get("success_counter")
+            if isinstance(current, int) and current >= start_at - 1:
+                num = current + 1
+            else:
+                num = start_at
+            self.kv_set("success_counter", num)
+            self.kv_set(posted_key, num)
+            return num
+
     def add_event(self, event: str, *, order_id: int | None = None, payment_id: int | None = None,
                   user_id: int | None = None, source: str = "shop", **detail: Any) -> None:
         try:

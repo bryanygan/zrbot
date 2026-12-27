@@ -64,6 +64,9 @@ WOOLIX_OWNER_ID = os.getenv('WOOLIX_OWNER_ID', '')
 SHOP_CHANNEL_ID = os.getenv('SHOP_CHANNEL_ID', '')
 # Optional channel for shop activity logs (top-ups, orders, reviews).
 SHOP_LOG_CHANNEL_ID = os.getenv('SHOP_LOG_CHANNEL_ID', '')
+# Public vague order-success channel (service name + savings only, zero customer/supplier details).
+SUCCESS_CHANNEL_ID = os.getenv('SUCCESS_CHANNEL_ID', '1561869240343068763')
+SUCCESS_WEBHOOK_URL = os.getenv('SUCCESS_WEBHOOK_URL', '').strip()
 # Channel with the always-on supplier balance message (oh-my-otp, Nova, Woolix). It refreshes after every
 # order, and on a timer for orders placed outside the bot: every SHOP_BALANCE_DAY_MINUTES from noon to 2 AM
 # Eastern, every SHOP_BALANCE_NIGHT_MINUTES overnight. An empty channel turns it off.

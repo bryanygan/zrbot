@@ -40,6 +40,7 @@ from discord.ext import commands, tasks
 from config import (
     GMAIL_ADDRESS, GMAIL_APP_PASSWORD, GMAIL_FOLDER, OTP_API_BASE, OTP_API_KEY,
     OWNER_ID, PAYMENT_RECIPIENTS, SHOP_ADMIN_IDS, ZELLE_GMAIL_ADDRESS, ZELLE_GMAIL_APP_PASSWORD, SHOP_CHANNEL_ID, SHOP_LOG_CHANNEL_ID, STRIPE_SECRET_KEY,
+    SUCCESS_CHANNEL_ID, SUCCESS_WEBHOOK_URL,
 )
 from utils import shop_db as sdb
 from utils.logsafe import safe_json
@@ -116,6 +117,45 @@ PICKUP_HEADING = "\U0001f37d\ufe0f Food & drinks \u00b7 store pickup"
 def is_pickup(svc: dict) -> bool:
     """Woolix and Nova services: one order picked up in store, no stock count."""
     return svc.get("provider") in ("woolix", "nova")
+
+
+def build_success_embed(order: dict, svc: dict | None, num: int, *, include_date: bool = False) -> discord.Embed:
+    """Anonymous public order-success embed (service name + savings only, zero PII or supplier names)."""
+    svc = svc or {}
+    raw_name = svc.get("name") or order.get("service", "Order").upper()
+    pub_name = raw_name[:-2] if raw_name.endswith(" 2") else raw_name
+    emoji = (svc.get("emoji") or "").strip()
+    head = f"{emoji} **{pub_name}**" if emoji else f"**{pub_name}**"
+    offer = str(order.get("offer") or "")
+    qty = int(order.get("delivered_qty") or order.get("qty") or 1)
+    paid = int(order.get("unit_price_cents") or 0) * qty
+    off = (svc.get("offers") or {}).get(offer) or {}
+    service_key = str(order.get("service") or "")
+
+    if service_key == "cvs" and offer.isdigit():
+        saved = max(0, int(offer) * 100 * qty - paid)
+        detail = f"Saved **{fmt(saved)}** *(coupon value)*" if saved > 0 else "Order delivered"
+    elif service_key == "cvs" and offer == "50%":
+        detail = "50% off coupon delivered"
+    elif service_key in ("ikea", "ikea_woolix") and offer == "20off":
+        saved = max(0, 2000 * qty - paid)
+        detail = f"Saved **{fmt(saved)}** *(coupon value)*" if saved > 0 else "Order delivered"
+    elif off.get("percent") is not None:
+        list_c = order.get("list_price_cents")
+        if isinstance(list_c, int) and list_c > paid:
+            saved = list_c - paid
+        else:
+            pct = float(off["percent"])
+            saved = max(0, round(paid / (pct / 100.0)) - paid) if pct > 0 else 0
+        detail = f"Saved **{fmt(saved)}**" if saved > 0 else "Order delivered"
+    else:
+        detail = "Order delivered"
+
+    desc = f"{head} — {detail}"
+    ts_val = order.get("created_at")
+    if include_date and ts_val:
+        desc += f"\n-# <t:{int(ts_val)}:d>"
+    return discord.Embed(title=f"\u2705 Success #{num}", description=desc, color=COLOR_OK)
 
 
 def is_otp(svc: dict | None) -> bool:
@@ -537,8 +577,44 @@ class Shop:
                 return any(getattr(role, "id", None) == role_id for role in getattr(member, "roles", None) or [])
         return False
 
+    async def post_order_success(self, order_id: int) -> None:
+        """Send an anonymous success embed to #order-success using a persistent counter starting at #35."""
+        if not SUCCESS_WEBHOOK_URL and not SUCCESS_CHANNEL_ID:
+            return
+        order = self.db.get_order(order_id)
+        if not order or order.get("status") != sdb.ORDER_DELIVERED:
+            return
+        num = self.db.claim_success_number(order_id, start_at=35)
+        if num is None:
+            return
+        svc = self.settings()["services"].get(order["service"])
+        embed = build_success_embed(order, svc, num, include_date=False)
+        if SUCCESS_WEBHOOK_URL:
+            try:
+                import aiohttp
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        SUCCESS_WEBHOOK_URL,
+                        json={"embeds": [embed.to_dict()]},
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as resp:
+                        if resp.status < 300:
+                            return
+                        logger.warning("Success webhook returned HTTP %s for order #%s", resp.status, order_id)
+            except Exception:
+                logger.exception("Success webhook failed for order #%s", order_id)
+        if str(SUCCESS_CHANNEL_ID).isdigit():
+            try:
+                ch = self.bot.get_channel(int(SUCCESS_CHANNEL_ID))
+                if ch is None:
+                    ch = await self.bot.fetch_channel(int(SUCCESS_CHANNEL_ID))
+                await ch.send(embed=embed)
+            except Exception:
+                logger.exception("Fallback success channel send failed for order #%s", order_id)
+
     async def award_order_rewards(self, order_id: int) -> None:
         """Idempotently credit loyalty cashback & referral bonuses after delivery and DM the user(s)."""
+        self.spawn(self.post_order_success(order_id))
         try:
             res = apply_order_rewards(self.db, order_id)
         except Exception:
