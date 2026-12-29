@@ -175,6 +175,31 @@ class TestDocUpdatesDec29(unittest.IsolatedAsyncioTestCase):
             finally:
                 db._conn.close()
 
+    async def test_shopadmin_home_and_pricing_stay_under_6000_chars(self):
+        from commands import shop_admin
+
+        with tempfile.TemporaryDirectory() as d:
+            db = sdb.ShopDB(Path(d) / "shop.db")
+            try:
+                # Stress test: every single service enabled at once
+                db.update_settings(lambda st: [v.update(enabled=True) for v in st["services"].values()])
+                s = shop.Shop(MagicMock(), db=db)
+                s.get_stock = AsyncMock(return_value=None)
+                s.otp.balance = AsyncMock(return_value=10.0)
+                home = await shop_admin.build_home_embed(s)
+                self.assertLessEqual(len(home), 6000)
+
+                for page in (0, 1):
+                    inter = MagicMock()
+                    inter.response.is_done.return_value = False
+                    inter.response.edit_message = AsyncMock()
+                    await shop_admin.pricing_screen(s, inter, page=page)
+                    kw = inter.response.edit_message.call_args.kwargs
+                    self.assertLessEqual(len(kw["embed"]), 6000)
+                    kw["view"].to_components()
+            finally:
+                db._conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

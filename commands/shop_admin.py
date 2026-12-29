@@ -49,37 +49,57 @@ def _margin(price: int, cost: int) -> str:
     return f"{'+' if diff >= 0 else ''}{fmt(diff)} ({pct})"
 
 
-def add_chunked_field(embed: discord.Embed, name: str, text: str) -> None:
-    """Add ``text`` as one or more fields of at most 1024 characters, splitting between lines."""
-    chunk, first = "", True
+def add_chunked_field(embed: discord.Embed, name: str, text: str, *, max_total: int = 5800) -> None:
+    """Add ``text`` as one or more fields of at most 1024 characters, splitting between lines,
+    and stop before Discord's 6000-character total embed limit."""
+    reserve = 60  # headroom for a truncation note and any trailing small fields
+    remaining = max(0, max_total - len(embed) - reserve)
+    chunk, first, truncated = "", True, False
     for line in text.split("\n"):
         if chunk and len(chunk) + len(line) + 1 > 1024:
+            if len(chunk) > remaining or len(embed.fields) >= 24:
+                truncated = True
+                break
             embed.add_field(name=name if first else "\u200b", value=chunk, inline=False)
+            remaining -= len(chunk) + len(name if first else "\u200b")
             chunk, first = "", False
-        chunk = f"{chunk}\n{line}" if chunk else line[:1024]
-    if chunk:
+        candidate = f"{chunk}\n{line}" if chunk else line[:1024]
+        if len(candidate) > remaining:
+            truncated = True
+            break
+        chunk = candidate
+    if chunk and len(embed.fields) < 25:
         embed.add_field(name=name if first else "\u200b", value=chunk, inline=False)
+    if truncated and len(embed.fields) < 25:
+        embed.add_field(name="\u200b", value="… *(more in **Services** / **Pricing**)*", inline=False)
 
 
-def offers_table(shop: "Shop", stock_by_service: dict[str, dict | None]) -> str:
+def _offer_line(okey: str, off: dict, stock: dict | None) -> str:
+    n = stock.get(okey) if stock else None
+    status = "✅" if off.get("enabled") else "\U0001f6ab"
+    if off.get("percent") is not None:
+        return (f"{status} `{off['label']:>7}` **{float(off['percent']):g}%** of menu "
+                f"(min {fmt(off['price_cents'])}) · ~20% fee")
+    return (f"{status} `{off['label']:>7}` sell **{fmt(off['price_cents'])}** · cost {fmt(off['cost_cents'])} "
+            f"· {_margin(off['price_cents'], off['cost_cents'])}"
+            + (f" · stock {n}" if n is not None else ""))
+
+
+def offers_table(shop: "Shop", stock_by_service: dict[str, dict | None], *, enabled_only: bool = False) -> str:
     s = shop.settings()
     lines = []
+    hidden = 0
     for key, svc in s["services"].items():
+        if enabled_only and not svc.get("enabled"):
+            hidden += 1
+            continue
         lines.append(f"**{svc['name']}** {'' if svc.get('enabled') else '(disabled)'}")
         stock = stock_by_service.get(key)
         for okey, off in _shop_mod().sorted_offers(svc):
-            n = stock.get(okey) if stock else None
-            status = "✅" if off.get("enabled") else "\U0001f6ab"
-            if off.get("percent") is not None:
-                lines.append(f"{status} `{off['label']:>7}` **{float(off['percent']):g}%** of the menu total "
-                             f"(min {fmt(off['price_cents'])}) · supplier takes ~20%")
-                continue
-            lines.append(
-                f"{status} `{off['label']:>7}` sell **{fmt(off['price_cents'])}** · cost {fmt(off['cost_cents'])} "
-                f"· {_margin(off['price_cents'], off['cost_cents'])}"
-                + (f" · stock {n}" if n is not None else "")
-            )
-    return "\n".join(lines)
+            lines.append(_offer_line(okey, off, stock))
+    if enabled_only and hidden:
+        lines.append(f"*(+{hidden} disabled — see **Services** / **Pricing**)*")
+    return "\n".join(lines) or "*No enabled services.*"
 
 
 def payment_detail_embed(shop: "Shop", p: dict) -> discord.Embed:
@@ -197,8 +217,9 @@ async def build_home_embed(shop: "Shop") -> discord.Embed:
                f"Revenue: {fmt(o['revenue'])} · Profit: {fmt(o['revenue'] - o['cost'])}"),
         inline=False,
     )
-    stocks = {key: await shop.get_stock(key, max_age=30) for key in s["services"]}
-    add_chunked_field(e, "Offers", offers_table(shop, stocks))
+    stocks = {key: await shop.get_stock(key, max_age=30) for key, svc in s["services"].items() if svc.get("enabled")}
+    # Reserve space for the trailing stock-error, payment methods, and limits fields (~500 chars).
+    add_chunked_field(e, "Enabled offers", offers_table(shop, stocks, enabled_only=True), max_total=5200)
     if shop.stock_error:
         e.add_field(name="\u26a0\ufe0f Stock check failed", value=shop.stock_error[:1024], inline=False)
     methods = []
@@ -305,26 +326,60 @@ class AdminHomeView(AdminView):
 # ── pricing ─────────────────────────────────────────────────────────────────
 
 
-async def pricing_screen(shop: "Shop", interaction: discord.Interaction) -> None:
+PRICING_PAGE_SIZE = 50
+
+
+async def pricing_screen(shop: "Shop", interaction: discord.Interaction, page: int = 0) -> None:
     s = shop.settings()
-    embed = discord.Embed(title="\U0001f4b2 Pricing", color=COLOR_ADMIN,
-                          description=("Sell price vs. what oh-my-otp charges you. Update the cost here if your rates change; "
-                                       "profit stats always use the real cost of each order."))
     cached = {k: (shop._stock.get(k) or (0, None))[1] for k in s["services"]}
-    add_chunked_field(embed, "Offers", offers_table(shop, cached))
-    view = AdminView(shop)
-    options = []
+    entries: list[tuple[str, str, dict, dict, dict | None]] = []
     for key, svc in s["services"].items():
         for okey, off in _shop_mod().sorted_offers(svc):
-            desc = (f"{float(off['percent']):g}% of total · min {fmt(off['price_cents'])}" if off.get("percent") is not None
-                    else f"sell {fmt(off['price_cents'])} · cost {fmt(off['cost_cents'])}")
-            options.append(discord.SelectOption(label=f"{svc['name']} {off['label']}", description=desc,
-                                                value=f"{key}|{okey}"))
-    for start in range(0, min(len(options), 75), 25):   # 25 options per select; two or three selects fit
-        view.add_item(PriceSelect(shop, options[start:start + 25], part=start // 25 + 1 if len(options) > 25 else 0))
+            entries.append((key, okey, svc, off, cached.get(key)))
+    pages = max(1, (len(entries) + PRICING_PAGE_SIZE - 1) // PRICING_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    page_entries = entries[page * PRICING_PAGE_SIZE:(page + 1) * PRICING_PAGE_SIZE]
+
+    embed = discord.Embed(title="\U0001f4b2 Pricing", color=COLOR_ADMIN,
+                          description=("Sell price vs. what the supplier charges you. Update the cost here if your rates change; "
+                                       "profit stats always use the real cost of each order."))
+    lines, last_key = [], None
+    for key, okey, svc, off, stock in page_entries:
+        if key != last_key:
+            lines.append(f"**{svc['name']}** {'' if svc.get('enabled') else '(disabled)'}")
+            last_key = key
+        lines.append(_offer_line(okey, off, stock))
+    add_chunked_field(embed, "Offers", "\n".join(lines) or "*No offers.*")
+    if pages > 1:
+        embed.set_footer(text=f"Page {page + 1}/{pages} ({len(entries)} offers)")
+
+    view = AdminView(shop)
+    options = []
+    for key, okey, svc, off, _ in page_entries:
+        desc = (f"{float(off['percent']):g}% of total · min {fmt(off['price_cents'])}" if off.get("percent") is not None
+                else f"sell {fmt(off['price_cents'])} · cost {fmt(off['cost_cents'])}")
+        options.append(discord.SelectOption(label=f"{svc['name']} {off['label']}"[:100], description=desc[:100],
+                                            value=f"{key}|{okey}"))
+    offset = page * 2
+    for start in range(0, len(options), 25):
+        part = offset + start // 25 + 1 if pages > 1 or len(options) > 25 else 0
+        view.add_item(PriceSelect(shop, options[start:start + 25], part=part))
+    if pages > 1:
+        view.add_item(PricingPageButton(shop, page - 1, label="Prev", disabled=page == 0))
+        view.add_item(PricingPageButton(shop, page + 1, label="Next", disabled=page + 1 >= pages))
     view.add_item(MarkupButton(shop))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
+
+
+class PricingPageButton(discord.ui.Button):
+    def __init__(self, shop: "Shop", target_page: int, *, label: str, disabled: bool):
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled, row=4)
+        self.shop = shop
+        self.target_page = target_page
+
+    async def callback(self, interaction: discord.Interaction):
+        await pricing_screen(self.shop, interaction, page=self.target_page)
 
 
 class PriceSelect(discord.ui.Select):
