@@ -2113,24 +2113,33 @@ class ConfirmOrderButton(discord.ui.Button):
 
 def setup(bot, shop: "Shop") -> None:
     bot.add_dynamic_items(CheckInButton)
-    choices = [app_commands.Choice(name=spec["name"], value=key) for key, spec in SERVICES.items()
-               if key not in sdb.ALT_OF]
+    primary_services = [(key, spec["name"]) for key, spec in SERVICES.items() if key not in sdb.ALT_OF]
+
+    async def service_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        needle = (current or "").strip().lower()
+        matches = [app_commands.Choice(name=name[:100], value=key) for key, name in primary_services
+                   if not needle or needle in key.lower() or needle in name.lower()]
+        return matches[:25]
 
     @bot.tree.command(name="woolixcheck", description="Dry-run a Woolix service end to end (free: no food, no credits)")
     @app_commands.describe(service="Which service", zip="A US ZIP code to search around")
-    @app_commands.choices(service=choices)
+    @app_commands.autocomplete(service=service_autocomplete)
     @app_commands.default_permissions(administrator=True)
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def woolixcheck(interaction: discord.Interaction, service: app_commands.Choice[str], zip: str):
+    async def woolixcheck(interaction: discord.Interaction, service: str, zip: str):
         if not _shop_mod().is_admin(interaction.user.id):
             return await interaction.response.send_message("Not authorized.", ephemeral=True)
+        key = service.strip().lower()
+        if key not in SERVICES or key in sdb.ALT_OF:
+            return await interaction.response.send_message(
+                f"Unknown Woolix service `{service}`. Pick one from the autocomplete list.", ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            report = await shop.woolix.dry_run(service.value, zip.strip())
+            report = await shop.woolix.dry_run(key, zip.strip())
         except WoolixError as exc:
             report = f"❌ {exc}"
         except Exception as exc:
             logger.exception("woolixcheck failed")
             report = f"❌ {type(exc).__name__}: {exc}"
-        await interaction.followup.send(f"**{service.name} dry run ({zip})**\n{report}"[:1900], ephemeral=True)
+        await interaction.followup.send(f"**{SERVICES[key]['name']} dry run ({zip})**\n{report}"[:1900], ephemeral=True)

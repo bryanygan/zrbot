@@ -437,18 +437,23 @@ def _service_status(shop: "Shop", key: str, svc: dict) -> str:
     return ON
 
 
-async def services_screen(shop: "Shop", interaction: discord.Interaction) -> None:
-    # A fixed number of components however many services exist: Discord allows 5 rows per message,
-    # so one-button-plus-one-select per service overflowed once the Woolix services were added.
-    # Selects hold 25 options each: up to 50 services fit (two on/off menus, two offer menus, buttons).
+SERVICES_PAGE_SIZE = 50
+
+
+async def services_screen(shop: "Shop", interaction: discord.Interaction, page: int = 0) -> None:
+    # Discord allows 5 rows per message and 25 options per select, so show up to 50 services
+    # per page (two on/off menus, two offer menus, pagination + nav buttons on row 4).
     s = shop.settings()
-    services = list(s["services"].items())[:50]
+    all_services = list(s["services"].items())
+    pages = max(1, (len(all_services) + SERVICES_PAGE_SIZE - 1) // SERVICES_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    page_services = all_services[page * SERVICES_PAGE_SIZE:(page + 1) * SERVICES_PAGE_SIZE]
     embed = discord.Embed(title="\U0001f9e9 Services", color=COLOR_ADMIN,
                           description="Pick which services are on with the **Services that are on** menu. "
                                       "Use **Edit offers** to turn individual offers on or off.")
     not_ready = False
     lines = []
-    for key, svc in services:
+    for key, svc in all_services:
         status = _service_status(shop, key, svc)
         not_ready |= status not in (ON, OFF)
         enabled_offers = [off["label"] for _, off in _shop_mod().sorted_offers(svc) if off.get("enabled")]
@@ -457,17 +462,38 @@ async def services_screen(shop: "Shop", interaction: discord.Interaction) -> Non
         lines.append(f"{status} {svc.get('emoji', '')} **{svc['name']}** · ".replace("  ", " ")
                      + (", ".join(enabled_offers) or "no offers on") + via)
     add_chunked_field(embed, "Services", "\n".join(lines))
+    footer_parts = []
+    if pages > 1:
+        footer_parts.append(f"Menus: page {page + 1}/{pages} ({len(all_services)} services)")
     if not_ready:
-        embed.set_footer(text="\u26a0\ufe0f = on, but hidden from customers until its key/card is set up.")
+        footer_parts.append("\u26a0\ufe0f = on, but hidden from customers until its key/card is set up.")
+    if footer_parts:
+        embed.set_footer(text=" · ".join(footer_parts))
     view = AdminView(shop)
-    chunks = [services[i:i + 25] for i in range(0, len(services), 25)]
+    chunks = [page_services[i:i + 25] for i in range(0, len(page_services), 25)]
+    offset = page * 2
     for n, chunk in enumerate(chunks):
-        view.add_item(ServiceToggleSelect(shop, chunk, row=n, part=n + 1 if len(chunks) > 1 else 0))
+        part = offset + n + 1 if pages > 1 or len(chunks) > 1 else 0
+        view.add_item(ServiceToggleSelect(shop, chunk, row=n, part=part, page=page))
     for n, chunk in enumerate(chunks):
-        view.add_item(ServiceOffersPicker(shop, chunk, row=len(chunks) + n, part=n + 1 if len(chunks) > 1 else 0))
+        part = offset + n + 1 if pages > 1 or len(chunks) > 1 else 0
+        view.add_item(ServiceOffersPicker(shop, chunk, row=len(chunks) + n, part=part))
+    if pages > 1:
+        view.add_item(ServicesPageButton(shop, page - 1, label="Prev", disabled=page == 0))
+        view.add_item(ServicesPageButton(shop, page + 1, label="Next", disabled=page + 1 >= pages))
     view.add_item(SuppliersButton(shop))
     view.add_item(BackButton(shop))
     await _render(interaction, embed, view, edit=True)
+
+
+class ServicesPageButton(discord.ui.Button):
+    def __init__(self, shop: "Shop", target_page: int, *, label: str, disabled: bool):
+        super().__init__(label=label, style=discord.ButtonStyle.secondary, disabled=disabled, row=4)
+        self.shop = shop
+        self.target_page = target_page
+
+    async def callback(self, interaction: discord.Interaction):
+        await services_screen(self.shop, interaction, page=self.target_page)
 
 
 # ── suppliers (restaurants both Woolix and Nova sell) ───────────────────────
@@ -560,7 +586,7 @@ class SupplierSwitchSelect(discord.ui.Select):
 
 
 class ServiceToggleSelect(discord.ui.Select):
-    def __init__(self, shop: "Shop", services: list[tuple[str, dict]], row: int = 0, part: int = 0):
+    def __init__(self, shop: "Shop", services: list[tuple[str, dict]], row: int = 0, part: int = 0, page: int = 0):
         options = [discord.SelectOption(label=svc["name"][:100], value=key, emoji=svc.get("emoji") or None,
                                         default=bool(svc.get("enabled")))
                    for key, svc in services]
@@ -568,6 +594,7 @@ class ServiceToggleSelect(discord.ui.Select):
                          min_values=0, max_values=len(options), row=row)
         self.shop = shop
         self.keys = [key for key, _ in services]
+        self.page = page
 
     async def callback(self, interaction: discord.Interaction):
         chosen = set(self.values)
@@ -577,7 +604,7 @@ class ServiceToggleSelect(discord.ui.Select):
                 if key in st["services"]:
                     st["services"][key]["enabled"] = key in chosen
         self.shop.db.update_settings(mutate)
-        await services_screen(self.shop, interaction)
+        await services_screen(self.shop, interaction, page=self.page)
         await self.shop.refresh_dashboard_soon()
 
 

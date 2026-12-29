@@ -70,6 +70,7 @@ COLOR_ERR = 0xED4245
 COLOR_INFO = 0x5865F2
 
 CHECK_INTERVAL_SECONDS = 30
+CLOSED_STRIPE_RECHECK_SECONDS = 15 * 60   # backoff for already-closed Stripe sessions in the 24h late-payment window
 # Gmail's "too many simultaneous connections" clears by itself (stale connections, e.g. from the
 # container a deploy just replaced, time out), so only alert if it lasts this long.
 GMAIL_LIMIT_ALERT_AFTER_SECONDS = 15 * 60
@@ -375,6 +376,7 @@ class Shop:
         self.user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.check_lock = asyncio.Lock()
         self._stock: dict[str, tuple[float, dict[str, int]]] = {}
+        self._stripe_checked_at: dict[int, float] = {}
         self.recent_unmatched: list[PaymentEmail] = []
         self._alert_times: dict[str, float] = {}
         self.stock_error: str | None = None
@@ -1108,14 +1110,25 @@ class Shop:
             return
         now = time.time()
         # Never age out unresolved checkouts during a provider outage.
-        candidates = self.db.payments_with_status(sdb.ACTIVE_PAYMENT_STATUSES)
-        candidates += self.db.payments_with_status([sdb.CANCELLED, sdb.EXPIRED, sdb.DENIED],
-                                                   since=now - LATE_EMAIL_WINDOW_SECONDS)
+        active = self.db.payments_with_status(sdb.ACTIVE_PAYMENT_STATUSES)
+        closed = self.db.payments_with_status([sdb.CANCELLED, sdb.EXPIRED, sdb.DENIED],
+                                              since=now - LATE_EMAIL_WINDOW_SECONDS)
+        candidates = active + closed
+        live_ids = {p["id"] for p in candidates if p["method"] == "card" and p.get("stripe_session_id")}
+        for pid in list(self._stripe_checked_at):
+            if pid not in live_ids:
+                self._stripe_checked_at.pop(pid, None)
         for p in candidates:
             if p["method"] != "card" or not p.get("stripe_session_id"):
                 continue
-            if p["status"] not in sdb.ACTIVE_PAYMENT_STATUSES and now - (p["resolved_at"] or p["expires_at"]) > 86400:
-                continue
+            is_active = p["status"] in sdb.ACTIVE_PAYMENT_STATUSES
+            if not is_active:
+                if now - (p["resolved_at"] or p["expires_at"]) > 86400:
+                    self._stripe_checked_at.pop(p["id"], None)
+                    continue
+                if now - self._stripe_checked_at.get(p["id"], 0.0) < CLOSED_STRIPE_RECHECK_SECONDS:
+                    continue
+            self._stripe_checked_at[p["id"]] = now
             if await self._stripe_state(p) == "expired" and p["status"] in (sdb.AWAITING, sdb.CHECKING):
                 if self.db.transition_payment(p["id"], [sdb.AWAITING, sdb.CHECKING], sdb.EXPIRED, resolved_at=time.time()):
                     if p["status"] == sdb.CHECKING:

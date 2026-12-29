@@ -30,7 +30,7 @@ CATEGORY_META: dict[str, dict[str, str]] = {
     },
 }
 
-DRINK_KEYS = {"blackrock", "dbros", "dbros_nova", "ellianos", "sevenbrew", "tropicalsmoothie"}
+DRINK_KEYS = {"blackrock", "dbros", "dbros_nova", "ellianos", "peets", "sevenbrew", "tropicalsmoothie"}
 DELIVERY_WOOLIX_KEYS = {"smoothieking", "redrobin", "tropicalsmoothie", "sevennow"}
 DELIVERY_NOVA_KEYS = {"fiveguys", "carlsjr", "hardees", "wingstop", "smoothieking", "redrobin"}
 

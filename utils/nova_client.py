@@ -63,6 +63,10 @@ SERVICES: dict[str, dict] = {
     "nbc_nova": {"prefix": "/nbc", "name": "Nothing Bundt Cakes 2", "emoji": "\U0001f9c1", "kind": "item",
                  "description": "One Individual Bundtlet for pickup.",
                  "label": "Bundtlet", "price_cents": 185, "cost_cents": 100},
+    "pilot": {"prefix": "/pfj", "name": "Pilot Flying J", "emoji": "\u26fd", "kind": "pickup",
+              "description": "Snacks, drinks, hot food and essentials for pickup."},
+    "peets": {"prefix": "/pc", "name": "Peet's Coffee", "emoji": "\u2615", "kind": "pickup",
+              "description": "Coffee, tea, drinks and pastries for pickup."},
 }
 
 CART_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")

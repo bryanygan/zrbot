@@ -19,6 +19,7 @@ import logging
 import logging.handlers
 import os
 import re
+import sys
 from pathlib import Path
 
 SECRET_ENV_VARS = (
@@ -127,9 +128,15 @@ def setup_logging() -> None:
     for h in list(root.handlers):
         root.removeHandler(h)
     fmt = RedactingFormatter(LOG_FORMAT)
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    root.addHandler(console)
+    # Route DEBUG/INFO to stdout and WARNING+ to stderr so platforms like Railway don't tag INFO lines as errors.
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(fmt)
+    stdout_handler.addFilter(lambda rec: rec.levelno < logging.WARNING)
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(logging.WARNING)
+    stderr_handler.setFormatter(fmt)
+    root.addHandler(stdout_handler)
+    root.addHandler(stderr_handler)
     try:
         log_dir().mkdir(parents=True, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(log_file(), maxBytes=5_000_000, backupCount=10, encoding="utf-8")
