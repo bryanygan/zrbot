@@ -66,7 +66,13 @@ SERVICES: dict[str, dict] = {
     "pilot": {"prefix": "/pfj", "name": "Pilot Flying J", "emoji": "\u26fd", "kind": "pickup",
               "description": "Snacks, drinks, hot food and essentials for pickup."},
     "peets": {"prefix": "/pc", "name": "Peet's Coffee", "emoji": "\u2615", "kind": "pickup",
-              "description": "Coffee, tea, drinks and pastries for pickup."},
+              "description": "Coffee, tea, drinks and pastries for pickup or delivery."},
+    "mendocino": {"prefix": "/mf", "name": "Mendocino Farms", "emoji": "\U0001f957", "kind": "pickup",
+                  "description": "Chef-crafted sandwiches and salads for pickup."},
+    "chilis": {"prefix": "/ch", "name": "Chili's", "emoji": "\U0001f336\ufe0f", "kind": "pickup",
+               "description": "Burgers, fajitas, ribs and sides for pickup."},
+    "dennys": {"prefix": "/dn", "name": "Denny's", "emoji": "\U0001f95e", "kind": "pickup",
+               "description": "Breakfast, burgers, melts and comfort food for pickup."},
 }
 
 CART_CODE_RE = re.compile(r"^[A-Z0-9]{4,12}$")

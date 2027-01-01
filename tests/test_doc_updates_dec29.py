@@ -40,56 +40,60 @@ class TestDocUpdatesDec29(unittest.IsolatedAsyncioTestCase):
 
     def test_new_woolix_and_nova_chains_registered_disabled(self):
         expected_woolix = {
-            "chilis": ("chilis", 10000, False),
-            "pfchangs": ("pfchangs", 10000, True),
-            "mellowmushroom": ("mellowmushroom", 10000, False),
-            "cpk": ("cpk", 10000, True),
-            "tgifridays": ("tgifridays", 10000, True),
-            "dennys": ("dennys", 10000, False),
-            "mendocino": ("mendocino", 10000, False),
-            "bahia": ("bahia", 10000, False),
-            "applebees": ("applebees", 10000, True),
-            "outback": ("outback", 10000, True),
-            "carrabbas": ("carrabbas", 10000, True),
-            "bonefishgrill": ("bonefishgrill", 10000, True),
-            "daveandbusters": ("daveandbusters", 10000, True),
-            "coopershawk": ("coopershawk", 10000, True),
-            "flemings": ("flemings", 10000, True),
-            "pilot": ("pilot", 20000, True),
-            "peets": ("peets", 20000, False),
+            "chilis": ("chilis", 10000, True, "nova"),
+            "pfchangs": ("pfchangs", 10000, True, "woolix"),
+            "mellowmushroom": ("mellowmushroom", 10000, True, "woolix"),
+            "cpk": ("cpk", 10000, True, "woolix"),
+            "tgifridays": ("tgifridays", 10000, True, "woolix"),
+            "dennys": ("dennys", 10000, True, "nova"),
+            "mendocino": ("mendocino", 10000, False, "woolix"),
+            "bahia": ("bahia", 10000, False, "woolix"),
+            "applebees": ("applebees", 10000, True, "woolix"),
+            "outback": ("outback", 10000, True, "woolix"),
+            "carrabbas": ("carrabbas", 10000, True, "woolix"),
+            "bonefishgrill": ("bonefishgrill", 10000, True, "woolix"),
+            "daveandbusters": ("daveandbusters", 10000, True, "woolix"),
+            "coopershawk": ("coopershawk", 10000, True, "woolix"),
+            "flemings": ("flemings", 10000, True, "woolix"),
+            "pilot": ("pilot", 20000, True, "woolix"),
+            "peets": ("peets", 20000, False, "woolix"),
         }
         with tempfile.TemporaryDirectory() as d:
             db = sdb.ShopDB(os.path.join(d, "s.db"))
             try:
                 svcs = db.get_settings()["services"]
-                for key, (brand, max_sub, offline) in expected_woolix.items():
+                for key, (brand, max_sub, offline, default_prov) in expected_woolix.items():
                     spec = woolix_client.SERVICES[key]
                     svc = svcs[key]
                     self.assertEqual(spec["brand"], brand)
                     self.assertEqual(spec["max_subtotal_cents"], max_sub)
                     self.assertEqual(bool(spec.get("offline")), offline, key)
                     self.assertFalse(svc["enabled"])
-                    self.assertEqual(svc["provider"], "woolix")
+                    self.assertEqual(svc["provider"], default_prov, key)
                     self.assertIsNone(re.search(r"\b(woolix|nova|oh-my-otp)\b", svc["name"] + " " + svc["description"], re.I))
 
                 self.assertEqual(woolix_client.SERVICES["dennys"]["min_subtotal_cents"], 500)
                 self.assertEqual(woolix_client.SERVICES["coopershawk"]["min_subtotal_cents"], 100)
                 self.assertTrue(woolix_client.SERVICES["coldstone"]["offline"])
 
-                self.assertIn("pilot", sdb.SWITCHABLE)
-                self.assertEqual(svcs["pilot_2"]["provider"], "nova")
-                self.assertEqual(nova_client.SERVICES["pilot"]["prefix"], "/pfj")
-                self.assertFalse(svcs["pilot_2"]["enabled"])
+                for key, prefix, alt_prov in (
+                    ("pilot", "/pfj", "nova"),
+                    ("peets", "/pc", "nova"),
+                    ("mendocino", "/mf", "nova"),
+                    ("chilis", "/ch", "woolix"),
+                    ("dennys", "/dn", "woolix"),
+                ):
+                    self.assertIn(key, sdb.SWITCHABLE)
+                    self.assertEqual(nova_client.SERVICES[key]["prefix"], prefix)
+                    self.assertEqual(svcs[f"{key}_2"]["provider"], alt_prov)
+                    self.assertFalse(svcs[f"{key}_2"]["enabled"])
 
-                self.assertIn("peets", sdb.SWITCHABLE)
-                self.assertEqual(svcs["peets_2"]["provider"], "nova")
-                self.assertEqual(nova_client.SERVICES["peets"]["prefix"], "/pc")
-                self.assertEqual(svcs["peets"]["provider"], "woolix")
-                self.assertFalse(svcs["peets"]["enabled"])
-                self.assertFalse(svcs["peets_2"]["enabled"])
                 self.assertEqual(service_category("peets", svcs["peets"]), "drinks")
                 self.assertEqual(service_fulfillment("peets", svcs["peets"]), {"pickup", "delivery"})
-                self.assertEqual(service_fulfillment("peets_2", svcs["peets_2"]), {"pickup"})
+                self.assertEqual(service_fulfillment("peets_2", svcs["peets_2"]), {"pickup", "delivery"})
+                self.assertEqual(service_fulfillment("chilis", svcs["chilis"]), {"pickup"})
+                self.assertEqual(service_fulfillment("dennys", svcs["dennys"]), {"pickup"})
+                self.assertEqual(service_fulfillment("mendocino_2", svcs["mendocino_2"]), {"pickup"})
                 self.assertIsNone(re.search(r"\b(woolix|nova|oh-my-otp)\b", svcs["peets"]["name"] + " " + svcs["peets"]["description"], re.I))
             finally:
                 db._conn.close()

@@ -191,7 +191,7 @@ SWITCHABLE: tuple[str, ...] = tuple(k for k in WOOLIX_SERVICES if k in NOVA_SERV
 PROVIDERS = ("woolix", "nova")
 ALT_SUFFIX = "_2"
 ALT_OF: dict[str, str] = {f"{k}{ALT_SUFFIX}": k for k in SWITCHABLE}
-_DEFAULT_PROVIDER = {"wingstop": "nova", "tropicalsmoothie": "nova"}   # the rest of SWITCHABLE start on Woolix
+_DEFAULT_PROVIDER = {"wingstop": "nova", "tropicalsmoothie": "nova", "chilis": "nova", "dennys": "nova"}   # the rest of SWITCHABLE start on Woolix
 
 
 def default_provider(key: str) -> str | None:
